@@ -97,6 +97,10 @@ jobs:
           MONGRELDB_ORACLE_METRICS_JSON: ${{ github.workspace }}/target/churn-weekly/seed-${{ matrix.seed }}/oracle-metrics.json
           MONGRELDB_ORACLE_FAILURE_DIR: ${{ github.workspace }}/target/churn-weekly/seed-${{ matrix.seed }}/failures
         run: |
+          # The step shell is `bash -e`: disable errexit so a failing oracle
+          # run is recorded via rc=$? and the determinism check still runs;
+          # the step exits with the aggregated status below.
+          set +e
           set -uo pipefail
           out="$GITHUB_WORKSPACE/target/churn-weekly/seed-${{ matrix.seed }}"
           mkdir -p "$out/failures"

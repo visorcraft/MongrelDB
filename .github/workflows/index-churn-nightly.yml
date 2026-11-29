@@ -106,6 +106,10 @@ jobs:
           MONGRELDB_ORACLE_CANDIDATE_CAP_PRESSURE: ${{ steps.shard.outputs.candidate_cap }}
           MONGRELDB_ORACLE_LIFECYCLE_OPS: "1"
         run: |
+          # The step shell is `bash -e`: disable errexit so a failing seed is
+          # recorded via rc=$? and the remaining seeds and the determinism
+          # check still run; the step exits with the aggregated status below.
+          set +e
           set -uo pipefail
           out="$GITHUB_WORKSPACE/target/churn-nightly/shard-${{ matrix.shard }}"
           mkdir -p "$out"
