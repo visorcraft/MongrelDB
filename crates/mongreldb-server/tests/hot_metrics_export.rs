@@ -114,10 +114,12 @@ async fn metrics_export_includes_hot_fallback_block() {
     let body = text_body(response).await;
 
     // Persist the wire-format Prometheus text so the residual-closure
-    // script can include it in the evidence artifact directory
-    // (`hot-metrics-sample.txt`). We only persist when the orchestrator
-    // script exports `MONGRELDB_HOT_METRICS_OUT`; otherwise the script
-    // harvests the body from the captured log instead.
+    // evidence bundle can ship it as `hot-metrics-sample.txt`. When the
+    // orchestrator exports `MONGRELDB_HOT_METRICS_OUT` the exact wire body
+    // is written there; otherwise the body is printed so the orchestrator
+    // (which runs suites with `--nocapture`) can harvest the `hot_*` lines
+    // from the captured suite log. Without one of these the bundle's
+    // fail-closed artifact gate rejects the run for a missing sample.
     if let Some(dir) = std::env::var_os("MONGRELDB_HOT_METRICS_OUT") {
         let path = std::path::PathBuf::from(&dir);
         if let Some(parent) = path.parent() {
@@ -126,6 +128,8 @@ async fn metrics_export_includes_hot_fallback_block() {
             }
         }
         let _ = std::fs::write(&path, body.as_bytes());
+    } else {
+        println!("-----BEGIN /metrics sample-----\n{body}\n-----END /metrics sample-----");
     }
 
     // Every HELP/TYPE preamble required by the spec must be present.
