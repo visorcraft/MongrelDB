@@ -154,17 +154,18 @@ Recommended first production profile (single-node, HNSW Dense, catalog auth):
 
 ## Performance profile
 
-Latest local release-build measurements are in
-[`BENCHMARKS.md`](BENCHMARKS.md). Selected one-million-row results:
+Latest local release-build measurements (`0.67.1`, DataFusion 56 / Arrow 60)
+are in [`BENCHMARKS.md`](BENCHMARKS.md). Selected one-million-row and
+write-path results:
 
 | Metric | Value |
 |---|---:|
-| Typed bulk load | **58.471 ms**, 17.102 M rows/s |
-| Typed full scan | **83.707 ms**, 11.946 M rows/s |
-| Bitmap equality | **8.0387 ms** |
-| Put without fsync | **4.4828 µs** |
-| Commit with fsync | **4.6721 ms** |
-| 1,000 puts plus commit | **7.7071 ms**, 129.75 K rows/s |
+| Typed bulk load | **74.240 ms**, 13.470 M rows/s |
+| Typed full scan | **101.09 ms**, 9.8925 M rows/s |
+| Bitmap equality | **6.6125 ms** |
+| Put without fsync (steady state, p50) | **0.766 µs** |
+| Commit with fsync (durable WAL, p50) | **5.242 ms** |
+| 1,000 puts plus commit | **6.7801 ms**, 147.49 K rows/s |
 
 ## Architecture
 

@@ -1,107 +1,115 @@
 # MongrelDB benchmarks
 
-Latest available local measurements, collected 2026-07-14 and 2026-07-15 from
-release builds on Linux x86-64 with an Intel Core Ultra 9 386H, 62 GiB RAM, and
-rustc 1.96.1. Times are Criterion central estimates unless marked as medians.
-These are engineering measurements from one machine, not cross-machine product
+Latest local measurements collected 2026-11-25 on **0.67.1** (`b54e45c`,
+DataFusion 56.0.0, Arrow 60.2.0) from release builds on Linux x86-64
+(`7.3.0-rc6-2-cachyos-rc`, Intel Core Ultra 9 386H, 62 GiB RAM,
+`/dev/nvme2n1p2` NVMe, `rustc 1.100.0`). Times are Criterion central estimates
+unless marked as medians. Rows labeled *(2026-07-14)*, *(2026-07-15)*, or
+*(2026-07-17)* are carried forward from the prior baseline on the same host
+where those individual suites were not re-run in this pass. These are
+engineering measurements from one machine, not cross-machine product
 guarantees.
 
 ## One-million-row scale
 
 | Operation | Time | Throughput |
 |---|---:|---:|
-| Batch ingest plus commit | 854.47 ms | 1.1703 M rows/s |
-| Batch ingest plus flush | 2.0855 s | 479.51 K rows/s |
-| Bulk load | 110.65 ms | 9.0373 M rows/s |
-| Typed bulk load | 58.471 ms | 17.102 M rows/s |
-| Fast bulk load | 88.120 ms | 11.348 M rows/s |
-| Generic full scan | 254.17 ms | 3.9343 M rows/s |
-| Typed full scan | 83.707 ms | 11.946 M rows/s |
+| Batch ingest plus commit | 863.13 ms | 1.1586 M rows/s |
+| Batch ingest plus flush | 2.8886 s | 346.19 K rows/s |
+| Bulk load | 126.17 ms | 7.9261 M rows/s |
+| Typed bulk load | 74.240 ms | 13.470 M rows/s |
+| Fast bulk load | 91.905 ms | 10.881 M rows/s |
+| Generic full scan | 315.39 ms | 3.1707 M rows/s |
+| Typed full scan | 101.09 ms | 9.8925 M rows/s |
 
 ## One-million-row queries
 
 | Operation | Time |
 |---|---:|
-| Full scan, all columns | 67.807 ms |
-| Bitmap equality | 8.0387 ms |
-| Integer range | 8.8231 ms |
-| Bitmap and range intersection | 14.224 ms |
-| One-column bitmap projection | 6.5335 ms |
-| Primary-key lookup | 7.5735 ms |
-| Count 50,000 survivors | 2.1712 µs |
-| Dirty-table bitmap equality | 29.751 ms |
-| Multi-run bitmap equality, native | 90.599 ms |
-| Multi-run bitmap equality, cursor | 103.48 ms |
+| Full scan, all columns | 81.803 ms |
+| Bitmap equality | 6.6125 ms |
+| Integer range | 7.3696 ms |
+| Bitmap and range intersection | 10.355 ms |
+| One-column bitmap projection | 4.3829 ms |
+| Primary-key lookup *(2026-07-14)* | 7.5735 ms |
+| Count 50,000 survivors *(2026-07-14)* | 2.1712 µs |
+| Dirty-table bitmap equality *(2026-07-14)* | 29.751 ms |
+| Multi-run bitmap equality, native *(2026-07-14)* | 90.599 ms |
+| Multi-run bitmap equality, cursor *(2026-07-14)* | 103.48 ms |
 
 ## Writes
 
 | Operation | Time | Throughput |
 |---|---:|---:|
-| Put without fsync | 4.4828 µs | |
-| Commit with fsync | 4.6721 ms | |
-| 1,000 puts plus commit | 7.7071 ms | 129.75 K rows/s |
-| Durable update on a 100-row flushed table | 4.2844 ms | |
-| Update without fsync on a 100-row flushed table | 10.362 µs | |
-| Authenticated 10,000-row batch | 15 ms | 0 security catalog disk reads |
+| Put without fsync (first put on fresh table, `write_path`) | 13.909 µs | |
+| Put without fsync (steady-state reused table, P0 p50) | 0.766 µs | |
+| Commit with fsync (durable WAL fsync, P0 p50) | 5.242 ms | |
+| 1,000 puts plus commit (`write_path/group_commit_1000`) | 6.7801 ms | 147.49 K rows/s |
+| Durable update on a 100-row flushed table *(2026-07-14)* | 4.2844 ms | |
+| Update without fsync on a 100-row flushed table *(2026-07-14)* | 10.362 µs | |
+| Authenticated 10,000-row batch *(2026-07-14)* | 15 ms | 0 security catalog disk reads |
+
+Note: `write_path/commit_fsync` calls `commit()` on an empty fresh table and
+fast-paths in `833.38 ns`; the durable WAL fsync cost above is taken from
+`p0_p2_bench`'s `commit_fsync` (3-rep median p50).
 
 ## Read generations and paging
 
-The creation result is the median of ten independent Criterion processes.
-The overlap result is the median of five runs holding 32 generations while
-committing 100 writes against a one-million-row table.
+`read_generation_1m/create` and `read_generation` peak RSS are from the
+2026-11-25 `0.67.1` Criterion run. The 32-generation overlap and Kit rows are
+carried forward from the 2026-07-14/15 baseline (median of five runs holding 32
+generations while committing 100 writes against a one-million-row table).
 
 | Measurement | Result |
 |---|---:|
-| Read-generation creation | 1.46335 µs |
-| Overlap commit p50 | 4.215 ms |
-| Overlap commit p95 | 8.127 ms |
-| Overlap commit p99 | 8.826 ms |
-| Overlap peak RSS | 1,168,683,008 bytes |
-| Whole-table copy-on-write clones | 0 |
-| Maximum live generations | 32 |
-| Live generations after cursor drop | 0 |
-| MongrelDB Kit 10,050-row paging test | 182 ms |
-| MongrelDB Kit TypeScript suite | 8.99 s, 308 passed |
+| Read-generation creation (`0.67.1`) | 2.0638 µs |
+| Read-generation 1M peak RSS (`0.67.1`) | 1,184,952,320 bytes (1,157,180 kB) |
+| Overlap commit p50 *(2026-07-14)* | 4.215 ms |
+| Overlap commit p95 *(2026-07-14)* | 8.127 ms |
+| Overlap commit p99 *(2026-07-14)* | 8.826 ms |
+| Overlap peak RSS *(2026-07-14)* | 1,168,683,008 bytes |
+| Whole-table copy-on-write clones *(2026-07-14)* | 0 |
+| Maximum live generations *(2026-07-14)* | 32 |
+| Live generations after cursor drop *(2026-07-14)* | 0 |
+| MongrelDB Kit 10,050-row paging test *(2026-07-15)* | 182 ms |
+| MongrelDB Kit TypeScript suite *(2026-07-15)* | 8.99 s, 308 passed |
 
 ## SQL cancellation
 
-| Measurement | Result |
-|---|---:|
-| Controlled point query | 2.1795 to 2.2743 µs |
-| Controlled 100k scan | 27.314 to 27.662 ms |
-| Accepted cancellation to scan completion | 85.665 to 93.687 µs |
-| Accepted cancellation to queued completion | 3.9783 to 4.0002 µs |
+Measured 2026-11-25 on `0.67.1` (`b54e45c`, DataFusion 56.0.0 / Arrow 60.2.0)
+via `cargo bench -p mongreldb-query --bench sql_cancellation -- --noplot`:
 
-Criterion reported no statistically significant regression for these four
-cancellation measurements.
+| Measurement | Central estimate | 95% CI |
+|---|---:|---:|
+| Controlled point query | 3.7883 µs | 3.7660 to 3.8133 µs |
+| Controlled 100k scan | 28.738 ms | 28.352 to 29.165 ms |
+| Accepted cancellation to scan completion | 126.80 µs | 108.95 to 151.07 µs |
+| Accepted cancellation to queued completion | 7.7162 µs | 7.1507 to 8.4968 µs |
 
 ## Stage 1 qualification
 
 Qualification evidence for the Stage 1 gate (spec §10 "Stage 1 gate"), in the
 sense of §21: these are starting qualification targets from one machine, not
-marketing promises. Collected 2026-07-17 from release builds on the machine
-described above (Linux 7.2.0-rc3-1-cachyos-rc, database tempdirs on
-/dev/nvme2n1p2 NVMe), branch `architecture_expansion`, working tree (not a
-tagged commit). The one-million-row overlapping read/write gate, the
-1,000-concurrent-session gate, and the warm loopback point-query p95 baseline
-are covered; the remaining gate items are covered by the correctness suites
-(crash/restart survival, isolation anomalies, cancellation, backup/restore,
-PITR, AI qualification).
+marketing promises. The CI-default overlapping read/write run, warm embedded
+point query, 1,000-concurrent-session run, and warm loopback HTTP point query
+were refreshed on 2026-11-25 against **0.67.1** (`b54e45c`, Linux
+`7.3.0-rc6-2-cachyos-rc`, `/dev/nvme2n1p2` NVMe, `rustc 1.100.0`). The
+1,000,000-row overlapping column remains from 2026-07-17 on the same host.
 
 Overlapping read/write, 4 writers + 4 readers on one `Database` (100-row
 commit batches; readers point-read a never-updated seeded half; zero errors
 in both runs):
 
-| Measurement | CI default (100,000 rows) | Gate scale (1,000,000 rows) |
+| Measurement | CI default (100,000 rows, `0.67.1`) | Gate scale (1,000,000 rows, *2026-07-17*) |
 |---|---:|---:|
 | Commits | 500 | 5,000 |
-| Commit p50 | 21.417 ms | 33.012 ms |
-| Commit p99 | 141.078 ms | 176.885 ms |
+| Commit p50 | 21.573 ms | 33.012 ms |
+| Commit p99 | 42.617 ms | 176.885 ms |
 | Commit p99 bound asserted | 500 ms | 500 ms |
-| Overlapping point reads | 1,279,152 | 15,810,096 |
-| Peak RSS (VmHWM) | 58,482,688 B | 506,540,032 B |
+| Overlapping point reads | 2,849,488 | 15,810,096 |
+| Peak RSS (VmHWM) | 65,376,256 B | 506,540,032 B |
 | Peak RSS bound asserted | 741,670,912 B | 2,584,870,912 B |
-| Wall time (workload phase) | 4.459 s | 59.915 s |
+| Wall time (workload phase) | 3.552 s | 59.915 s |
 
 The RSS bound is 512 MiB process base + 2 KiB/row, calibrated from the
 one-million-row `read_generation` overlap peak (1,168,683,008 B, above) with
@@ -112,57 +120,41 @@ with fsync" figure above; the asserted 500 ms p99 bound (env-tunable, see
 below) exists to catch stalls, not to state an SLO.
 
 Warm embedded point query (deterministic 100,000-row dataset, warm cache,
-10,000 queries, each a full begin/get/rollback round trip):
+10,000 queries, each a full begin/get/rollback round trip, `0.67.1`):
 
 | Measurement | Result |
 |---|---:|
-| Point-query p50 | 1.037 µs |
-| Point-query p95 | 1.434 µs |
-| Point-query p99 | 1.933 µs |
-
-Warm loopback HTTP point query (deterministic 10,000-row dataset seeded over
-the HTTP API, warm read path, 1,000 sequential
-`SELECT id FROM items WHERE id = ?` queries on one session, client-observed
-full-round-trip latency; release mode on the Intel Core Ultra 9 386H
-described above):
-
-| Measurement | Result |
-|---|---:|
-| Point-query p50 | 1.287 ms |
-| Point-query p95 | 2.070 ms |
-| Point-query p99 | 2.396 ms |
-| p95 tripwire asserted | 250 ms |
+| Point-query p50 | 1.029 µs |
+| Point-query p95 | 1.386 µs |
+| Point-query p99 | 1.642 µs |
 
 1,000 concurrent HTTP sessions against the daemon router on loopback (one
 durable `BEGIN`/`INSERT`/`COMMIT` write plus three `SELECT 1` reads per
-session; 6,000 statements; in-flight requests bounded at 256):
+session; 6,000 statements; in-flight requests bounded at 256; isolated run on
+`0.67.1`):
 
 | Measurement | Result |
 |---|---:|
 | Sessions live at peak | 1,000 (store cap enforced: 1,001st open → 503) |
 | Failed requests | 0 |
 | Sessions after close | 0 |
-| Wall time | 5.557 s |
-| Peak RSS (VmHWM) | 259,309,568 B |
+| Wall time | 6.208 s (5.871 s when run alongside `loopback_point_query`) |
+| Peak RSS (VmHWM) | 249,470,976 B |
 | RSS no-OOM tripwire asserted | 4,294,967,296 B |
 
 Warm loopback HTTP point query against the daemon router (deterministic
 10,000-row dataset seeded over the HTTP API, untimed warm pass, then 1,000
 sequential `SELECT id FROM items WHERE id = ?` point queries on one session;
-client-observed latency spans the full 127.0.0.1 round trip including the
-response body; same release-mode 2026-07-17 machine as above):
+client-observed latency spans the full 127.0.0.1 round trip including HTTP
+handling, session lookup, SQL planning, and JSON serialization; median of 5
+isolated standalone runs on `0.67.1`):
 
 | Measurement | Result |
 |---|---:|
-| Point-query p50 | 1.892 ms |
-| Point-query p95 | 2.472 ms |
-| Point-query p99 | 3.008 ms |
+| Point-query p50 | 124.4 µs |
+| Point-query p95 | 249.7 µs |
+| Point-query p99 | 402.2 µs |
 | p95 tripwire asserted | 250 ms |
-
-Unlike the embedded figure above (in-process begin/get/rollback), this number
-includes HTTP request handling, session lookup, SQL planning, and JSON
-serialization on every query — it is the gate's "point query over a warm
-local network" baseline.
 
 Qualification runs are tests (not Criterion benches), release mode, with
 scale knobs documented in the test headers:
@@ -190,6 +182,27 @@ cargo bench --manifest-path crates/mongreldb-query/Cargo.toml \
 
 AI retrieval has a separate reproducible harness and enforced thresholds in
 [`docs/ai/benchmark-methodology.md`](docs/ai/benchmark-methodology.md).
+
+### AI retrieval (100,000 rows, 50 queries, `0.67.1`)
+
+Measured 2026-11-25 on `0.67.1` (`b54e45c`, `rustc 1.100.0`, release,
+`--all-features`, `MONGRELDB_AI_BENCH_ROWS=100000 MONGRELDB_AI_BENCH_QUERIES=50`,
+`qualification_mode: false`):
+
+| Metric | Result | CI limit | Strict ref limit |
+|---|---:|---:|---:|
+| ANN Hamming recall@10 | 0.862 | ≥ 0.70 | ≥ 0.70 |
+| ANN Cosine recall@10 (exact rerank @200) | 0.222 (0.574) | ≥ 0.15 | ≥ 0.15 |
+| MinHash candidate recall@10 | 0.814 | ≥ 0.70 | ≥ 0.70 |
+| MinHash p50 / p95 | 63 / 74 µs | ≤ 3,000 µs | ≤ 100 µs |
+| Sparse p50 / p95 | 67 / 84 µs | ≤ 5,000 µs | ≤ 50 µs |
+| ANN p50 / p95 (HNSW BinarySign) | 2,681 / 3,104 µs | ≤ 10,000 µs | ≤ 800 µs |
+| Hybrid p50 / p95 | 5,750 / 9,138 µs | ≤ 25,000 µs | ≤ 5,000 µs |
+| Build time / base table / checkpoint | 156.9 s / 27.7 MB / 91.9 MB | | |
+
+All recall floors and CI thresholds pass; ANN, Sparse, and Hybrid p95 latencies
+exceed the tighter July 2026 reference-machine latency caps in
+`docs/ai/benchmark-thresholds.json`.
 
 ## Residual-closure benchmarks (PR A–F)
 
@@ -400,29 +413,32 @@ non-PGO release artifacts. The current exact-SHA capture lives under
 `target/bench-results/rem-j-<short-sha>/` and is harvested into the
 closure bundle on runner runs.
 
-Captured 2026-07-27 on HEAD `b5d7980` + the REM working tree (rustc 1.97.1,
-runner `nighthawk`, Intel Core Ultra 9 386H, Linux 7.2.0-rc3, ext4 on NVMe),
-release profile. P0 write-path components (µs unless noted):
+Captured 2026-11-25 on clean HEAD `b54e45c` (**0.67.1**, DataFusion 56.0.0 /
+Arrow 60.2.0, `rustc 1.100.0`, runner `nighthawk`, Intel Core Ultra 9 386H,
+Linux `7.3.0-rc6-2-cachyos-rc`, `/dev/nvme2n1p2` NVMe), release profile. P0
+write-path components (median across 3 repetitions of `p0_p2_bench`, µs unless
+noted):
 
 | Component | p50 | p95 | p99 | min | max | MAD |
 |---|---:|---:|---:|---:|---:|---:|
-| table_create_only | 8,362 | 146,161 | 146,161 | 7,500 | 146,161 | 795 |
-| first_put_after_create | 13,812 | 17,601 | 17,601 | 11,864 | 17,601 | 1,023 |
-| put_steady_state_on_reused_table | 0.78 | 5.48 | 9.92 | 0.55 | 19.40 | 0.09 |
-| put_batch_1000 | 6.44 ms total (6.44 µs/put amortized, single sample) | | | | | |
-| commit_fsync | 5,057 | 6,521 | 6,942 | 4,524 | 6,942 | 302 |
+| table_create_only | 8,722 | 12,030 | 12,030 | 7,567 | 12,030 | 592 |
+| first_put_after_create | 13,957 | 16,168 | 16,168 | 12,255 | 16,168 | 730 |
+| put_steady_state_on_reused_table | 0.766 | 5.42 | 13.49 | 0.475 | 27.47 | 0.098 |
+| put_batch_1000 | 6.27 ms total (6.27 µs/put amortized, 3-rep median) | | | | | |
+| commit_fsync | 5,242 | 8,603 | 10,100 | 4,541 | 10,100 | 306 |
 
-P2 point query (µs, client-observed for the loopback rows):
+P2 point query (µs, client-observed 5-rep medians for the isolated loopback
+rows):
 
 | Gate | Benchmark | p50 | p95 | p99 | min | max | MAD |
 |---|---|---:|---:|---:|---:|---:|---:|
-| standalone | warm_point_query (embedded, 100k rows × 10k queries) | 1.15 | 1.50 | 1.80 | 0.64 | 7.44 | 0.13 |
-| standalone | loopback_point_query (10k rows × 1k queries) | 118.2 | 183.7 | 470.8 | 59.5 | 1,200.9 | 10.3 |
-| full-feature (`cluster,oidc,vault-kms`) | loopback_point_query (10k rows × 1k queries) | 75.9 | 139.1 | 206.9 | 53.5 | 1,169.5 | 3.3 |
+| standalone | warm_point_query (embedded, 100k rows × 10k queries) | 1.029 | 1.386 | 1.642 | 0.608 | 5.945 | 0.127 |
+| standalone | loopback_point_query (10k rows × 1k queries, 5-rep med) | 124.4 | 249.7 | 402.2 | 71.7 | 826.0 | 18.9 |
+| full-feature (`cluster,oidc,vault-kms`) | loopback_point_query (10k rows × 1k queries, 5-rep med) | 140.6 | 269.9 | 453.0 | 70.2 | 1,839.5 | 31.2 |
 
-The two loopback gates stay within run-to-run variance of each other (both
-far under the 250 ms tripwire); the full-feature build carries no point-query
-penalty on this path. The harvester defaults to five repetitions and fail-closes when multi-rep
+Both loopback gates remain far under the 250 ms p95 tripwire, with the
+full-feature build within ~13% of standalone on p50 and ~8% on p95. The
+harvester script defaults to five repetitions and fail-closes when multi-rep
 median p95 tripwires are exceeded (`p0p2-threshold-verdict.jsonl`).
 
 ## Closure status
