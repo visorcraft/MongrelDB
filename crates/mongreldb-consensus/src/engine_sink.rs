@@ -2414,7 +2414,8 @@ pub fn open_engine_group(config: &EngineGroupConfig) -> Result<EngineGroupParts,
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::group::{ConsensusGroup, GroupConfig};
+    use crate::error::ConsensusError;
+    use crate::group::{ConsensusGroup, GroupCommitReceipt, GroupConfig};
     use crate::identity::CommandKind;
     use crate::network::InMemoryTransport;
     use mongreldb_core::catalog_cmds::{
@@ -2974,6 +2975,44 @@ mod tests {
         );
     }
 
+    /// Propose `envelope` through whichever node currently leads, retrying
+    /// while leadership is in flux. [`ConsensusGroup::wait_leader`] only
+    /// proves a leader was *seen* at one instant: openraft 0.10 can move or
+    /// drop leadership before the proposal lands, which surfaces as
+    /// `NotLeader` with a hint or with `None` mid-election. Unwrapping the
+    /// first attempt turned that race into a load-sensitive flake. A
+    /// `NotLeader` rejection happens before replication, and a retry reuses
+    /// the envelope's `command_id`, so the apply stays idempotent.
+    async fn propose_via_leader<T: crate::network::RaftTransport>(
+        group_a: &ConsensusGroup<T>,
+        group_b: &ConsensusGroup<T>,
+        kind: CommandKind,
+        envelope: CommandEnvelope,
+    ) -> Result<GroupCommitReceipt, ConsensusError> {
+        let deadline = tokio::time::Instant::now() + LEADER_TIMEOUT;
+        loop {
+            let target = match group_a.wait_leader(LEADER_TIMEOUT).await {
+                Ok(leader_id) if leader_id == group_a.node_id() => group_a,
+                Ok(_) => group_b,
+                Err(_) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            match target
+                .propose(kind, envelope.clone(), &ExecutionControl::default())
+                .await
+            {
+                Ok(receipt) => return Ok(receipt),
+                Err(ConsensusError::NotLeader { .. }) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
     #[tokio::test]
     async fn spilled_commit_proposal_applies_identical_rows_on_replica() {
         // Two members of one raft group over one shared transport.
@@ -3008,14 +3047,14 @@ mod tests {
         group_b.wait_leader(LEADER_TIMEOUT).await.unwrap();
 
         // The table exists on both replicas through the catalog command.
-        let receipt = group_a
-            .propose(
-                CommandKind::Catalog,
-                create_table_envelope(1, "t", 1),
-                &ExecutionControl::default(),
-            )
-            .await
-            .unwrap();
+        let receipt = propose_via_leader(
+            &group_a,
+            &group_b,
+            CommandKind::Catalog,
+            create_table_envelope(1, "t", 1),
+        )
+        .await
+        .unwrap();
         group_b
             .wait_applied_index(receipt.position.index, LEADER_TIMEOUT)
             .await
@@ -3024,20 +3063,7 @@ mod tests {
         // A real spilled commit, translated at proposal construction.
         let (_dir, records, table_id) = standalone_spilled_commit();
         let envelope = build_transaction_envelope([7u8; 16], &records).unwrap();
-        // openraft 0.10 may transfer leadership before this payload is
-        // proposed. Send it through whichever node is leader.
-        let leader_id = group_a.wait_leader(LEADER_TIMEOUT).await.unwrap();
-        let leader = if leader_id == group_a.node_id() {
-            &group_a
-        } else {
-            &group_b
-        };
-        let receipt = leader
-            .propose(
-                CommandKind::Transaction,
-                envelope,
-                &ExecutionControl::default(),
-            )
+        let receipt = propose_via_leader(&group_a, &group_b, CommandKind::Transaction, envelope)
             .await
             .unwrap();
         group_b
