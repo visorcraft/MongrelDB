@@ -50,7 +50,9 @@ Bitmap) when pins are active.
 
 `Database::rebuild_indexes(table)` / `rebuild_all_indexes()` reconstruct HOT
 and every secondary from runs + mutable run + memtable. Use when a fullscan
-still finds a row that PK or equality listing misses.
+still finds a row that PK or equality listing misses. Winners are indexed in
+ascending `RowId` order, so rebuilding the same table state yields the same
+graph-backed ANN index (and the same recall) every time.
 
 Primary-key lookup also **falls back** to a targeted PK-column scan when the
 HOT map misses a key that may still be live (self-heal for rare desync).

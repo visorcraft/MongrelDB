@@ -4397,7 +4397,16 @@ impl Table {
             .iter()
             .map(|c| (c.name.as_str(), c.id))
             .collect();
-        for (_rid, (stamp, row)) in winners.drain() {
+        // Index in ascending `RowId` order. `HashMap` iteration order is
+        // randomly seeded per process, and the graph-backed ANN backends
+        // (HNSW, DiskANN) and the PQ/IVF trainers are insertion-order
+        // sensitive: draining the map directly made `rebuild_indexes` produce
+        // a different graph — and different recall — in every process,
+        // defeating the backends' fixed-seed RNGs. A canonical order makes a
+        // rebuild of the same table state byte-for-byte reproducible.
+        let mut winners: Vec<(RowId, (VersionStamp, Row))> = winners.into_iter().collect();
+        winners.sort_by_key(|(rid, _)| *rid);
+        for (_rid, (stamp, row)) in winners {
             if row.deleted {
                 // Tombstone: nothing to index. Anything that was about to be
                 // promoted under this rid is suppressed by the merge above.
@@ -4498,7 +4507,12 @@ impl Table {
                     }
                 }
             }
-            for row in historical.into_values() {
+            // Same canonical `RowId` order as the winner loop above — the
+            // pin-needed rows are appended to the same order-sensitive ANN
+            // graphs and must not follow `HashMap` iteration order.
+            let mut historical: Vec<Row> = historical.into_values().collect();
+            historical.sort_by_key(|row| row.row_id);
+            for row in historical {
                 self.index_secondary_membership_only(&row);
             }
         }
@@ -16449,5 +16463,125 @@ mod rem001_multi_run_hlc_authority {
             commit_ts: None,
         };
         assert!(a.is_newer_than(b));
+    }
+}
+
+// =========================================================================
+// `rebuild_indexes` determinism. The graph-backed ANN backends (HNSW,
+// DiskANN) and the PQ/IVF trainers are insertion-order sensitive, so the
+// rebuild must feed them in a canonical order. Draining the winner
+// `HashMap` directly made every process build a different graph — and get
+// a different recall — from identical table state, which is what made the
+// churn nightly fail non-reproducibly on `ann_hnsw_binary_sign`.
+// The tests live inside this module to reach the private `ann` field.
+// =========================================================================
+
+#[cfg(test)]
+mod rebuild_indexes_determinism_tests {
+    use super::*;
+    use crate::memtable::Value;
+    use crate::schema::{AnnOptions, IndexOptions, TypeId};
+    use tempfile::tempdir;
+
+    fn binary_sign_hnsw_schema() -> Schema {
+        Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "embedding".into(),
+                    ty: TypeId::Embedding { dim: 8 },
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![IndexDef {
+                name: "ann".into(),
+                column_id: 2,
+                kind: IndexKind::Ann,
+                predicate: None,
+                options: IndexOptions {
+                    ann: Some(AnnOptions::default()),
+                    ..IndexOptions::default()
+                },
+            }],
+            colocation: vec![],
+            constraints: Default::default(),
+            clustered: false,
+        }
+    }
+
+    /// Deterministic sign-pattern embeddings: `pk` selects one of the 256
+    /// 8-bit signatures and `salt` flips one bit, so re-puts of the same
+    /// primary key carry a different vector (stale nodes in the graph).
+    fn embedding(pk: i64, salt: u8) -> Vec<f32> {
+        (0..8)
+            .map(|bit| {
+                let set = ((pk as u8) ^ salt) & (1 << bit) != 0;
+                if set {
+                    1.0
+                } else {
+                    -1.0
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn rebuild_indexes_yields_identical_ann_checkpoint_for_identical_state() {
+        let dir = tempdir().unwrap();
+        let db = crate::Database::create(dir.path()).unwrap();
+        db.create_table("t", binary_sign_hnsw_schema()).unwrap();
+        let handle = db.table("t").unwrap();
+        let mut table = handle.lock();
+
+        // Spread the rows across a durable run and the memtable, and re-put
+        // some primary keys so the rebuild folds multiple versions per rid.
+        for pk in 1..=400_i64 {
+            table
+                .put(vec![
+                    (1, Value::Int64(pk)),
+                    (2, Value::Embedding(embedding(pk, 0))),
+                ])
+                .expect("put");
+        }
+        table.commit().expect("commit");
+        table.force_flush().expect("flush");
+        for pk in 1..=200_i64 {
+            table
+                .put(vec![
+                    (1, Value::Int64(pk)),
+                    (2, Value::Embedding(embedding(pk, 0x5a))),
+                ])
+                .expect("re-put");
+        }
+        table.commit().expect("commit");
+
+        table.rebuild_indexes().expect("first rebuild");
+        let first = table.ann[&2].freeze();
+        table.rebuild_indexes().expect("second rebuild");
+        let second = table.ann[&2].freeze();
+
+        // 600 rows means a coincidentally canonical HashMap order is
+        // impossible; any difference is the iteration order leaking into
+        // the graph.
+        assert!(
+            !first.is_empty(),
+            "ANN checkpoint must be populated after rebuild"
+        );
+        assert_eq!(
+            first, second,
+            "rebuild_indexes must index winners in a canonical order so the \
+             ANN graph is reproducible for identical table state"
+        );
     }
 }
