@@ -435,7 +435,12 @@ churn_seed_summary() {
   # Extra required records (seed_determinism).
   while IFS= read -r record; do
     [[ -z "$record" ]] && continue
-    if ! printf '%s\n' "$harvested" | /usr/bin/grep -qF "\"test\":\"${record}\""; then
+    # Pure-bash fixed-string substring test. Piping the harvest into
+    # `grep -q` raced under `pipefail`: `grep -q` exits on the first match
+    # and the still-writing `printf` then took SIGPIPE (141), which the
+    # pipeline surfaced as a non-zero status and this check misread as a
+    # missing record — intermittently, and more often under load.
+    if [[ "$harvested" != *"\"test\":\"${record}\""* ]]; then
       echo "  [FAIL] seed $seed — missing required record $record" >&2
       status=1
     fi
@@ -948,7 +953,8 @@ EOF
   fi
   local summary
   set +e
-  summary="$(churn_seed_summary 1 0 "$FIXTURES/churn-families-complete.jsonl" 2>/dev/null)"
+  summary="$(churn_seed_summary 1 0 "$FIXTURES/churn-families-complete.jsonl" \
+    2>"$SELF_TEST_DIR/churn-seed-summary.stderr")"
   outcome=$?
   set -e
   if [[ "$outcome" -eq 0 ]] \
@@ -958,6 +964,10 @@ EOF
     passed=$((passed + 1))
   else
     failures+=("churn_seed_summary_complete_passes")
+    # This check reads only static fixtures, so a failure is environmental
+    # (resource pressure under a concurrent build, not the contract). Show
+    # the helper's own diagnostics instead of failing silently.
+    sed 's/^/         /' "$SELF_TEST_DIR/churn-seed-summary.stderr" >&2 || true
   fi
 
   # 16. Wrong family count: one family missing from a seed must fail (§13.10).
@@ -1297,16 +1307,17 @@ EOF
   baseline_sha="$(jq -er '
       [.surfaces[].baseline_sha] | unique
       | if length == 1 then .[0] else error("baseline SHAs differ") end
-    ' "$REPO_ROOT/docs/ai/p0p2-baseline-ratios.json")"
+    ' "$REPO_ROOT/docs/ai/p0p2-baseline-ratios.json" 2>"$SELF_TEST_DIR/p0p2-baseline.stderr")"
   baseline_ok=$?
   if [[ "$baseline_ok" -eq 0 ]]; then
-    git -C "$REPO_ROOT" cat-file -e "$baseline_sha^{commit}" 2>/dev/null \
+    git -C "$REPO_ROOT" cat-file -e "$baseline_sha^{commit}" \
       && git -C "$REPO_ROOT" cat-file -e \
-        "$baseline_sha:crates/mongreldb-core/tests/p0_p2_bench.rs" 2>/dev/null \
+        "$baseline_sha:crates/mongreldb-core/tests/p0_p2_bench.rs" \
       && git -C "$REPO_ROOT" cat-file -e \
-        "$baseline_sha:crates/mongreldb-core/tests/qualification.rs" 2>/dev/null \
+        "$baseline_sha:crates/mongreldb-core/tests/qualification.rs" \
       && git -C "$REPO_ROOT" cat-file -e \
-        "$baseline_sha:crates/mongreldb-server/tests/scale_test.rs" 2>/dev/null
+        "$baseline_sha:crates/mongreldb-server/tests/scale_test.rs" \
+        2>>"$SELF_TEST_DIR/p0p2-baseline.stderr"
     baseline_ok=$?
   fi
   set -e
@@ -1315,6 +1326,7 @@ EOF
     passed=$((passed + 1))
   else
     failures+=("p0p2_baseline_sha_contains_benchmark_surfaces")
+    sed 's/^/         /' "$SELF_TEST_DIR/p0p2-baseline.stderr" >&2 || true
   fi
 
 
