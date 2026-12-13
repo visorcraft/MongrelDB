@@ -63,7 +63,7 @@ If you touched performance-sensitive code, also run the relevant benchmarks:
 ```sh
 cargo bench -p mongreldb-core --bench scale           # ingest + scan throughput
 cargo bench -p mongreldb-core --bench filtered_query   # pushdown filter speed
-cargo run -p mongreldb-perf --release --bin compare mongrel  # cross-engine matrix
+cargo run -p mongreldb-perf --release --bin compare            # vs SQLite and DuckDB
 ```
 
 ## What we look for in a review

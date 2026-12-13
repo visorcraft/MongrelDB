@@ -53,6 +53,57 @@ Note: `write_path/commit_fsync` calls `commit()` on an empty fresh table and
 fast-paths in `833.38 ns`; the durable WAL fsync cost above is taken from
 `p0_p2_bench`'s `commit_fsync` (3-rep median p50).
 
+## SQLite and DuckDB
+
+Measured 2026-12-13 on **0.67.2** (`0d17193`, DataFusion 56.0.0, Arrow 60.2.0)
+by `cargo run --release -p mongreldb-perf --bin compare`. Release build, Linux
+`7.4.0-rc5-2-cachyos-rc`, Intel Core Ultra 9 386H, 62 GiB RAM,
+`/dev/nvme0n1p5`, `rustc 1.100.0`. One run; times are medians. Same host class
+as the tables above, different kernel and disk. Not a cross-machine guarantee.
+
+`trips` is `id` int64 primary key, `destination` bytes, `cost` float64, `ts`
+int64, plus 50 `cities`. MongrelDB builds a bitmap index on `destination`.
+SQLite and DuckDB have no secondary index in this harness. `cost` is
+`199.99 + row`, so `cost < 250` matches 50 rows. Every destination is
+`City{i % 50}`, so the join matches every trip.
+
+| Column | What the timer includes |
+|---|---|
+| `bulk_insert` | MongrelDB: `bulk_load` after the row vector exists (skips the WAL). SQLite: one transaction of prepared inserts, row vector already built. DuckDB native: appender load **including** building that vector. |
+| `single_*` | Median of 7. MongrelDB: `put` or `delete`, then `commit` (WAL fsync). SQLite and DuckDB: one autocommit statement at that engine's default durability. SQLite's default commits durably. DuckDB's default does not fsync each statement. |
+| `filter` | Median of 5. MongrelDB runs `SELECT id FROM trips WHERE cost < 250` with the result cache cleared. SQLite and DuckDB run `SELECT COUNT(*)` for the same predicate. |
+| `count_star` | Median of 20. MongrelDB SQL `COUNT(*)` reads table metadata. SQLite and DuckDB scan. |
+| `join` | Median of 5. `SELECT COUNT(*)` of `trips` joined to `cities` on destination. MongrelDB clears the result cache first. |
+
+### 100 rows
+
+| Engine | bulk_insert | single_insert_commit | single_update_commit | delete_one | filter | count_star | join |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MongrelDB | 15.94 ms | 5.03 ms | 5.48 ms | 4.97 ms | 85.8 µs | 269.9 µs | 212.9 µs |
+| SQLite (rusqlite) | 5.87 ms | 5.65 ms | 5.92 ms | 5.51 ms | 7.2 µs | 3.5 µs | 5.6 µs |
+| DuckDB native | 9.18 ms | 2.06 ms | 2.04 ms | 1.91 ms | 560.6 µs | 363.9 µs | 1.03 ms |
+
+### 1,000,000 rows
+
+| Engine | bulk_insert | single_insert_commit | single_update_commit | delete_one | filter | count_star | join |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| MongrelDB | 115.88 ms | 5.47 ms | 5.27 ms | 4.91 ms | 580.3 µs | 282.3 µs | 1.36 ms |
+| SQLite (rusqlite) | 227.01 ms | 5.80 ms | 5.41 ms | 5.21 ms | 17.10 ms | 3.28 ms | 25.41 ms |
+| DuckDB native | 298.10 ms | 1.92 ms | 2.25 ms | 1.75 ms | 968.3 µs | 341.0 µs | 3.14 ms |
+
+MongrelDB versus SQLite at 1,000,000 rows on this run: bulk load **2.0×**
+(116 ms / 227 ms), filter **29×** (0.58 ms / 17.1 ms), `COUNT(*)` **12×**
+(0.28 ms / 3.3 ms, metadata versus a scan), join **19×** (1.36 ms / 25.4 ms).
+Single-row insert, update, and delete are a tie at about 5 ms; both wait on a
+durable commit. At 100 rows SQLite's filter, count, and join are faster
+(7.2 µs, 3.5 µs, and 5.6 µs versus 86 µs, 270 µs, and 213 µs).
+
+Encrypted MongrelDB (AES-256-GCM) on the same 1,000,000-row pass: bulk insert
+121.70 ms, filter 686.5 µs, count 271.9 µs, join 1.19 ms.
+
+Parquet and CSV rows in the harness time a file write or a scan of that file,
+not a database insert. Rerun the binary to print them.
+
 ## Read generations and paging
 
 `read_generation_1m/create` and `read_generation` peak RSS are from the
@@ -178,6 +229,7 @@ cargo bench -p mongreldb-core --bench path_matrix -- --noplot
 cargo bench -p mongreldb-core --bench trips -- --noplot
 cargo bench --manifest-path crates/mongreldb-query/Cargo.toml \
   --bench sql_cancellation
+cargo run --release -p mongreldb-perf --bin compare
 ```
 
 AI retrieval has a separate reproducible harness and enforced thresholds in

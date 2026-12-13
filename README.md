@@ -167,6 +167,12 @@ write-path results:
 | Commit with fsync (durable WAL, p50) | **5.242 ms** |
 | 1,000 puts plus commit | **6.7801 ms**, 147.49 K rows/s |
 
+On the 2026-12-13 `mongreldb-perf` compare (`0.67.2`, same machine class),
+1,000,000-row bulk load was **2.0×** SQLite, the selective `cost < 250` filter
+was **29×**, and the join was **19×**. Durable single-row commits matched
+SQLite at about 5 ms. At 100 rows SQLite's reads were faster. Caveats and the
+DuckDB column are in [`BENCHMARKS.md`](BENCHMARKS.md).
+
 ## Architecture
 
 - **Format:** Custom `.sr` sorted-run files (PAX columnar pages with
@@ -453,9 +459,9 @@ database starts a fresh session (re-apply any view-defining migrations then).
 ## Benchmarks
 
 Current release-build measurements, commands, hardware, and methodology live
-in [`BENCHMARKS.md`](BENCHMARKS.md). `crates/mongreldb-perf` remains the
-standalone SQLite and DuckDB comparison harness; rerun it before publishing
-cross-engine claims.
+in [`BENCHMARKS.md`](BENCHMARKS.md), including the 2026-12-13 SQLite and DuckDB
+comparison. Rerun `cargo run --release -p mongreldb-perf --bin compare` before
+replacing those figures.
 
 ## Setup
 
