@@ -142,8 +142,9 @@ pub use handle::{
     HandleAccess, HandleIdentity, OpenIdentity, SecretString,
 };
 pub use index::{
-    AnnDistance, AnnIndex, BitmapIndex, ColumnLearnedRange, FmIndex, HotIndex,
-    IndexFamilyGeneration, IndexGeneration, LearnedIndex, SparseIndex,
+    encode_sparse_text_v1, sparse_terms_from_text_v1, AnnDistance, AnnIndex, BitmapIndex,
+    ColumnLearnedRange, FmIndex, HotIndex, IndexFamilyGeneration, IndexGeneration, LearnedIndex,
+    SparseIndex,
 };
 pub use jobs::{
     CancellationToken, JobError, JobKind, JobProgress, JobRecord, JobRegistry, JobState, JobTarget,

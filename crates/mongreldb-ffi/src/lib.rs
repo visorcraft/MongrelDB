@@ -73,14 +73,16 @@ pub use error::{
 
 // String free.
 pub use build_info::mongreldb_build_info;
-pub use database::mongreldb_free_string;
+pub use database::{mongreldb_free_bytes, mongreldb_free_string};
 
 // Database lifecycle.
 pub use database::{
     mongreldb_create, mongreldb_create_encrypted, mongreldb_create_encrypted_with_credentials,
-    mongreldb_create_table, mongreldb_create_with_credentials, mongreldb_database_close,
-    mongreldb_database_compact, mongreldb_database_compact_table, mongreldb_database_free,
-    mongreldb_database_table_names, mongreldb_drop_table, mongreldb_open, mongreldb_open_encrypted,
+    mongreldb_create_table, mongreldb_create_with_credentials, mongreldb_database_checkpoint,
+    mongreldb_database_close, mongreldb_database_compact, mongreldb_database_compact_table,
+    mongreldb_database_free, mongreldb_database_gc,
+    mongreldb_database_set_history_retention_epochs, mongreldb_database_table_names,
+    mongreldb_drop_table, mongreldb_open, mongreldb_open_encrypted,
     mongreldb_open_encrypted_with_credentials, mongreldb_open_with_credentials,
     mongreldb_rename_table,
 };
@@ -125,8 +127,9 @@ pub use table::{
     mongreldb_ann_rerank_result_count, mongreldb_ann_rerank_result_free,
     mongreldb_ann_rerank_result_hit, mongreldb_database_table, mongreldb_result_count,
     mongreldb_result_free, mongreldb_result_row, mongreldb_row_cell, mongreldb_row_cell_count,
-    mongreldb_table_ann_rerank, mongreldb_table_count, mongreldb_table_delete,
-    mongreldb_table_free, mongreldb_table_put, mongreldb_table_put_batch, mongreldb_table_query,
+    mongreldb_sparse_encode_text_v1, mongreldb_table_ann_rerank, mongreldb_table_bulk_load,
+    mongreldb_table_count, mongreldb_table_delete, mongreldb_table_flush, mongreldb_table_free,
+    mongreldb_table_put, mongreldb_table_put_batch, mongreldb_table_query,
 };
 
 // Hybrid search request.
@@ -137,7 +140,8 @@ pub use search::{
 // Transaction (staging buffer).
 pub use transaction::{
     mongreldb_begin, mongreldb_txn_commit, mongreldb_txn_delete, mongreldb_txn_delete_by_pk,
-    mongreldb_txn_free, mongreldb_txn_put, mongreldb_txn_rollback, mongreldb_txn_upsert,
+    mongreldb_txn_free, mongreldb_txn_put, mongreldb_txn_put_batch, mongreldb_txn_rollback,
+    mongreldb_txn_upsert,
 };
 
 // Auth / users / roles / permissions.

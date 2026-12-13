@@ -4379,8 +4379,10 @@ impl TableHandle {
             .collect())
     }
 
-    /// Fastest ingest path: bulk-load typed columns (Int64/Float64/Bool) in one
-    /// shot, bypassing the per-cell `Value` enum. Returns the commit epoch.
+    /// Coordinated bulk load from typed columns (Int64/Float64/Bool) in a single
+    /// durable transaction. Materializes per-row cells and routes through
+    /// `Database::bulk_load` so constraints, triggers, clustered keys, and
+    /// replication/PITR logging stay enforced. Returns the commit epoch.
     /// Bytes/Embedding columns are not supported here — use `putBatch`.
     #[napi]
     pub fn bulk_load_typed(&self, columns: Vec<TypedColumn>) -> napi::Result<BigInt> {
@@ -4391,9 +4393,23 @@ impl TableHandle {
             .into_iter()
             .map(|c| c.into_native())
             .collect::<napi::Result<Vec<_>>>()?;
-        let handle = self.core()?.table(&self.name).map_err(to_napi)?;
-        let mut g = handle.lock();
-        g.bulk_load_columns(native)
+        let row_count = native.first().map(|(_, c)| c.len()).unwrap_or(0);
+        if native.iter().any(|(_, c)| c.len() != row_count) {
+            return Err(napi::Error::from_reason(
+                "all typed columns must have the same length",
+            ));
+        }
+        let mut rows = Vec::with_capacity(row_count);
+        for row_idx in 0..row_count {
+            let mut cells = Vec::with_capacity(native.len());
+            for (col_id, col) in &native {
+                let val = col.value_at(row_idx).unwrap_or(mongreldb_core::Value::Null);
+                cells.push((*col_id, val));
+            }
+            rows.push(cells);
+        }
+        self.core()?
+            .bulk_load(&self.name, rows)
             .map(|e| BigInt::from(e.0))
             .map_err(to_napi)
     }

@@ -45,8 +45,175 @@ fn hamming(a: &[u8], b: &[u8]) -> Dist {
     d
 }
 
+/// Reusable O(1)-reset visited set backed by generation stamps.
+/// Cloning yields an empty scratch buffer so frozen clones carry no overhead.
+#[derive(Default)]
+struct VisitedSet {
+    marks: Vec<u32>,
+    gen: u32,
+}
+
+impl Clone for VisitedSet {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl VisitedSet {
+    fn reset(&mut self, len: usize) {
+        if self.marks.len() < len {
+            self.marks.resize(len, 0);
+        }
+        self.gen = self.gen.wrapping_add(1);
+        if self.gen == 0 {
+            self.marks.fill(0);
+            self.gen = 1;
+        }
+    }
+
+    #[inline]
+    fn insert(&mut self, node: usize) -> bool {
+        if node >= self.marks.len() {
+            self.marks.resize(node + 1, 0);
+        }
+        let slot = &mut self.marks[node];
+        if *slot == self.gen {
+            false
+        } else {
+            *slot = self.gen;
+            true
+        }
+    }
+}
+
+#[derive(Default)]
+struct BinaryInsertScratch {
+    visited: VisitedSet,
+    candidates: BinaryHeap<Reverse<(Dist, usize)>>,
+    results: BinaryHeap<(Dist, RowId, usize)>,
+    scored: Vec<(Dist, usize)>,
+    evicted: Vec<usize>,
+}
+
+impl Clone for BinaryInsertScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+fn validate_graph_and_compute_in_degree(
+    graph: &[Vec<Vec<usize>>],
+    n: usize,
+    entry: Option<usize>,
+    max_level: i32,
+) -> std::result::Result<Vec<Vec<u32>>, String> {
+    if !(0..=MAX_HNSW_LEVEL).contains(&max_level) {
+        return Err(format!("HNSW max_level {max_level} out of bounds"));
+    }
+    if graph.len() != n {
+        return Err("HNSW graph cardinality mismatch".into());
+    }
+    if n == 0 {
+        if entry.is_some() || max_level != 0 {
+            return Err("empty HNSW graph must have no entry and max_level == 0".into());
+        }
+        return Ok(Vec::new());
+    }
+    let Some(ep) = entry else {
+        return Err("non-empty HNSW graph missing entry point".into());
+    };
+    if ep >= n {
+        return Err("HNSW entry point out of range".into());
+    }
+    let max_layers = (max_level as usize) + 1;
+    if graph[ep].len() != max_layers {
+        return Err("HNSW entry node layer height does not match max_level".into());
+    }
+    for (node, layers) in graph.iter().enumerate() {
+        if layers.is_empty() || layers.len() > max_layers {
+            return Err(format!("HNSW node {node} has invalid layer count"));
+        }
+    }
+    let mut in_degree: Vec<Vec<u32>> = graph
+        .iter()
+        .map(|layers| vec![0u32; layers.len()])
+        .collect();
+    for (src, layers) in graph.iter().enumerate() {
+        for (layer, neighbors) in layers.iter().enumerate() {
+            for &target in neighbors {
+                if target >= n {
+                    return Err(format!(
+                        "HNSW node {src} layer {layer} references out-of-range neighbor {target}"
+                    ));
+                }
+                if layer >= graph[target].len() {
+                    return Err(format!(
+                        "HNSW node {src} layer {layer} references neighbor {target} absent from layer"
+                    ));
+                }
+                in_degree[target][layer] = in_degree[target][layer]
+                    .checked_add(1)
+                    .ok_or_else(|| "HNSW in_degree overflow".to_string())?;
+            }
+        }
+    }
+    Ok(in_degree)
+}
+
+#[derive(serde::Deserialize)]
+struct HnswSerde {
+    bytes_per_vec: usize,
+    m: usize,
+    ef_construction: usize,
+    entry: Option<usize>,
+    max_level: i32,
+    vectors: Vec<Vec<u8>>,
+    row_ids: Vec<RowId>,
+    graph: Vec<Vec<Vec<usize>>>,
+    rng_state: u64,
+}
+
+impl TryFrom<HnswSerde> for Hnsw {
+    type Error = String;
+
+    fn try_from(raw: HnswSerde) -> std::result::Result<Self, Self::Error> {
+        if raw.bytes_per_vec == 0 || raw.m == 0 || raw.ef_construction == 0 {
+            return Err("HNSW header parameters must be non-zero".into());
+        }
+        let n = raw.vectors.len();
+        if raw.row_ids.len() != n {
+            return Err("HNSW vectors/row_ids length mismatch".into());
+        }
+        for (i, v) in raw.vectors.iter().enumerate() {
+            if v.len() != raw.bytes_per_vec {
+                return Err(format!(
+                    "HNSW vector {i} length {} != bytes_per_vec {}",
+                    v.len(),
+                    raw.bytes_per_vec
+                ));
+            }
+        }
+        let in_degree =
+            validate_graph_and_compute_in_degree(&raw.graph, n, raw.entry, raw.max_level)?;
+        Ok(Self {
+            bytes_per_vec: raw.bytes_per_vec,
+            m: raw.m,
+            ef_construction: raw.ef_construction,
+            entry: raw.entry,
+            max_level: raw.max_level,
+            vectors: raw.vectors,
+            row_ids: raw.row_ids,
+            graph: raw.graph,
+            rng_state: raw.rng_state,
+            in_degree,
+            scratch: BinaryInsertScratch::default(),
+        })
+    }
+}
+
 /// HNSW over Hamming distance on packed-bit vectors.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "HnswSerde")]
 pub struct Hnsw {
     bytes_per_vec: usize,
     m: usize,
@@ -57,6 +224,10 @@ pub struct Hnsw {
     row_ids: Vec<RowId>,
     graph: Vec<Vec<Vec<usize>>>, // graph[node][layer] = neighbor ids
     rng_state: u64,
+    #[serde(skip)]
+    in_degree: Vec<Vec<u32>>, // in_degree[node][layer] = exact incoming edge count
+    #[serde(skip)]
+    scratch: BinaryInsertScratch,
 }
 
 impl Hnsw {
@@ -71,6 +242,8 @@ impl Hnsw {
             row_ids: Vec::new(),
             graph: Vec::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15, // fixed seed for reproducibility
+            in_degree: Vec::new(),
+            scratch: BinaryInsertScratch::default(),
         }
     }
 
@@ -111,28 +284,55 @@ impl Hnsw {
         ((-u.ln() * ml) as i32).clamp(0, MAX_HNSW_LEVEL)
     }
 
-    /// Insert a quantized vector bound to `row_id`.
-    pub fn insert(&mut self, bits: Vec<u8>, row_id: RowId) {
-        debug_assert_eq!(bits.len(), self.bytes_per_vec, "quantized length mismatch");
+    /// Checked insertion of a quantized vector bound to `row_id`.
+    pub fn try_insert(&mut self, bits: Vec<u8>, row_id: RowId) -> Result<()> {
+        if bits.len() != self.bytes_per_vec {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "quantized vector length {} does not match expected {}",
+                bits.len(),
+                self.bytes_per_vec
+            )));
+        }
         let node = self.vectors.len();
         let level = self.random_level();
-        self.vectors.push(bits.clone());
+        self.vectors.push(bits);
         self.row_ids.push(row_id);
         self.graph.push((0..=level).map(|_| Vec::new()).collect());
+        self.in_degree.push(vec![0u32; (level + 1) as usize]);
 
         if self.entry.is_none() {
             self.entry = Some(node);
             self.max_level = level;
-            return;
+            return Ok(());
         }
         let entry = self.entry.unwrap();
-        let mut ep: Vec<(Dist, usize)> = vec![(hamming(&bits, &self.vectors[entry]), entry)];
+        let mut ep: Vec<(Dist, usize)> =
+            vec![(hamming(&self.vectors[node], &self.vectors[entry]), entry)];
 
         for lc in ((level + 1)..=self.max_level).rev() {
-            ep = self.search_layer(&bits, ep, 1, lc);
+            ep = Self::search_layer_insert(
+                &self.vectors,
+                &self.row_ids,
+                &self.graph,
+                &mut self.scratch,
+                node,
+                &ep,
+                1,
+                lc as usize,
+            );
         }
         for lc in (0..=level.min(self.max_level)).rev() {
-            let candidates = self.search_layer(&bits, ep.clone(), self.ef_construction, lc);
+            let layer = lc as usize;
+            let candidates = Self::search_layer_insert(
+                &self.vectors,
+                &self.row_ids,
+                &self.graph,
+                &mut self.scratch,
+                node,
+                &ep,
+                self.ef_construction,
+                layer,
+            );
             let m_layer = if lc == 0 { self.m * 2 } else { self.m };
             let mut chosen = candidates.clone();
             chosen.sort_by_key(|(d, _)| *d);
@@ -145,48 +345,57 @@ impl Hnsw {
             // every newly inserted node reachable from the entry point on
             // every layer, including the mandatory layer-0 search graph.
             let bridge = neighbors.first().copied();
-            self.graph[node][lc as usize] = neighbors.clone();
             for &n in &neighbors {
-                let adj = &mut self.graph[n][lc as usize];
-                adj.push(node);
-                if adj.len() > m_layer {
-                    let nv = self.vectors[n].clone();
-                    let neighbor_adj: Vec<usize> = adj.clone();
-                    let mut scored: Vec<(Dist, usize)> = neighbor_adj
-                        .iter()
-                        .map(|&x| (hamming(&nv, &self.vectors[x]), x))
-                        .collect();
-                    scored.sort_by_key(|(d, _)| *d);
-                    let evicted: Vec<usize> =
-                        scored.iter().skip(m_layer).map(|(_, x)| *x).collect();
-                    *adj = scored.iter().take(m_layer).map(|(_, x)| *x).collect();
+                self.in_degree[n][layer] += 1;
+            }
+            self.graph[node][layer] = neighbors.clone();
+            for &n in &neighbors {
+                self.graph[n][layer].push(node);
+                self.in_degree[node][layer] += 1;
+                if self.graph[n][layer].len() > m_layer {
+                    self.scratch.scored.clear();
+                    {
+                        let nv = &self.vectors[n];
+                        for &x in &self.graph[n][layer] {
+                            self.scratch.scored.push((hamming(nv, &self.vectors[x]), x));
+                        }
+                    }
+                    self.scratch.scored.sort_by_key(|(d, _)| *d);
+                    self.scratch.evicted.clear();
+                    self.scratch
+                        .evicted
+                        .extend(self.scratch.scored.iter().skip(m_layer).map(|(_, x)| *x));
+                    let adj = &mut self.graph[n][layer];
+                    adj.clear();
+                    adj.extend(self.scratch.scored.iter().take(m_layer).map(|(_, x)| *x));
+                    for idx in 0..self.scratch.evicted.len() {
+                        let e = self.scratch.evicted[idx];
+                        debug_assert!(self.in_degree[e][layer] > 0);
+                        self.in_degree[e][layer] -= 1;
+                    }
                     // Cascading connectivity preservation (spec §7.4): if an
                     // evicted old node would lose its only incoming edge at
                     // this layer, re-establish a back-edge by adding it to
-                    // the new node's adjacency. The new node's adj may grow
-                    // by one entry; we truncate it below.
-                    for &e in &evicted {
+                    // the new node's adjacency.
+                    for idx in 0..self.scratch.evicted.len() {
+                        let e = self.scratch.evicted[idx];
                         if e == node {
                             continue;
                         }
-                        if !self.has_incoming_edge(e, lc as usize) {
-                            self.preserve_into_new_node_adj(node, e, lc as usize, m_layer);
+                        if !self.has_incoming_edge(e, layer) {
+                            self.preserve_into_new_node_adj(node, e, layer, m_layer);
                         }
                     }
                 }
             }
             // Bridge-owner connectivity invariant (spec §7.4).
-            let still_linked = neighbors
-                .iter()
-                .any(|&n| self.graph[n][lc as usize].contains(&node));
-            if !still_linked {
+            if !self.has_incoming_edge(node, layer) {
                 if let Some(bridge) = bridge {
                     let force_evicted =
-                        self.compute_force_eviction_hamming(bridge, node, lc as usize, m_layer);
-                    self.force_bounded_edge_hamming(bridge, node, lc as usize, m_layer);
+                        self.force_bounded_edge_hamming(bridge, node, layer, m_layer);
                     if let Some(e) = force_evicted {
-                        if e != node && !self.has_incoming_edge(e, lc as usize) {
-                            self.preserve_into_new_node_adj(node, e, lc as usize, m_layer);
+                        if e != node && !self.has_incoming_edge(e, layer) {
+                            self.preserve_into_new_node_adj(node, e, layer, m_layer);
                         }
                     }
                 }
@@ -197,94 +406,61 @@ impl Hnsw {
             self.max_level = level;
             self.entry = Some(node);
         }
+        Ok(())
+    }
+
+    /// Insert a quantized vector bound to `row_id`.
+    /// Callers accepting untrusted dimensions should use [`Self::try_insert`].
+    pub fn insert(&mut self, bits: Vec<u8>, row_id: RowId) {
+        self.try_insert(bits, row_id)
+            .expect("binary HNSW insert failed");
     }
 
     /// Force the bridge owner to retain `new_node` at `layer` while preserving
     /// the `degree_limit` cap. If the adjacency is full, replace the farthest
-    /// retained edge (in Hamming distance) with `new_node`. No-op if the
-    /// owner already retains `new_node`.
+    /// retained edge (in Hamming distance) with `new_node` and return the
+    /// evicted node. No-op returning `None` if already retained or spare capacity.
     fn force_bounded_edge_hamming(
         &mut self,
         owner: usize,
         new_node: usize,
         layer: usize,
         degree_limit: usize,
-    ) {
-        let adj = &mut self.graph[owner][layer];
-        if adj.contains(&new_node) {
-            return;
-        }
-        if adj.len() < degree_limit {
-            adj.push(new_node);
-            return;
-        }
-        // Find the farthest retained edge; if `new_node` is not strictly
-        // farther than it, replace. (Strictly farther keeps the eviction
-        // meaningful; otherwise we'd swap for no benefit.)
-        let owner_vec = self.vectors[owner].clone();
-        let mut worst_pos: usize = 0;
-        let mut worst_d: Dist = 0;
-        for (pos, &x) in adj.iter().enumerate() {
-            let d = hamming(&owner_vec, &self.vectors[x]);
-            if d >= worst_d {
-                worst_d = d;
-                worst_pos = pos;
-            }
-        }
-        let new_d = hamming(&owner_vec, &self.vectors[new_node]);
-        if new_d < worst_d {
-            adj[worst_pos] = new_node;
-        } else {
-            // `new_node` is the farthest — evict the previous worst to keep the
-            // invariant that the new node is reachable from the bridge owner.
-            adj[worst_pos] = new_node;
-        }
-    }
-
-    /// Compute (without mutating) which entry would be evicted by
-    /// [`force_bounded_edge_hamming`](Self::force_bounded_edge_hamming). Returns
-    /// `None` if the force would not evict anything (adjacency already
-    /// contains `new_node`, or has spare capacity).
-    fn compute_force_eviction_hamming(
-        &self,
-        owner: usize,
-        new_node: usize,
-        layer: usize,
-        degree_limit: usize,
     ) -> Option<usize> {
-        let adj = &self.graph[owner][layer];
-        if adj.contains(&new_node) {
+        if self.graph[owner][layer].contains(&new_node) {
             return None;
         }
-        if adj.len() < degree_limit {
+        if self.graph[owner][layer].len() < degree_limit {
+            self.graph[owner][layer].push(new_node);
+            self.in_degree[new_node][layer] += 1;
             return None;
         }
         let owner_vec = &self.vectors[owner];
         let mut worst_pos: usize = 0;
         let mut worst_d: Dist = 0;
-        for (pos, &x) in adj.iter().enumerate() {
+        for (pos, &x) in self.graph[owner][layer].iter().enumerate() {
             let d = hamming(owner_vec, &self.vectors[x]);
             if d >= worst_d {
                 worst_d = d;
                 worst_pos = pos;
             }
         }
-        Some(adj[worst_pos])
+        let evicted = self.graph[owner][layer][worst_pos];
+        self.graph[owner][layer][worst_pos] = new_node;
+        debug_assert!(self.in_degree[evicted][layer] > 0);
+        self.in_degree[evicted][layer] -= 1;
+        self.in_degree[new_node][layer] += 1;
+        Some(evicted)
     }
 
-    /// Whether `node` has at least one incoming edge at `layer` (any other
-    /// node has it in their `graph[...][layer]` adjacency list). Used by
-    /// the cascading connectivity preservation step.
+    /// Whether `node` has at least one incoming edge at `layer`. Maintained
+    /// in exact O(1) via `in_degree[node][layer]`.
+    #[inline]
     fn has_incoming_edge(&self, node: usize, layer: usize) -> bool {
-        if layer > MAX_HNSW_LEVEL as usize {
-            return false;
-        }
-        for adj in &self.graph {
-            if layer < adj.len() && adj[layer].contains(&node) {
-                return true;
-            }
-        }
-        false
+        self.in_degree
+            .get(node)
+            .and_then(|layers| layers.get(layer))
+            .is_some_and(|&deg| deg > 0)
     }
 
     /// Re-establish a back-edge from the new node to `evicted_node` by
@@ -299,20 +475,20 @@ impl Hnsw {
         layer: usize,
         degree_limit: usize,
     ) {
-        let adj = &mut self.graph[new_node][layer];
-        if adj.contains(&evicted_node) {
+        if self.graph[new_node][layer].contains(&evicted_node) {
             return;
         }
-        if adj.len() < degree_limit {
-            adj.push(evicted_node);
+        if self.graph[new_node][layer].len() < degree_limit {
+            self.graph[new_node][layer].push(evicted_node);
+            self.in_degree[evicted_node][layer] += 1;
             return;
         }
         // Adjacency is full — replace the farthest retained edge.
-        let nv = self.vectors[new_node].clone();
+        let nv = &self.vectors[new_node];
         let mut worst_pos: usize = 0;
         let mut worst_d: Dist = 0;
-        for (pos, &x) in adj.iter().enumerate() {
-            let d = hamming(&nv, &self.vectors[x]);
+        for (pos, &x) in self.graph[new_node][layer].iter().enumerate() {
+            let d = hamming(nv, &self.vectors[x]);
             if d >= worst_d {
                 worst_d = d;
                 worst_pos = pos;
@@ -321,13 +497,22 @@ impl Hnsw {
         // Always replace — the connectivity invariant requires the evicted
         // node to remain reachable from the new node regardless of distance
         // (spec §7.4).
-        adj[worst_pos] = evicted_node;
+        let displaced = self.graph[new_node][layer][worst_pos];
+        self.graph[new_node][layer][worst_pos] = evicted_node;
+        debug_assert!(self.in_degree[displaced][layer] > 0);
+        self.in_degree[displaced][layer] -= 1;
+        self.in_degree[evicted_node][layer] += 1;
+    }
+
+    /// Checked k-nearest neighbors of `query_bits` (Hamming).
+    pub fn try_search(&self, query_bits: &[u8], k: usize, ef: usize) -> Result<Vec<(RowId, Dist)>> {
+        self.search_with_context(query_bits, k, ef, None)
     }
 
     /// k-nearest neighbors of `query_bits` (Hamming). `ef` controls the beam
     /// width (larger ⇒ higher recall).
     pub fn search(&self, query_bits: &[u8], k: usize, ef: usize) -> Vec<(RowId, Dist)> {
-        self.search_with_context(query_bits, k, ef, None)
+        self.try_search(query_bits, k, ef)
             .expect("context-free HNSW search cannot fail")
     }
 
@@ -338,6 +523,13 @@ impl Hnsw {
         ef: usize,
         context: Option<&AiExecutionContext>,
     ) -> Result<Vec<(RowId, Dist)>> {
+        if query_bits.len() != self.bytes_per_vec {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "binary HNSW query length {} does not match index bytes_per_vec {}",
+                query_bits.len(),
+                self.bytes_per_vec
+            )));
+        }
         let Some(entry) = self.entry else {
             return Ok(Vec::new());
         };
@@ -419,58 +611,60 @@ impl Hnsw {
             .collect()
     }
 
-    /// Greedy/beam best-first search on a single layer; returns up to `ef`
-    /// nearest (dist, node) pairs.
-    fn search_layer(
-        &self,
-        query_bits: &[u8],
-        entry_points: Vec<(Dist, usize)>,
+    /// Greedy/beam best-first search on a single layer during insertion using
+    /// reusable scratch buffers (no per-insert HashSet or BinaryHeap churn).
+    #[allow(clippy::too_many_arguments)]
+    fn search_layer_insert(
+        vectors: &[Vec<u8>],
+        row_ids: &[RowId],
+        graph: &[Vec<Vec<usize>>],
+        scratch: &mut BinaryInsertScratch,
+        query_node: usize,
+        entry_points: &[(Dist, usize)],
         ef: usize,
-        layer: i32,
+        layer: usize,
     ) -> Vec<(Dist, usize)> {
-        let mut visited: HashSet<usize> = entry_points.iter().map(|(_, n)| *n).collect();
-        let mut candidates: BinaryHeap<Reverse<(Dist, usize)>> = entry_points
-            .iter()
-            .map(|(d, n)| Reverse((*d, *n)))
-            .collect();
-        let mut results: BinaryHeap<(Dist, RowId, usize)> = entry_points
-            .iter()
-            .map(|(d, n)| (*d, self.row_ids[*n], *n))
-            .collect();
-        // BinaryHeap is a max-heap; for `results` we want to pop the farthest,
-        // which is the max — exactly the default behavior.
+        let query_bits = &vectors[query_node];
+        scratch.visited.reset(vectors.len());
+        scratch.candidates.clear();
+        scratch.results.clear();
+        for &(d, n) in entry_points {
+            scratch.visited.insert(n);
+            scratch.candidates.push(Reverse((d, n)));
+            scratch.results.push((d, row_ids[n], n));
+        }
 
-        while let Some(Reverse((cd, c))) = candidates.pop() {
-            let worst = results.peek().map(|(d, _, _)| *d).unwrap_or(Dist::MAX);
-            if cd > worst && results.len() >= ef {
+        while let Some(Reverse((cd, c))) = scratch.candidates.pop() {
+            let worst = scratch
+                .results
+                .peek()
+                .map(|(d, _, _)| *d)
+                .unwrap_or(Dist::MAX);
+            if cd > worst && scratch.results.len() >= ef {
                 break;
             }
-            for &e in &self.graph[c][layer as usize] {
-                if visited.insert(e) {
-                    let d = hamming(query_bits, &self.vectors[e]);
-                    // Always queue the neighbor for further exploration —
-                    // even when the result heap is full. The strict-key
-                    // admission check below would otherwise stop the beam at
-                    // row_ids larger than the worst in `W` and hide strictly
-                    // closer nodes reachable through equal-distance hops.
-                    candidates.push(Reverse((d, e)));
-                    let worst_key = results
+            for &e in &graph[c][layer] {
+                if scratch.visited.insert(e) {
+                    let d = hamming(query_bits, &vectors[e]);
+                    scratch.candidates.push(Reverse((d, e)));
+                    let worst_key = scratch
+                        .results
                         .peek()
                         .map(|(distance, row_id, _)| (*distance, *row_id))
                         .unwrap_or((Dist::MAX, RowId(u64::MAX)));
-                    let key = (d, self.row_ids[e]);
-                    if key < worst_key || results.len() < ef {
-                        results.push((d, self.row_ids[e], e));
-                        if results.len() > ef {
-                            results.pop();
+                    let key = (d, row_ids[e]);
+                    if key < worst_key || scratch.results.len() < ef {
+                        scratch.results.push((d, row_ids[e], e));
+                        if scratch.results.len() > ef {
+                            scratch.results.pop();
                         }
                     }
                 }
             }
         }
-        results
-            .into_vec()
-            .into_iter()
+        scratch
+            .results
+            .drain()
             .map(|(distance, _, node)| (distance, node))
             .collect()
     }
@@ -602,6 +796,21 @@ impl Hnsw {
     pub fn node_count(&self) -> usize {
         self.vectors.len()
     }
+
+    #[cfg(test)]
+    fn assert_in_degree_exact(&self) {
+        let expected = validate_graph_and_compute_in_degree(
+            &self.graph,
+            self.vectors.len(),
+            self.entry,
+            self.max_level,
+        )
+        .expect("graph must be valid");
+        assert_eq!(
+            self.in_degree, expected,
+            "binary HNSW in_degree diverged from actual graph adjacency"
+        );
+    }
 }
 
 #[cfg(test)]
@@ -706,25 +915,71 @@ mod tests {
     }
 }
 
-/// Cosine distance `1 - cosine_similarity`. Either zero-norm side yields
-/// similarity 0 and distance 1. Callers must validate finite values and equal
-/// dimensions before invoking.
-pub(crate) fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
-    debug_assert_eq!(a.len(), b.len());
-    let mut dot = 0.0f32;
-    let mut norm_a = 0.0f32;
-    let mut norm_b = 0.0f32;
-    for (x, y) in a.iter().zip(b.iter()) {
-        dot += x * y;
-        norm_a += x * x;
-        norm_b += y * y;
+#[inline]
+fn l2_norm(v: &[f32]) -> f64 {
+    let mut s0 = 0.0f64;
+    let mut s1 = 0.0f64;
+    let mut s2 = 0.0f64;
+    let mut s3 = 0.0f64;
+    let (chunks, remainder) = v.as_chunks::<4>();
+    for c in chunks {
+        let x0 = f64::from(c[0]);
+        let x1 = f64::from(c[1]);
+        let x2 = f64::from(c[2]);
+        let x3 = f64::from(c[3]);
+        s0 += x0 * x0;
+        s1 += x1 * x1;
+        s2 += x2 * x2;
+        s3 += x3 * x3;
     }
-    let norm_a = norm_a.sqrt();
-    let norm_b = norm_b.sqrt();
+    let mut rem = 0.0f64;
+    for &x in remainder {
+        let xd = f64::from(x);
+        rem += xd * xd;
+    }
+    ((s0 + s1) + (s2 + s3) + rem).sqrt()
+}
+
+#[inline]
+fn dot_product(a: &[f32], b: &[f32]) -> f64 {
+    assert_eq!(a.len(), b.len(), "dot_product dimension mismatch");
+    let mut d0 = 0.0f64;
+    let mut d1 = 0.0f64;
+    let mut d2 = 0.0f64;
+    let mut d3 = 0.0f64;
+    let (ac, a_rem) = a.as_chunks::<4>();
+    let (bc, b_rem) = b.as_chunks::<4>();
+    for (x, y) in ac.iter().zip(bc.iter()) {
+        d0 += f64::from(x[0]) * f64::from(y[0]);
+        d1 += f64::from(x[1]) * f64::from(y[1]);
+        d2 += f64::from(x[2]) * f64::from(y[2]);
+        d3 += f64::from(x[3]) * f64::from(y[3]);
+    }
+    let mut rem = 0.0f64;
+    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
+        rem += f64::from(x) * f64::from(y);
+    }
+    (d0 + d1) + (d2 + d3) + rem
+}
+
+#[inline]
+fn cosine_distance_with_norms(a: &[f32], norm_a: f64, b: &[f32], norm_b: f64) -> f32 {
+    assert_eq!(a.len(), b.len(), "cosine_distance dimension mismatch");
     if norm_a == 0.0 || norm_b == 0.0 {
         return 1.0;
     }
-    1.0 - (dot / (norm_a * norm_b))
+    let denom = norm_a * norm_b;
+    if denom == 0.0 || !denom.is_finite() {
+        return 1.0;
+    }
+    let cos = (dot_product(a, b) / denom).clamp(-1.0, 1.0);
+    (1.0 - cos) as f32
+}
+
+/// Cosine distance `1 - cosine_similarity`. Either zero-norm side yields
+/// similarity 0 and distance 1.
+pub(crate) fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
+    cosine_distance_with_norms(a, l2_norm(a), b, l2_norm(b))
 }
 
 /// Total-order wrapper so `BinaryHeap` can rank cosine distances.
@@ -748,8 +1003,80 @@ impl Ord for DistF32 {
     }
 }
 
+#[derive(Default)]
+struct DenseInsertScratch {
+    visited: VisitedSet,
+    candidates: BinaryHeap<Reverse<(DistF32, usize)>>,
+    results: BinaryHeap<(DistF32, RowId, usize)>,
+    scored: Vec<(f32, usize)>,
+    evicted: Vec<usize>,
+}
+
+impl Clone for DenseInsertScratch {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct DenseHnswSerde {
+    dim: usize,
+    m: usize,
+    ef_construction: usize,
+    entry: Option<usize>,
+    max_level: i32,
+    vectors: Vec<Vec<f32>>,
+    row_ids: Vec<RowId>,
+    graph: Vec<Vec<Vec<usize>>>,
+    rng_state: u64,
+}
+
+impl TryFrom<DenseHnswSerde> for DenseHnsw {
+    type Error = String;
+
+    fn try_from(raw: DenseHnswSerde) -> std::result::Result<Self, Self::Error> {
+        if raw.dim == 0 || raw.m == 0 || raw.ef_construction == 0 {
+            return Err("DenseHnsw header parameters must be non-zero".into());
+        }
+        let n = raw.vectors.len();
+        if raw.row_ids.len() != n {
+            return Err("DenseHnsw vectors/row_ids length mismatch".into());
+        }
+        for (i, v) in raw.vectors.iter().enumerate() {
+            if v.len() != raw.dim {
+                return Err(format!(
+                    "DenseHnsw vector {i} length {} != dim {}",
+                    v.len(),
+                    raw.dim
+                ));
+            }
+            if !v.iter().all(|x| x.is_finite()) {
+                return Err(format!("DenseHnsw vector {i} contains non-finite value"));
+            }
+        }
+        let in_degree =
+            validate_graph_and_compute_in_degree(&raw.graph, n, raw.entry, raw.max_level)?;
+        let norms = raw.vectors.iter().map(|v| l2_norm(v)).collect();
+        Ok(Self {
+            dim: raw.dim,
+            m: raw.m,
+            ef_construction: raw.ef_construction,
+            entry: raw.entry,
+            max_level: raw.max_level,
+            vectors: raw.vectors,
+            row_ids: raw.row_ids,
+            graph: raw.graph,
+            rng_state: raw.rng_state,
+            norms,
+            in_degree,
+            scratch: DenseInsertScratch::default(),
+        })
+    }
+}
+
 /// HNSW over cosine distance on full-precision f32 vectors.
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(try_from = "DenseHnswSerde")]
 pub struct DenseHnsw {
     dim: usize,
     m: usize,
@@ -760,6 +1087,12 @@ pub struct DenseHnsw {
     row_ids: Vec<RowId>,
     graph: Vec<Vec<Vec<usize>>>, // graph[node][layer] = neighbor ids
     rng_state: u64,
+    #[serde(skip)]
+    norms: Vec<f64>,
+    #[serde(skip)]
+    in_degree: Vec<Vec<u32>>,
+    #[serde(skip)]
+    scratch: DenseInsertScratch,
 }
 
 impl DenseHnsw {
@@ -774,6 +1107,9 @@ impl DenseHnsw {
             row_ids: Vec::new(),
             graph: Vec::new(),
             rng_state: 0x9E37_79B9_7F4A_7C15, // fixed seed for reproducibility
+            norms: Vec::new(),
+            in_degree: Vec::new(),
+            scratch: DenseInsertScratch::default(),
         }
     }
 
@@ -814,9 +1150,15 @@ impl DenseHnsw {
         ((-u.ln() * ml) as i32).clamp(0, MAX_HNSW_LEVEL)
     }
 
-    /// Insert a full-precision vector bound to `row_id`.
-    pub fn insert(&mut self, vec: Vec<f32>, row_id: RowId) {
+    /// Checked insertion of a full-precision vector bound to `row_id`.
+    pub fn try_insert(&mut self, vec: Vec<f32>, row_id: RowId) -> Result<()> {
         self.insert_with_checkpoint(vec, row_id, || Ok(()))
+    }
+
+    /// Insert a full-precision vector bound to `row_id`.
+    /// Callers accepting untrusted vectors should use [`Self::try_insert`].
+    pub fn insert(&mut self, vec: Vec<f32>, row_id: RowId) {
+        self.try_insert(vec, row_id)
             .expect("unlimited Dense HNSW insertion cannot fail");
     }
 
@@ -830,13 +1172,27 @@ impl DenseHnsw {
     where
         F: FnMut() -> Result<()>,
     {
-        debug_assert_eq!(vec.len(), self.dim, "dense vector length mismatch");
+        if vec.len() != self.dim {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "dense vector length {} does not match index dim {}",
+                vec.len(),
+                self.dim
+            )));
+        }
+        if !vec.iter().all(|x| x.is_finite()) {
+            return Err(crate::MongrelError::InvalidArgument(
+                "dense vector contains non-finite value".into(),
+            ));
+        }
         checkpoint()?;
         let node = self.vectors.len();
         let level = self.random_level();
-        self.vectors.push(vec.clone());
+        let norm = l2_norm(&vec);
+        self.vectors.push(vec);
+        self.norms.push(norm);
         self.row_ids.push(row_id);
         self.graph.push((0..=level).map(|_| Vec::new()).collect());
+        self.in_degree.push(vec![0u32; (level + 1) as usize]);
 
         if self.entry.is_none() {
             self.entry = Some(node);
@@ -844,17 +1200,42 @@ impl DenseHnsw {
             return Ok(());
         }
         let entry = self.entry.unwrap();
-        let mut ep: Vec<(f32, usize)> = vec![(cosine_distance(&vec, &self.vectors[entry]), entry)];
+        let mut ep: Vec<(f32, usize)> = vec![(
+            cosine_distance_with_norms(
+                &self.vectors[node],
+                norm,
+                &self.vectors[entry],
+                self.norms[entry],
+            ),
+            entry,
+        )];
 
         for lc in ((level + 1)..=self.max_level).rev() {
-            ep = self.search_layer_with_checkpoint(&vec, ep, 1, lc, &mut checkpoint)?;
+            ep = Self::search_layer_insert_with_checkpoint(
+                &self.vectors,
+                &self.norms,
+                &self.row_ids,
+                &self.graph,
+                &mut self.scratch,
+                node,
+                &ep,
+                1,
+                lc as usize,
+                &mut checkpoint,
+            )?;
         }
         for lc in (0..=level.min(self.max_level)).rev() {
-            let candidates = self.search_layer_with_checkpoint(
-                &vec,
-                ep.clone(),
+            let layer = lc as usize;
+            let candidates = Self::search_layer_insert_with_checkpoint(
+                &self.vectors,
+                &self.norms,
+                &self.row_ids,
+                &self.graph,
+                &mut self.scratch,
+                node,
+                &ep,
                 self.ef_construction,
-                lc,
+                layer,
                 &mut checkpoint,
             )?;
             let m_layer = if lc == 0 { self.m * 2 } else { self.m };
@@ -867,47 +1248,63 @@ impl DenseHnsw {
             // reciprocal edge, force the bridge to retain the new node while
             // preserving the degree bound.
             let bridge = neighbors.first().copied();
-            self.graph[node][lc as usize] = neighbors.clone();
+            for &n in &neighbors {
+                self.in_degree[n][layer] += 1;
+            }
+            self.graph[node][layer] = neighbors.clone();
             for &n in &neighbors {
                 checkpoint()?;
-                let adj = &mut self.graph[n][lc as usize];
-                adj.push(node);
-                if adj.len() > m_layer {
-                    let nv = self.vectors[n].clone();
-                    let neighbor_adj: Vec<usize> = adj.clone();
-                    let mut scored: Vec<(f32, usize)> = neighbor_adj
-                        .iter()
-                        .map(|&x| (cosine_distance(&nv, &self.vectors[x]), x))
-                        .collect();
-                    scored.sort_by(|(da, _), (db, _)| da.total_cmp(db));
-                    let evicted: Vec<usize> =
-                        scored.iter().skip(m_layer).map(|(_, x)| *x).collect();
-                    *adj = scored.iter().take(m_layer).map(|(_, x)| *x).collect();
+                self.graph[n][layer].push(node);
+                self.in_degree[node][layer] += 1;
+                if self.graph[n][layer].len() > m_layer {
+                    self.scratch.scored.clear();
+                    {
+                        let nv = &self.vectors[n];
+                        let nn = self.norms[n];
+                        for &x in &self.graph[n][layer] {
+                            self.scratch.scored.push((
+                                cosine_distance_with_norms(nv, nn, &self.vectors[x], self.norms[x]),
+                                x,
+                            ));
+                        }
+                    }
+                    self.scratch
+                        .scored
+                        .sort_by(|(da, _), (db, _)| da.total_cmp(db));
+                    self.scratch.evicted.clear();
+                    self.scratch
+                        .evicted
+                        .extend(self.scratch.scored.iter().skip(m_layer).map(|(_, x)| *x));
+                    let adj = &mut self.graph[n][layer];
+                    adj.clear();
+                    adj.extend(self.scratch.scored.iter().take(m_layer).map(|(_, x)| *x));
+                    for idx in 0..self.scratch.evicted.len() {
+                        let e = self.scratch.evicted[idx];
+                        debug_assert!(self.in_degree[e][layer] > 0);
+                        self.in_degree[e][layer] -= 1;
+                    }
                     // Cascading connectivity preservation (spec §7.4): if an
                     // evicted old node would lose its only incoming edge at
                     // this layer, re-establish a back-edge into the new node.
-                    for &e in &evicted {
+                    for idx in 0..self.scratch.evicted.len() {
+                        let e = self.scratch.evicted[idx];
                         if e == node {
                             continue;
                         }
-                        if !self.has_incoming_edge(e, lc as usize) {
-                            self.preserve_into_new_node_adj_dense(node, e, lc as usize, m_layer);
+                        if !self.has_incoming_edge(e, layer) {
+                            self.preserve_into_new_node_adj_dense(node, e, layer, m_layer);
                         }
                     }
                 }
             }
             // Bridge-owner connectivity invariant (spec §7.4).
-            let still_linked = neighbors
-                .iter()
-                .any(|&n| self.graph[n][lc as usize].contains(&node));
-            if !still_linked {
+            if !self.has_incoming_edge(node, layer) {
                 if let Some(bridge) = bridge {
                     let force_evicted =
-                        self.compute_force_eviction_cosine(bridge, node, lc as usize, m_layer);
-                    self.force_bounded_edge_cosine(bridge, node, lc as usize, m_layer);
+                        self.force_bounded_edge_cosine(bridge, node, layer, m_layer);
                     if let Some(e) = force_evicted {
-                        if e != node && !self.has_incoming_edge(e, lc as usize) {
-                            self.preserve_into_new_node_adj_dense(node, e, lc as usize, m_layer);
+                        if e != node && !self.has_incoming_edge(e, layer) {
+                            self.preserve_into_new_node_adj_dense(node, e, layer, m_layer);
                         }
                     }
                 }
@@ -922,86 +1319,52 @@ impl DenseHnsw {
     }
 
     /// Force the bridge owner to retain `new_node` at `layer` while preserving
-    /// the `degree_limit` cap (cosine distance). No-op if the owner already
-    /// retains `new_node`; if full, replace the farthest retained edge.
+    /// the `degree_limit` cap (cosine distance). No-op returning `None` if the
+    /// owner already retains `new_node` or has spare capacity; if full, replace
+    /// the farthest retained edge and return the evicted node.
     fn force_bounded_edge_cosine(
         &mut self,
         owner: usize,
         new_node: usize,
         layer: usize,
         degree_limit: usize,
-    ) {
-        let adj = &mut self.graph[owner][layer];
-        if adj.contains(&new_node) {
-            return;
-        }
-        if adj.len() < degree_limit {
-            adj.push(new_node);
-            return;
-        }
-        let owner_vec = self.vectors[owner].clone();
-        let mut worst_pos: usize = 0;
-        let mut worst_d: f32 = -1.0;
-        for (pos, &x) in adj.iter().enumerate() {
-            let d = cosine_distance(&owner_vec, &self.vectors[x]);
-            if d >= worst_d {
-                worst_d = d;
-                worst_pos = pos;
-            }
-        }
-        let new_d = cosine_distance(&owner_vec, &self.vectors[new_node]);
-        if new_d < worst_d {
-            adj[worst_pos] = new_node;
-        } else {
-            // Preserve the connectivity invariant by replacing the farthest
-            // edge — the new node is reachable from the bridge owner at this
-            // layer regardless of relative distance.
-            adj[worst_pos] = new_node;
-        }
-    }
-
-    /// Compute (without mutating) which entry would be evicted by
-    /// [`force_bounded_edge_cosine`](Self::force_bounded_edge_cosine).
-    fn compute_force_eviction_cosine(
-        &self,
-        owner: usize,
-        new_node: usize,
-        layer: usize,
-        degree_limit: usize,
     ) -> Option<usize> {
-        let adj = &self.graph[owner][layer];
-        if adj.contains(&new_node) {
+        if self.graph[owner][layer].contains(&new_node) {
             return None;
         }
-        if adj.len() < degree_limit {
+        if self.graph[owner][layer].len() < degree_limit {
+            self.graph[owner][layer].push(new_node);
+            self.in_degree[new_node][layer] += 1;
             return None;
         }
         let owner_vec = &self.vectors[owner];
+        let owner_norm = self.norms[owner];
         let mut worst_pos: usize = 0;
         let mut worst_d: f32 = -1.0;
-        for (pos, &x) in adj.iter().enumerate() {
-            let d = cosine_distance(owner_vec, &self.vectors[x]);
+        for (pos, &x) in self.graph[owner][layer].iter().enumerate() {
+            let d =
+                cosine_distance_with_norms(owner_vec, owner_norm, &self.vectors[x], self.norms[x]);
             if d >= worst_d {
                 worst_d = d;
                 worst_pos = pos;
             }
         }
-        Some(adj[worst_pos])
+        let evicted = self.graph[owner][layer][worst_pos];
+        self.graph[owner][layer][worst_pos] = new_node;
+        debug_assert!(self.in_degree[evicted][layer] > 0);
+        self.in_degree[evicted][layer] -= 1;
+        self.in_degree[new_node][layer] += 1;
+        Some(evicted)
     }
 
-    /// Whether `node` has at least one incoming edge at `layer` (any other
-    /// node has it in their `graph[...][layer]` adjacency list). Used by
-    /// the cascading connectivity preservation step.
+    /// Whether `node` has at least one incoming edge at `layer`. Maintained
+    /// in exact O(1) via `in_degree[node][layer]`.
+    #[inline]
     fn has_incoming_edge(&self, node: usize, layer: usize) -> bool {
-        if layer > MAX_HNSW_LEVEL as usize {
-            return false;
-        }
-        for adj in &self.graph {
-            if layer < adj.len() && adj[layer].contains(&node) {
-                return true;
-            }
-        }
-        false
+        self.in_degree
+            .get(node)
+            .and_then(|layers| layers.get(layer))
+            .is_some_and(|&deg| deg > 0)
     }
 
     /// Re-establish a back-edge from the new node to `evicted_node` by
@@ -1014,19 +1377,20 @@ impl DenseHnsw {
         layer: usize,
         degree_limit: usize,
     ) {
-        let adj = &mut self.graph[new_node][layer];
-        if adj.contains(&evicted_node) {
+        if self.graph[new_node][layer].contains(&evicted_node) {
             return;
         }
-        if adj.len() < degree_limit {
-            adj.push(evicted_node);
+        if self.graph[new_node][layer].len() < degree_limit {
+            self.graph[new_node][layer].push(evicted_node);
+            self.in_degree[evicted_node][layer] += 1;
             return;
         }
-        let nv = self.vectors[new_node].clone();
+        let nv = &self.vectors[new_node];
+        let nn = self.norms[new_node];
         let mut worst_pos: usize = 0;
         let mut worst_d: f32 = -1.0;
-        for (pos, &x) in adj.iter().enumerate() {
-            let d = cosine_distance(&nv, &self.vectors[x]);
+        for (pos, &x) in self.graph[new_node][layer].iter().enumerate() {
+            let d = cosine_distance_with_norms(nv, nn, &self.vectors[x], self.norms[x]);
             if d >= worst_d {
                 worst_d = d;
                 worst_pos = pos;
@@ -1035,12 +1399,15 @@ impl DenseHnsw {
         // Always replace — the connectivity invariant requires the evicted
         // node to remain reachable from the new node regardless of distance
         // (spec §7.4).
-        adj[worst_pos] = evicted_node;
+        let displaced = self.graph[new_node][layer][worst_pos];
+        self.graph[new_node][layer][worst_pos] = evicted_node;
+        debug_assert!(self.in_degree[displaced][layer] > 0);
+        self.in_degree[displaced][layer] -= 1;
+        self.in_degree[evicted_node][layer] += 1;
     }
 
-    /// k-nearest neighbors of `query` (cosine distance). `ef` controls beam
-    /// width (larger ⇒ higher recall).
-    pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<(RowId, f32)> {
+    /// Checked k-nearest neighbors of `query` (cosine distance).
+    pub fn try_search(&self, query: &[f32], k: usize, ef: usize) -> Result<Vec<(RowId, f32)>> {
         // Floor the beam at 2·k (not just k): the engine's candidate-cap loop
         // starts the first ANN probe at exactly k, which starves recall on
         // small top-k queries — the beam finishes before the graph's
@@ -1048,6 +1415,12 @@ impl DenseHnsw {
         // recall budget used in the dense recall test.
         let ef = ef.max(k.saturating_mul(2));
         self.search_with_context(query, k, ef, None)
+    }
+
+    /// k-nearest neighbors of `query` (cosine distance). `ef` controls beam
+    /// width (larger ⇒ higher recall).
+    pub fn search(&self, query: &[f32], k: usize, ef: usize) -> Vec<(RowId, f32)> {
+        self.try_search(query, k, ef)
             .expect("context-free dense HNSW search cannot fail")
     }
 
@@ -1058,9 +1431,22 @@ impl DenseHnsw {
         ef: usize,
         context: Option<&AiExecutionContext>,
     ) -> Result<Vec<(RowId, f32)>> {
+        if query.len() != self.dim {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "dense query length {} does not match index dim {}",
+                query.len(),
+                self.dim
+            )));
+        }
+        if !query.iter().all(|x| x.is_finite()) {
+            return Err(crate::MongrelError::InvalidArgument(
+                "dense query contains non-finite value".into(),
+            ));
+        }
         let Some(entry) = self.entry else {
             return Ok(Vec::new());
         };
+        let query_norm = l2_norm(query);
         let ef = ef.max(k);
         if ef >= self.vectors.len() {
             let mut results = Vec::with_capacity(self.vectors.len());
@@ -1071,7 +1457,10 @@ impl DenseHnsw {
                         crate::query::FLOAT_WORK_QUANTUM,
                     ))?;
                 }
-                results.push((cosine_distance(query, vector), node));
+                results.push((
+                    cosine_distance_with_norms(query, query_norm, vector, self.norms[node]),
+                    node,
+                ));
             }
             results.sort_by(|(da, na), (db, nb)| {
                 da.total_cmp(db)
@@ -1089,11 +1478,14 @@ impl DenseHnsw {
                 crate::query::FLOAT_WORK_QUANTUM,
             ))?;
         }
-        let mut ep: Vec<(f32, usize)> = vec![(cosine_distance(query, &self.vectors[entry]), entry)];
+        let mut ep: Vec<(f32, usize)> = vec![(
+            cosine_distance_with_norms(query, query_norm, &self.vectors[entry], self.norms[entry]),
+            entry,
+        )];
         for lc in (1..=self.max_level).rev() {
-            ep = self.search_layer_with_context(query, ep, 1, lc, context)?;
+            ep = self.search_layer_with_context(query, query_norm, ep, 1, lc, context)?;
         }
-        let mut results = self.search_layer_with_context(query, ep, ef, 0, context)?;
+        let mut results = self.search_layer_with_context(query, query_norm, ep, ef, 0, context)?;
         results.sort_by(|(da, na), (db, nb)| {
             da.total_cmp(db)
                 .then_with(|| self.row_ids[*na].cmp(&self.row_ids[*nb]))
@@ -1105,62 +1497,78 @@ impl DenseHnsw {
             .collect())
     }
 
-    fn search_layer_with_checkpoint<F>(
-        &self,
-        query: &[f32],
-        entry_points: Vec<(f32, usize)>,
+    #[allow(clippy::too_many_arguments)]
+    fn search_layer_insert_with_checkpoint<F>(
+        vectors: &[Vec<f32>],
+        norms: &[f64],
+        row_ids: &[RowId],
+        graph: &[Vec<Vec<usize>>],
+        scratch: &mut DenseInsertScratch,
+        query_node: usize,
+        entry_points: &[(f32, usize)],
         ef: usize,
-        layer: i32,
+        layer: usize,
         checkpoint: &mut F,
     ) -> Result<Vec<(f32, usize)>>
     where
         F: FnMut() -> Result<()>,
     {
-        let mut visited: HashSet<usize> = entry_points.iter().map(|(_, n)| *n).collect();
-        let mut candidates: BinaryHeap<Reverse<(DistF32, usize)>> = entry_points
-            .iter()
-            .map(|(distance, node)| Reverse((DistF32(*distance), *node)))
-            .collect();
-        let mut results: BinaryHeap<(DistF32, RowId, usize)> = entry_points
-            .iter()
-            .map(|(distance, node)| (DistF32(*distance), self.row_ids[*node], *node))
-            .collect();
+        let query = &vectors[query_node];
+        let query_norm = norms[query_node];
+        scratch.visited.reset(vectors.len());
+        scratch.candidates.clear();
+        scratch.results.clear();
+        for &(distance, node) in entry_points {
+            scratch.visited.insert(node);
+            scratch.candidates.push(Reverse((DistF32(distance), node)));
+            scratch
+                .results
+                .push((DistF32(distance), row_ids[node], node));
+        }
 
-        while let Some(Reverse((candidate_distance, candidate))) = candidates.pop() {
+        while let Some(Reverse((candidate_distance, candidate))) = scratch.candidates.pop() {
             checkpoint()?;
-            let worst = results
+            let worst = scratch
+                .results
                 .peek()
                 .map(|(distance, _, _)| distance.0)
                 .unwrap_or(f32::INFINITY);
-            if candidate_distance.0 > worst && results.len() >= ef {
+            if candidate_distance.0 > worst && scratch.results.len() >= ef {
                 break;
             }
-            for &neighbor in &self.graph[candidate][layer as usize] {
+            for &neighbor in &graph[candidate][layer] {
                 checkpoint()?;
-                if visited.insert(neighbor) {
-                    let distance = cosine_distance(query, &self.vectors[neighbor]);
-                    // Always queue the neighbor for further exploration —
-                    // even when the result heap is full. The strict-key
-                    // admission check below would otherwise stop the beam at
-                    // row_ids larger than the worst in `W` and hide strictly
-                    // closer nodes reachable through equal-distance hops.
-                    candidates.push(Reverse((DistF32(distance), neighbor)));
-                    let worst_key = results
+                if scratch.visited.insert(neighbor) {
+                    let distance = cosine_distance_with_norms(
+                        query,
+                        query_norm,
+                        &vectors[neighbor],
+                        norms[neighbor],
+                    );
+                    scratch
+                        .candidates
+                        .push(Reverse((DistF32(distance), neighbor)));
+                    let worst_key = scratch
+                        .results
                         .peek()
                         .map(|(distance, row_id, _)| (*distance, *row_id))
                         .unwrap_or((DistF32(f32::INFINITY), RowId(u64::MAX)));
-                    if (DistF32(distance), self.row_ids[neighbor]) < worst_key || results.len() < ef
+                    if (DistF32(distance), row_ids[neighbor]) < worst_key
+                        || scratch.results.len() < ef
                     {
-                        results.push((DistF32(distance), self.row_ids[neighbor], neighbor));
-                        if results.len() > ef {
-                            results.pop();
+                        scratch
+                            .results
+                            .push((DistF32(distance), row_ids[neighbor], neighbor));
+                        if scratch.results.len() > ef {
+                            scratch.results.pop();
                         }
                     }
                 }
             }
         }
-        Ok(results
-            .into_iter()
+        Ok(scratch
+            .results
+            .drain()
             .map(|(distance, _, node)| (distance.0, node))
             .collect())
     }
@@ -1168,12 +1576,16 @@ impl DenseHnsw {
     fn search_layer_with_context(
         &self,
         query: &[f32],
+        query_norm: f64,
         entry_points: Vec<(f32, usize)>,
         ef: usize,
         layer: i32,
         context: Option<&AiExecutionContext>,
     ) -> Result<Vec<(f32, usize)>> {
-        let mut visited: HashSet<usize> = entry_points.iter().map(|(_, n)| *n).collect();
+        let mut visited: HashSet<usize> = HashSet::with_capacity(ef.saturating_mul(4).max(16));
+        for &(_, n) in &entry_points {
+            visited.insert(n);
+        }
         let mut candidates: BinaryHeap<Reverse<(DistF32, usize)>> = entry_points
             .iter()
             .map(|(d, n)| Reverse((DistF32(*d), *n)))
@@ -1198,12 +1610,12 @@ impl DenseHnsw {
                             crate::query::FLOAT_WORK_QUANTUM,
                         ))?;
                     }
-                    let d = cosine_distance(query, &self.vectors[e]);
-                    // Always queue the neighbor for further exploration —
-                    // even when the result heap is full. The strict-key
-                    // admission check below would otherwise stop the beam at
-                    // row_ids larger than the worst in `W` and hide strictly
-                    // closer nodes reachable through equal-distance hops.
+                    let d = cosine_distance_with_norms(
+                        query,
+                        query_norm,
+                        &self.vectors[e],
+                        self.norms[e],
+                    );
                     candidates.push(Reverse((DistF32(d), e)));
                     let worst_key = results
                         .peek()
@@ -1276,6 +1688,25 @@ impl DenseHnsw {
     /// Number of nodes in the graph. Test-only convenience.
     pub fn node_count(&self) -> usize {
         self.vectors.len()
+    }
+
+    #[cfg(test)]
+    fn assert_in_degree_exact(&self) {
+        let expected = validate_graph_and_compute_in_degree(
+            &self.graph,
+            self.vectors.len(),
+            self.entry,
+            self.max_level,
+        )
+        .expect("graph must be valid");
+        assert_eq!(
+            self.in_degree, expected,
+            "dense HNSW in_degree diverged from actual graph adjacency"
+        );
+        assert_eq!(self.norms.len(), self.vectors.len());
+        for (i, v) in self.vectors.iter().enumerate() {
+            assert_eq!(self.norms[i].to_bits(), l2_norm(v).to_bits());
+        }
     }
 }
 
@@ -1478,5 +1909,238 @@ mod dense_tests {
                 rid.0
             );
         }
+    }
+
+    #[test]
+    fn binary_and_dense_in_degree_matches_graph_after_heavy_prune_and_thaw() {
+        // Small M forces heavy pruning, forced bridge evictions, and cascading
+        // back-edge preservation across multiple layers.
+        let mut bh = Hnsw::new(4, 2, 16);
+        let mut dh = DenseHnsw::new(8, 2, 16);
+        let mut seed = 0x5150_CAFE_BABEu64;
+        let next = |s: &mut u64| {
+            *s = s
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *s
+        };
+        // Mix dense duplicate clusters, distant outliers, and random vectors.
+        for i in 0..250u64 {
+            let bits = if i < 40 {
+                vec![0xFF; 4]
+            } else if i == 40 {
+                vec![0x00; 4]
+            } else {
+                (0..4).map(|_| (next(&mut seed) >> 33) as u8).collect()
+            };
+            bh.insert(bits, RowId(i));
+            if i % 25 == 0 {
+                bh.assert_in_degree_exact();
+            }
+
+            let vec = if i < 40 {
+                vec![1.0f32; 8]
+            } else if i == 40 {
+                vec![-1.0f32; 8]
+            } else if i == 41 {
+                vec![0.0f32; 8]
+            } else {
+                (0..8)
+                    .map(|_| {
+                        let u = ((next(&mut seed) >> 33) as u32) as f32 / (u32::MAX as f32);
+                        u * 2.0 - 1.0
+                    })
+                    .collect()
+            };
+            dh.insert(vec, RowId(i));
+            if i % 25 == 0 {
+                dh.assert_in_degree_exact();
+            }
+        }
+        bh.assert_in_degree_exact();
+        dh.assert_in_degree_exact();
+
+        // Serialize/deserialize (thaw) and continue inserting to verify
+        // reconstructed in_degree and cached norms remain exact.
+        let bh_bytes = bincode::serialize(&bh).unwrap();
+        let mut bh_thawed: Hnsw = bincode::deserialize(&bh_bytes).unwrap();
+        bh_thawed.assert_in_degree_exact();
+        for i in 250..320u64 {
+            let bits: Vec<u8> = (0..4).map(|_| (next(&mut seed) >> 33) as u8).collect();
+            bh_thawed.insert(bits, RowId(i));
+        }
+        bh_thawed.assert_in_degree_exact();
+        for layer in 0..=bh_thawed.top_layer() as usize {
+            assert!(bh_thawed.max_adjacency_at(layer) <= bh_thawed.degree_limit_for_layer(layer));
+        }
+        assert!(bh_thawed
+            .search(&[0x00; 4], 1, 32)
+            .iter()
+            .any(|(rid, _)| *rid == RowId(40)));
+
+        let dh_bytes = bincode::serialize(&dh).unwrap();
+        let mut dh_thawed: DenseHnsw = bincode::deserialize(&dh_bytes).unwrap();
+        dh_thawed.assert_in_degree_exact();
+        for i in 250..320u64 {
+            let vec: Vec<f32> = (0..8)
+                .map(|_| {
+                    let u = ((next(&mut seed) >> 33) as u32) as f32 / (u32::MAX as f32);
+                    u * 2.0 - 1.0
+                })
+                .collect();
+            dh_thawed.insert(vec, RowId(i));
+        }
+        dh_thawed.assert_in_degree_exact();
+        for layer in 0..=dh_thawed.top_layer() as usize {
+            assert!(dh_thawed.max_adjacency_at(layer) <= dh_thawed.degree_limit_for_layer(layer));
+        }
+        assert!(dh_thawed
+            .search(&[-1.0f32; 8], 1, 32)
+            .iter()
+            .any(|(rid, _)| *rid == RowId(40)));
+    }
+
+    #[test]
+    fn dense_cosine_handles_extreme_finite_magnitudes_without_nan_or_overflow() {
+        let huge = [1e38f32, 1e38f32, 0.0, 0.0];
+        let huge_orth = [0.0, 0.0, 1e38f32, 1e38f32];
+        let tiny = [1e-38f32, 1e-38f32, 0.0, 0.0];
+        let tiny_orth = [0.0, 0.0, 1e-38f32, 1e-38f32];
+
+        let d_huge_same = cosine_distance(&huge, &huge);
+        assert!(d_huge_same.is_finite() && d_huge_same.abs() < 1e-5);
+        let d_huge_orth = cosine_distance(&huge, &huge_orth);
+        assert!(d_huge_orth.is_finite() && (d_huge_orth - 1.0).abs() < 1e-5);
+
+        let d_tiny_same = cosine_distance(&tiny, &tiny);
+        assert!(d_tiny_same.is_finite() && d_tiny_same.abs() < 1e-5);
+        let d_tiny_orth = cosine_distance(&tiny, &tiny_orth);
+        assert!(d_tiny_orth.is_finite() && (d_tiny_orth - 1.0).abs() < 1e-5);
+
+        let mut dh = DenseHnsw::new(4, 8, 32);
+        dh.insert(huge.to_vec(), RowId(1));
+        dh.insert(huge_orth.to_vec(), RowId(2));
+        dh.insert(tiny.to_vec(), RowId(3));
+        let hits = dh.search(&huge, 2, 16);
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].1.is_finite() && hits[0].1 < 1e-4);
+
+        // Low-level public entry points reject mismatched dimensions and non-finite inputs.
+        assert!(dh.search_with_context(&[1.0, 2.0], 1, 8, None).is_err());
+        assert!(dh
+            .search_with_context(&[f32::NAN, 0.0, 0.0, 0.0], 1, 8, None)
+            .is_err());
+        let mut bh = Hnsw::new(4, 8, 32);
+        bh.insert(vec![0xAA; 4], RowId(1));
+        assert!(bh.search_with_context(&[0xAA; 2], 1, 8, None).is_err());
+    }
+
+    #[test]
+    fn hnsw_and_dense_hnsw_try_from_reject_malformed_graphs() {
+        #[derive(serde::Serialize)]
+        struct BadDense {
+            dim: usize,
+            m: usize,
+            ef_construction: usize,
+            entry: Option<usize>,
+            max_level: i32,
+            vectors: Vec<Vec<f32>>,
+            row_ids: Vec<RowId>,
+            graph: Vec<Vec<Vec<usize>>>,
+            rng_state: u64,
+        }
+        // Out-of-range neighbor target.
+        let bad_target = BadDense {
+            dim: 2,
+            m: 4,
+            ef_construction: 8,
+            entry: Some(0),
+            max_level: 0,
+            vectors: vec![vec![1.0, 0.0]],
+            row_ids: vec![RowId(1)],
+            graph: vec![vec![vec![99]]],
+            rng_state: 1,
+        };
+        assert!(
+            bincode::deserialize::<DenseHnsw>(&bincode::serialize(&bad_target).unwrap()).is_err()
+        );
+
+        // Non-finite vector component.
+        let bad_nan = BadDense {
+            dim: 2,
+            m: 4,
+            ef_construction: 8,
+            entry: Some(0),
+            max_level: 0,
+            vectors: vec![vec![f32::NAN, 0.0]],
+            row_ids: vec![RowId(1)],
+            graph: vec![vec![vec![]]],
+            rng_state: 1,
+        };
+        assert!(bincode::deserialize::<DenseHnsw>(&bincode::serialize(&bad_nan).unwrap()).is_err());
+
+        // Neighbor absent from upper layer (node 0 has 2 layers, node 1 only has 1).
+        let bad_layer = BadDense {
+            dim: 2,
+            m: 4,
+            ef_construction: 8,
+            entry: Some(0),
+            max_level: 1,
+            vectors: vec![vec![1.0, 0.0], vec![0.0, 1.0]],
+            row_ids: vec![RowId(1), RowId(2)],
+            graph: vec![vec![vec![1], vec![1]], vec![vec![0]]],
+            rng_state: 1,
+        };
+        assert!(
+            bincode::deserialize::<DenseHnsw>(&bincode::serialize(&bad_layer).unwrap()).is_err()
+        );
+
+        // Binary Hnsw wrong vector width.
+        #[derive(serde::Serialize)]
+        struct BadBinary {
+            bytes_per_vec: usize,
+            m: usize,
+            ef_construction: usize,
+            entry: Option<usize>,
+            max_level: i32,
+            vectors: Vec<Vec<u8>>,
+            row_ids: Vec<RowId>,
+            graph: Vec<Vec<Vec<usize>>>,
+            rng_state: u64,
+        }
+        let bad_bin = BadBinary {
+            bytes_per_vec: 4,
+            m: 4,
+            ef_construction: 8,
+            entry: Some(0),
+            max_level: 0,
+            vectors: vec![vec![1, 2]], // width 2 != 4
+            row_ids: vec![RowId(1)],
+            graph: vec![vec![vec![]]],
+            rng_state: 1,
+        };
+        assert!(bincode::deserialize::<Hnsw>(&bincode::serialize(&bad_bin).unwrap()).is_err());
+    }
+
+    #[test]
+    fn checked_try_insert_and_try_search_return_errors_instead_of_panicking() {
+        let mut bin = Hnsw::new(4, 8, 32);
+        assert!(bin.try_insert(vec![1, 2], RowId(1)).is_err());
+        bin.try_insert(vec![1, 2, 3, 4], RowId(1)).unwrap();
+        assert!(bin.try_search(&[1, 2], 1, 8).is_err());
+        assert_eq!(bin.try_search(&[1, 2, 3, 4], 1, 8).unwrap().len(), 1);
+
+        let mut dense = DenseHnsw::new(3, 8, 32);
+        assert!(dense.try_insert(vec![1.0, 2.0], RowId(1)).is_err());
+        assert!(dense
+            .try_insert(vec![1.0, f32::NAN, 0.0], RowId(1))
+            .is_err());
+        assert!(dense
+            .try_insert(vec![1.0, f32::INFINITY, 0.0], RowId(1))
+            .is_err());
+        dense.try_insert(vec![1.0, 0.0, 0.0], RowId(1)).unwrap();
+        assert!(dense.try_search(&[1.0, 0.0], 1, 8).is_err());
+        assert!(dense.try_search(&[f32::NAN, 0.0, 0.0], 1, 8).is_err());
+        assert_eq!(dense.try_search(&[1.0, 0.0, 0.0], 1, 8).unwrap().len(), 1);
     }
 }

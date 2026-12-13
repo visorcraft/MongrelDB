@@ -807,7 +807,10 @@ pub fn clustered_row_id(primary_key: &Value) -> RowId {
         hash ^= u64::from(byte);
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    RowId(hash.max(1))
+    // Keep within positive signed i64 range (1..=i64::MAX) because sorted runs
+    // store SYS_ROW_ID as non-negative Int64 and require manifest.next_row_id
+    // to advance strictly beyond every persisted RowId without reaching u64::MAX.
+    RowId((hash & (i64::MAX as u64)).max(1))
 }
 
 const DEFAULT_SYNC_BYTE_THRESHOLD: u64 = 0; // manual commit only (pure group commit)
@@ -1105,6 +1108,18 @@ impl TableDeltas {
     }
 }
 
+/// One mutation staged on a mounted (shared-WAL) table prior to `Table::commit`.
+/// Preserving the exact put/delete order guarantees live mounted publication
+/// and shared-WAL recovery resolve equal-epoch clustered RowIds identically.
+#[derive(Clone)]
+enum PendingTableOp {
+    Put {
+        rows: Vec<Row>,
+        auto_inc_generated: bool,
+    },
+    Delete(RowId),
+}
+
 /// An open MongrelDB table.
 #[derive(Clone)]
 pub struct Table {
@@ -1277,16 +1292,13 @@ pub struct Table {
     /// Column IDs touched by `put`/`put_batch` since the last `commit()` — used
     /// by conservative insert-newly-matches invalidation.
     pending_put_cols: std::collections::HashSet<u16>,
-    /// B1/B2: rows staged by `put`/`put_batch` on a mounted (shared-WAL) table
-    /// but not yet applied to the memtable. They are re-stamped to the real
-    /// assigned epoch in `commit` (never a speculative `visible+1`), so a
-    /// concurrent reader can never observe them before their commit epoch.
-    /// Always empty on a standalone (private-WAL) table, which applies inline.
-    pending_rows: Vec<Row>,
-    pending_rows_auto_inc: Vec<bool>,
-    /// B1/B2: tombstones staged on a mounted table, applied at the assigned
-    /// epoch in `commit` (mirror of `pending_rows`).
-    pending_dels: Vec<RowId>,
+    /// B1/B2: mutations staged by `put`/`put_batch`/`delete` on a mounted
+    /// (shared-WAL) table but not yet applied to the memtable. Preserved in
+    /// exact recording order and re-stamped to the real assigned epoch in
+    /// `commit` (never a speculative `visible+1`), so live publication matches
+    /// shared-WAL recovery identically and concurrent readers never see
+    /// uncommitted writes. Always empty on a standalone (private-WAL) table.
+    pending_ops: Vec<PendingTableOp>,
     /// B1/B2: truncate staged on a mounted table, applied at the assigned epoch
     /// in `commit`; standalone tables also defer the physical clear until after
     /// the private WAL is fsynced.
@@ -2912,6 +2924,10 @@ pub(crate) struct SharedCtx {
     pub auth: Option<Arc<dyn crate::auth_state::TableAuthChecker>>,
     /// Whether logical writes must be rejected for a replica database.
     pub read_only: bool,
+    /// Optional already-validated global index checkpoint loaded during
+    /// recovery preflight, eliminating redundant reads/decodes on open.
+    /// `None` means not preloaded; `Some(loaded)` supplies the exact result.
+    pub preloaded_idx: Option<Option<global_idx::LoadedIndexes>>,
 }
 
 /// Handles a mounted table needs to write to the database's single shared WAL
@@ -2990,6 +3006,7 @@ impl SharedCtx {
             table_name: None,
             auth: None,
             read_only: false,
+            preloaded_idx: None,
         }
     }
 }
@@ -3422,9 +3439,7 @@ impl Table {
             },
             pending_delete_rids: roaring::RoaringBitmap::new(),
             pending_put_cols: std::collections::HashSet::new(),
-            pending_rows: Vec::new(),
-            pending_rows_auto_inc: Vec::new(),
-            pending_dels: Vec::new(),
+            pending_ops: Vec::new(),
             pending_truncate: None,
             wal_dek,
             auto_inc,
@@ -3510,8 +3525,8 @@ impl Table {
         } else {
             Vec::new()
         };
-        if ctx.shared.is_none() {
-            preflight_standalone_open(
+        let preloaded_idx = if ctx.shared.is_none() {
+            Some(preflight_standalone_open(
                 &dir,
                 runs_root.as_deref(),
                 idx_root.as_deref(),
@@ -3519,8 +3534,10 @@ impl Table {
                 &schema,
                 &private_replayed,
                 ctx.kek.clone(),
-            )?;
-        }
+            )?)
+        } else {
+            ctx.preloaded_idx
+        };
         let next_run_id = derive_next_run_id(
             &dir,
             runs_root.as_deref(),
@@ -3594,6 +3611,13 @@ impl Table {
         //    torn-tail txns are discarded. Indexing happens AFTER loading any
         //    checkpoint / run data (below) so the newer replayed versions
         //    overwrite the older run versions in the HOT index.
+        let committed_epochs: HashMap<u64, u64> = replayed
+            .iter()
+            .filter_map(|record| match record.op {
+                Op::TxnCommit { epoch, .. } => Some((record.txn_id, epoch)),
+                _ => None,
+            })
+            .collect();
         let mut staged_puts: HashMap<u64, Vec<Row>> = HashMap::new();
         let mut staged_deletes: HashMap<u64, Vec<RowId>> = HashMap::new();
         let mut staged_truncates: std::collections::HashSet<u64> = std::collections::HashSet::new();
@@ -3607,6 +3631,17 @@ impl Table {
             let txn_id = record.txn_id;
             match record.op {
                 Op::Put { rows, .. } => {
+                    // Skip payloads for uncommitted/aborted transactions and
+                    // for committed transactions already covered by durable
+                    // runs in `manifest` (their allocator high-water marks are
+                    // already persisted in `manifest.next_row_id` /
+                    // `manifest.auto_inc_next`).
+                    if committed_epochs
+                        .get(&txn_id)
+                        .is_none_or(|&ce| ce <= manifest.flushed_epoch)
+                    {
+                        continue;
+                    }
                     let rows: Vec<Row> = bincode::deserialize(&rows)?;
                     for row in &rows {
                         allocator.advance_to(row.row_id)?;
@@ -3759,9 +3794,7 @@ impl Table {
             },
             pending_delete_rids: roaring::RoaringBitmap::new(),
             pending_put_cols: std::collections::HashSet::new(),
-            pending_rows: Vec::new(),
-            pending_rows_auto_inc: Vec::new(),
-            pending_dels: Vec::new(),
+            pending_ops: Vec::new(),
             pending_truncate: None,
             wal_dek,
             auto_inc,
@@ -3778,15 +3811,19 @@ impl Table {
         // epoch so rebuild/index reads below observe the recovered watermark.
         db.epoch.advance_recovered(Epoch(recovered_epoch));
 
-        // 2. Fast path: load the persisted global-index checkpoint (Phase 9.1).
-        //    Valid only when its embedded epoch matches the manifest-endorsed
-        //    `global_idx_epoch` and every run was created at or before it, so the
-        //    checkpoint covers all run data. Otherwise rebuild from the runs.
-        let checkpoint = match db.idx_root.as_deref() {
-            Some(root) => {
-                global_idx::read_root(root, db.table_id, &db.schema, db.idx_dek().as_deref())?
-            }
-            None => global_idx::read(&db.dir, db.table_id, &db.schema, db.idx_dek().as_deref())?,
+        // 2. Fast path: install the persisted global-index checkpoint (Phase 9.1).
+        //    Reuses the preflight-validated checkpoint when provided so open
+        //    reads, decrypts, hashes, and decodes `_idx/global.idx` once.
+        let checkpoint = match preloaded_idx {
+            Some(loaded) => loaded,
+            None => match db.idx_root.as_deref() {
+                Some(root) => {
+                    global_idx::read_root(root, db.table_id, &db.schema, db.idx_dek().as_deref())?
+                }
+                None => {
+                    global_idx::read(&db.dir, db.table_id, &db.schema, db.idx_dek().as_deref())?
+                }
+            },
         };
         let checkpoint_valid = checkpoint.as_ref().is_some_and(|c| {
             c.epoch_built == manifest.global_idx_epoch
@@ -4283,6 +4320,10 @@ impl Table {
         &mut self,
         control: Option<&crate::ExecutionControl>,
     ) -> Result<()> {
+        // Capture external reader/retention pins BEFORE taking our own
+        // `OnlineIndexBuild` GC-prevention pin below; otherwise our own pin
+        // would always trigger a full historical re-scan of every run.
+        let pin_epochs = self.active_pin_epochs_for_rebuild();
         // S1C-004: online index rebuild pins the current visible epoch so
         // version GC cannot reclaim rows while the rebuild scans them.
         let _index_build_pin = Arc::clone(self.pin_registry()).pin(
@@ -4406,12 +4447,26 @@ impl Table {
         // rebuild of the same table state byte-for-byte reproducible.
         let mut winners: Vec<(RowId, (VersionStamp, Row))> = winners.into_iter().collect();
         winners.sort_by_key(|(rid, _)| *rid);
-        for (_rid, (stamp, row)) in winners {
+        let mut live_current_rids: HashSet<RowId> = if pin_epochs.is_empty() {
+            HashSet::new()
+        } else {
+            HashSet::with_capacity(winners.len())
+        };
+        let mut any_dropped_at_current = false;
+        for (rid, (stamp, row)) in winners {
             if row.deleted {
                 // Tombstone: nothing to index. Anything that was about to be
                 // promoted under this rid is suppressed by the merge above.
                 let _ = stamp;
+                any_dropped_at_current = true;
                 continue;
+            }
+            if !pin_epochs.is_empty() {
+                if self.row_expired_at(&row, ttl_now) {
+                    any_dropped_at_current = true;
+                } else {
+                    live_current_rids.insert(rid);
+                }
             }
             // See the rebuild comment above: TTL-expired winners are indexed
             // on purpose; expiry is applied at query time.
@@ -4455,18 +4510,16 @@ impl Table {
                 );
             }
         }
-        // Pin-aware historical discovery for EVERY active pin source that
-        // compact honors via min_active_snapshot — local pin_snapshot pins,
-        // Database SnapshotRegistry pins, PinRegistry (backup/replication/
+        // Pin-aware historical discovery for EVERY active external pin source
+        // that compact honors via min_active_snapshot — local pin_snapshot
+        // pins, Database SnapshotRegistry pins, PinRegistry (backup/replication/
         // read-generation/…), and history_floor. Winner-takes-all at the
         // unbounded snapshot drops rows only pinned readers still need;
         // restore those rows into every secondary (not just Bitmap) so
         // retrieve_at / BitmapEq / FmContains still answer at the pin.
         // Dedup by RowId: Sparse/MinHash/ANN insert is additive, and the
         // same historical rid can be visible at more than one pin epoch.
-        let pin_epochs = self.active_pin_epochs_for_rebuild();
-        if !pin_epochs.is_empty() {
-            let current_snap = Snapshot::at(Epoch(u64::MAX));
+        if !pin_epochs.is_empty() && any_dropped_at_current {
             let mut historical: HashMap<RowId, Row> = HashMap::new();
             for pin_epoch in pin_epochs {
                 if let Some(control) = control {
@@ -4482,12 +4535,12 @@ impl Table {
                         if row.deleted || self.row_expired_at(&row, ttl_now) {
                             continue;
                         }
-                        if historical.contains_key(&row.row_id) {
+                        if historical.contains_key(&row.row_id)
+                            || live_current_rids.contains(&row.row_id)
+                        {
                             continue;
                         }
-                        if self.get(row.row_id, current_snap).is_none() {
-                            historical.insert(row.row_id, row);
-                        }
+                        historical.insert(row.row_id, row);
                     }
                 }
                 for row in self
@@ -4499,12 +4552,12 @@ impl Table {
                     if row.deleted || self.row_expired_at(&row, ttl_now) {
                         continue;
                     }
-                    if historical.contains_key(&row.row_id) {
+                    if historical.contains_key(&row.row_id)
+                        || live_current_rids.contains(&row.row_id)
+                    {
                         continue;
                     }
-                    if self.get(row.row_id, current_snap).is_none() {
-                        historical.insert(row.row_id, row);
-                    }
+                    historical.insert(row.row_id, row);
                 }
             }
             // Same canonical `RowId` order as the winner loop above — the
@@ -4908,18 +4961,15 @@ impl Table {
         mut columns: Vec<(u16, Value)>,
     ) -> Result<(RowId, Option<i64>)> {
         self.require_insert()?;
+        crate::schema::validate_no_duplicate_columns(&columns)?;
         let assigned = self.fill_auto_inc(&mut columns)?;
         self.apply_defaults(&mut columns)?;
         self.schema.validate_values(&columns)?;
         // For clustered (WITHOUT ROWID) tables, derive RowId deterministically
-        // from the PK value so the same PK always maps to the same row (no
-        // allocator waste, idempotent upserts). For standard tables, use the
-        // monotonic allocator.
-        let row_id = if self.schema.clustered {
-            self.derive_clustered_row_id(&columns)?
-        } else {
-            self.allocator.alloc()?
-        };
+        // from the PK value so the same PK always maps to the same row, while
+        // advancing the allocator high-water mark so manifest validation stays
+        // consistent after flush/reopen. For standard tables, allocate monotonically.
+        let row_id = self.assign_row_id_for_cells(&columns)?;
         let epoch = self.pending_epoch();
         let mut row = Row::new(row_id, epoch);
         for (col_id, val) in columns {
@@ -4946,6 +4996,10 @@ impl Table {
         &mut self,
         batch: Vec<Vec<(u16, Value)>>,
     ) -> Result<Vec<(RowId, Option<i64>)>> {
+        self.require_insert()?;
+        for cols in &batch {
+            crate::schema::validate_no_duplicate_columns(cols)?;
+        }
         let mut filled: Vec<FilledAutoIncRow> = Vec::with_capacity(batch.len());
         for mut cols in batch {
             let assigned = self.fill_auto_inc(&mut cols)?;
@@ -4968,7 +5022,11 @@ impl Table {
         for (row_index, (cols, assigned)) in filled.into_iter().enumerate() {
             let row_id = match first_row_id {
                 Some(first) => RowId(first + row_index as u64),
-                None => self.derive_clustered_row_id(&cols)?,
+                None => {
+                    let rid = self.derive_clustered_row_id(&cols)?;
+                    self.allocator.advance_to(rid)?;
+                    rid
+                }
             };
             let mut row = Row::new(row_id, epoch);
             for (c, v) in cols {
@@ -5334,9 +5392,10 @@ impl Table {
             rows: payload,
         })?;
         if self.is_shared() {
-            self.pending_rows_auto_inc
-                .extend(std::iter::repeat_n(auto_inc_generated, rows.len()));
-            self.pending_rows.extend(rows);
+            self.pending_ops.push(PendingTableOp::Put {
+                rows,
+                auto_inc_generated,
+            });
         } else {
             self.apply_put_rows_inner(rows, !auto_inc_generated)?;
         }
@@ -5413,6 +5472,7 @@ impl Table {
                 self.pending_put_cols.insert(cid);
             }
             let mut replaced_image: Option<Row> = None;
+            let mut in_place_replace = false;
             match pk_id {
                 Some(pid) if probe || maintain_pk_by_row => {
                     if let Some(pk_val) = r.columns.get(&pid) {
@@ -5447,6 +5507,9 @@ impl Table {
                                         r.commit_ts,
                                         true,
                                     );
+                                } else {
+                                    replaced_image = self.get(old_rid, Snapshot::unbounded());
+                                    in_place_replace = replaced_image.is_some();
                                 }
                             }
                         }
@@ -5469,7 +5532,9 @@ impl Table {
             self.memtable.upsert(r);
             // Count as each row lands so a later duplicate's tombstone
             // decrement (in `tombstone_row`) sees an up-to-date value.
-            self.live_count = self.live_count.saturating_add(1);
+            if !in_place_replace {
+                self.live_count = self.live_count.saturating_add(1);
+            }
         }
         self.data_generation = self.data_generation.wrapping_add(1);
     }
@@ -5489,6 +5554,7 @@ impl Table {
         }
         let epoch = row.committed_epoch;
         let mut replaced_image: Option<Row> = None;
+        let mut in_place_replace = false;
         if let Some(pk_col) = self.schema.primary_key() {
             let pk_id = pk_col.id;
             if let Some(pk_val) = row.columns.get(&pk_id) {
@@ -5521,6 +5587,9 @@ impl Table {
                                 // old row-id from Bitmap keys.
                                 replaced_image = self.get(old_rid, self.snapshot());
                                 self.tombstone_row(old_rid, epoch, row.commit_ts, true);
+                            } else {
+                                replaced_image = self.get(old_rid, Snapshot::unbounded());
+                                in_place_replace = replaced_image.is_some();
                             }
                         }
                     }
@@ -5540,7 +5609,9 @@ impl Table {
         }
         self.reservoir.offer(row.row_id.0);
         self.memtable.upsert(row);
-        self.live_count = self.live_count.saturating_add(1);
+        if !in_place_replace {
+            self.live_count = self.live_count.saturating_add(1);
+        }
         self.data_generation = self.data_generation.wrapping_add(1);
     }
 
@@ -5610,10 +5681,18 @@ impl Table {
         }
     }
 
-    /// Allocate a fresh row id (advancing the table's allocator). Used by the
-    /// cross-table `Transaction` to assign ids before sealing a row.
-    pub(crate) fn alloc_row_id(&mut self) -> Result<RowId> {
-        self.allocator.alloc()
+    /// Allocate or derive the physical row id for a put row (advancing the
+    /// table's allocator). For clustered (`WITHOUT ROWID`) tables this derives
+    /// the deterministic PK-hashed `RowId` and advances the allocator past it;
+    /// for standard tables it allocates the next monotonic `RowId`.
+    pub(crate) fn assign_row_id_for_cells(&mut self, columns: &[(u16, Value)]) -> Result<RowId> {
+        if self.schema.clustered {
+            let rid = self.derive_clustered_row_id(columns)?;
+            self.allocator.advance_to(rid)?;
+            Ok(rid)
+        } else {
+            self.allocator.alloc()
+        }
     }
 
     /// For clustered (WITHOUT ROWID) tables: derive a deterministic `RowId`
@@ -5659,10 +5738,13 @@ impl Table {
         let epoch = rows.first().map(|r| r.committed_epoch).unwrap_or(Epoch(0));
         // Tombstone pre-existing rows that conflict with winners.
         let group_ts = rows.first().and_then(|r| r.commit_ts);
+        let mut replaced_same_rid = 0usize;
         for (key, &row_id) in &winner_pks {
             if let Some(old_rid) = self.hot.get(key) {
                 if old_rid != row_id {
                     self.tombstone_row(old_rid, epoch, group_ts, true);
+                } else if self.get(old_rid, Snapshot::unbounded()).is_some() {
+                    replaced_same_rid += 1;
                 }
             }
         }
@@ -5691,75 +5773,77 @@ impl Table {
                 self.reservoir.offer(r.row_id.0);
             }
         }
-        self.live_count = self.live_count.saturating_add((n - losers.len()) as u64);
+        self.live_count = self
+            .live_count
+            .saturating_add((n - losers.len()).saturating_sub(replaced_same_rid) as u64);
         self.data_generation = self.data_generation.wrapping_add(1);
         Ok(())
     }
 
     /// Apply already-committed puts + tombstones during shared-WAL recovery
-    /// (spec §15 pass 2). Advances the allocator, upserts/tombstones the
-    /// memtable, and indexes the rows — but does NOT touch `live_count` (the
-    /// manifest is authoritative) and does NOT append to the WAL.
-    pub(crate) fn recover_apply(
-        &mut self,
-        rows: Vec<Row>,
-        deletes: Vec<(RowId, Epoch)>,
-    ) -> Result<()> {
-        // Rows from different transactions have different epochs and can be
-        // upserted sequentially. Rows inside one transaction share an epoch, so
-        // duplicate PKs within that transaction must keep only the last winner.
-        let mut by_epoch: std::collections::BTreeMap<Epoch, Vec<Row>> =
-            std::collections::BTreeMap::new();
-        for row in rows {
-            if row.row_id.0 >= u64::MAX - 1 {
-                return Err(MongrelError::Full("row-id namespace exhausted".into()));
-            }
-            self.allocator.advance_to(row.row_id)?;
-            // Mirror the row-id advance for the AUTO_INCREMENT counter: WAL
-            // replay must not hand out an id a recovered row already claimed.
-            // `seeded` is intentionally left untouched so a still-unseeded
-            // counter still scans `max(PK)` to cover already-flushed rows.
-            if let Some(ai) = self.auto_inc.as_mut() {
-                if let Some(Value::Int64(n)) = row.columns.get(&ai.column_id) {
-                    let next = n.checked_add(1).ok_or_else(|| {
-                        MongrelError::Full("AUTO_INCREMENT namespace exhausted".into())
-                    })?;
-                    if next > ai.next {
-                        ai.next = next;
+    /// (spec §15 pass 2) in exact WAL record order. Advances the allocator,
+    /// upserts/tombstones the memtable, and indexes the rows — but does NOT
+    /// touch `live_count` (caller recomputes it from visible rows) and does
+    /// NOT append to the WAL.
+    pub(crate) fn recover_apply(&mut self, ops: Vec<crate::database::RecoveryOp>) -> Result<()> {
+        for op in ops {
+            match op {
+                crate::database::RecoveryOp::Put(group) => {
+                    for row in &group {
+                        if row.row_id.0 >= u64::MAX - 1 {
+                            return Err(MongrelError::Full("row-id namespace exhausted".into()));
+                        }
+                        self.allocator.advance_to(row.row_id)?;
+                        // Mirror the row-id advance for the AUTO_INCREMENT counter: WAL
+                        // replay must not hand out an id a recovered row already claimed.
+                        // `seeded` is intentionally left untouched so a still-unseeded
+                        // counter still scans `max(PK)` to cover already-flushed rows.
+                        if let Some(ai) = self.auto_inc.as_mut() {
+                            if let Some(Value::Int64(n)) = row.columns.get(&ai.column_id) {
+                                let next = n.checked_add(1).ok_or_else(|| {
+                                    MongrelError::Full("AUTO_INCREMENT namespace exhausted".into())
+                                })?;
+                                if next > ai.next {
+                                    ai.next = next;
+                                }
+                            }
+                        }
+                    }
+                    let Some(epoch) = group.first().map(|r| r.committed_epoch) else {
+                        continue;
+                    };
+                    let (losers, winner_pks) = self.partition_pk_winners(&group);
+                    // Tombstone pre-existing PK owners.
+                    let group_ts = group.first().and_then(|r| r.commit_ts);
+                    for (key, &row_id) in &winner_pks {
+                        if let Some(old_rid) = self.hot.get(key) {
+                            if old_rid != row_id {
+                                self.tombstone_row(old_rid, epoch, group_ts, false);
+                            }
+                        }
+                    }
+                    for (key, row_id) in winner_pks {
+                        self.insert_hot_pk(key, row_id);
+                    }
+                    if self.schema.primary_key().is_none() {
+                        for r in &group {
+                            self.hot.insert(r.row_id.0.to_be_bytes().to_vec(), r.row_id);
+                        }
+                    }
+                    for r in &group {
+                        if !losers.contains(&r.row_id) {
+                            self.memtable.upsert(r.clone());
+                            self.index_row(r);
+                        }
+                    }
+                }
+                crate::database::RecoveryOp::Delete { row_ids, epoch } => {
+                    for rid in row_ids {
+                        self.memtable.tombstone(rid, epoch);
+                        self.remove_hot_for_row(rid, epoch);
                     }
                 }
             }
-            by_epoch.entry(row.committed_epoch).or_default().push(row);
-        }
-        for (epoch, group) in by_epoch {
-            let (losers, winner_pks) = self.partition_pk_winners(&group);
-            // Tombstone pre-existing PK owners.
-            let group_ts = group.first().and_then(|r| r.commit_ts);
-            for (key, &row_id) in &winner_pks {
-                if let Some(old_rid) = self.hot.get(key) {
-                    if old_rid != row_id {
-                        self.tombstone_row(old_rid, epoch, group_ts, false);
-                    }
-                }
-            }
-            for (key, row_id) in winner_pks {
-                self.insert_hot_pk(key, row_id);
-            }
-            if self.schema.primary_key().is_none() {
-                for r in &group {
-                    self.hot.insert(r.row_id.0.to_be_bytes().to_vec(), r.row_id);
-                }
-            }
-            for r in &group {
-                if !losers.contains(&r.row_id) {
-                    self.memtable.upsert(r.clone());
-                    self.index_row(r);
-                }
-            }
-        }
-        for (rid, epoch) in deletes {
-            self.memtable.tombstone(rid, epoch);
-            self.remove_hot_for_row(rid, epoch);
         }
         // Reservoir stays lazy — see `ensure_reservoir_complete` — rather than
         // eagerly materializing every row on every WAL-replay batch.
@@ -5770,6 +5854,11 @@ impl Table {
     /// Highest epoch whose data is durable in a sorted run (spec §7.1).
     pub(crate) fn flushed_epoch(&self) -> u64 {
         self.flushed_epoch
+    }
+
+    /// Highest epoch covered by the durable `_idx/global.idx` checkpoint.
+    pub(crate) fn global_idx_epoch(&self) -> u64 {
+        self.global_idx_epoch
     }
 
     pub(crate) fn set_flushed_epoch(&mut self, epoch: Epoch) {
@@ -5884,7 +5973,7 @@ impl Table {
             row_ids: vec![row_id],
         })?;
         if self.is_shared() {
-            self.pending_dels.push(row_id);
+            self.pending_ops.push(PendingTableOp::Delete(row_id));
         } else {
             self.apply_delete(row_id, epoch);
         }
@@ -5908,9 +5997,7 @@ impl Table {
         self.wal_append_data(Op::TruncateTable {
             table_id: self.table_id,
         })?;
-        self.pending_rows.clear();
-        self.pending_rows_auto_inc.clear();
-        self.pending_dels.clear();
+        self.pending_ops.clear();
         self.pending_truncate = Some(epoch);
         Ok(())
     }
@@ -5945,9 +6032,7 @@ impl Table {
         self.indexes_complete = true;
         self.pending_delete_rids.clear();
         self.pending_put_cols.clear();
-        self.pending_rows.clear();
-        self.pending_rows_auto_inc.clear();
-        self.pending_dels.clear();
+        self.pending_ops.clear();
         self.clear_result_cache();
         self.invalidate_index_checkpoint();
         self.data_generation = self.data_generation.wrapping_add(1);
@@ -6023,8 +6108,8 @@ impl Table {
         };
         let encoded = Value::Int64(value).encode_key();
         let lookup = self.index_lookup_key_bytes(column_id, &encoded);
-        for rid in b.get(&lookup).iter() {
-            set.insert(u64::from(rid));
+        for rid in b.get_row_id_set(&lookup).into_sorted_vec() {
+            set.insert(rid);
         }
         // Drop rids whose newest overlay version is a tombstone (append-only
         // leftovers). Live overlay versions for this value are re-inserted by
@@ -6184,7 +6269,9 @@ impl Table {
             };
             let key = self.index_lookup_key(pk_id, pk_val);
             if let Some(&old_rid) = winners.get(&key) {
-                losers.insert(old_rid);
+                if old_rid != r.row_id {
+                    losers.insert(old_rid);
+                }
             }
             winners.insert(key, r.row_id);
         }
@@ -6445,7 +6532,11 @@ impl Table {
         // held commit with concurrent cross-table `transaction()` committers.
         let commit_lock = Arc::clone(&self.commit_lock);
         let _g = commit_lock.lock();
-        if !self.pending_rows.is_empty() {
+        if self
+            .pending_ops
+            .iter()
+            .any(|op| matches!(op, PendingTableOp::Put { .. }))
+        {
             match controlled.as_ref() {
                 Some((control, _)) => self.prepare_durable_publish_controlled(control)?,
                 None => self.prepare_durable_publish()?,
@@ -6500,22 +6591,24 @@ impl Table {
         if self.pending_truncate.take().is_some() {
             self.apply_truncate(new_epoch);
         }
-        let mut rows = std::mem::take(&mut self.pending_rows);
-        if !rows.is_empty() {
-            for r in &mut rows {
-                r.committed_epoch = new_epoch;
-                r.commit_ts = Some(commit_ts);
+        for op in std::mem::take(&mut self.pending_ops) {
+            match op {
+                PendingTableOp::Put {
+                    mut rows,
+                    auto_inc_generated,
+                } => {
+                    if !rows.is_empty() {
+                        for r in &mut rows {
+                            r.committed_epoch = new_epoch;
+                            r.commit_ts = Some(commit_ts);
+                        }
+                        self.apply_put_rows_inner_prepared(rows, !auto_inc_generated);
+                    }
+                }
+                PendingTableOp::Delete(rid) => {
+                    self.apply_delete_at(rid, new_epoch, Some(commit_ts));
+                }
             }
-            let auto_inc_flags = std::mem::take(&mut self.pending_rows_auto_inc);
-            let all_auto_generated =
-                auto_inc_flags.len() == rows.len() && auto_inc_flags.iter().all(|b| *b);
-            self.apply_put_rows_inner_prepared(rows, !all_auto_generated);
-        } else {
-            self.pending_rows_auto_inc.clear();
-        }
-        let dels = std::mem::take(&mut self.pending_dels);
-        for rid in dels {
-            self.apply_delete_at(rid, new_epoch, Some(commit_ts));
         }
 
         self.invalidate_pending_cache();
@@ -6626,8 +6719,7 @@ impl Table {
 
     pub(crate) fn has_pending_mutations(&self) -> bool {
         self.pending_private_mutations
-            || !self.pending_rows.is_empty()
-            || !self.pending_dels.is_empty()
+            || !self.pending_ops.is_empty()
             || self.pending_truncate.is_some()
     }
 
@@ -6892,9 +6984,27 @@ impl Table {
     /// Bulk-load: write `batch` directly to a new sorted run, bypassing the WAL
     /// and the memtable entirely (no per-row bincode, no skip-list inserts). The
     /// run + a rotated WAL + the manifest are fsynced once — the fast ingest
-    /// path for large analytical loads. Indexes are still maintained.
+    /// path for large analytical and AI loads. All indexes (including ANN,
+    /// Sparse, FM, Bitmap, MinHash, LearnedRange, and HOT) are maintained.
     pub fn bulk_load(&mut self, batch: Vec<Vec<(u16, Value)>>) -> Result<Epoch> {
         self.ensure_writable()?;
+        if self.is_shared() {
+            return Err(MongrelError::InvalidArgument(
+                "direct bulk loading on mounted tables requires Database::bulk_load".into(),
+            ));
+        }
+        if self.schema.clustered {
+            return Err(MongrelError::InvalidArgument(
+                "direct Table::bulk_load is not supported on WITHOUT ROWID clustered tables; use Database::bulk_load or transactions"
+                    .into(),
+            ));
+        }
+        if self.has_pending_writes() {
+            return Err(MongrelError::Conflict(
+                "cannot bulk_load while uncommitted writes are pending; commit or abort first"
+                    .into(),
+            ));
+        }
         let n = batch.len();
         if n == 0 {
             return Ok(self.current_epoch());
@@ -6902,12 +7012,34 @@ impl Table {
         for row in &batch {
             self.schema.validate_values(row)?;
         }
+        let use_native_bulk = self.schema.columns.iter().all(|c| {
+            matches!(
+                c.ty,
+                TypeId::Int64
+                    | TypeId::TimestampNanos
+                    | TypeId::Date64
+                    | TypeId::Time64
+                    | TypeId::Float64
+                    | TypeId::Bool
+                    | TypeId::Bytes
+                    | TypeId::Enum { .. }
+            )
+        }) && !self
+            .schema
+            .indexes
+            .iter()
+            .any(|idx| idx.predicate.is_some());
+        if !use_native_bulk {
+            return self.bulk_load_rows(batch);
+        }
+        // Durably flush any committed memtable or mutable-run rows BEFORE
+        // advancing `flushed_epoch` past the bulk load so crash recovery never
+        // discards previously committed in-memory rows.
+        if !self.memtable.is_empty() || !self.mutable_run.is_empty() {
+            self.force_flush()?;
+        }
         let epoch = self.commit_new_epoch()?;
         let live_before = self.live_count;
-        // Spill any pending mutable-run data first: bulk_load writes a Flush
-        // marker + rotates the WAL below, which is only safe once all in-flight
-        // data is durably in a run.
-        self.spill_mutable_run(epoch)?;
         let eager_index_build = self.index_build_policy == IndexBuildPolicy::Eager
             && self.indexes_complete
             && self.run_refs.is_empty()
@@ -6994,6 +7126,124 @@ impl Table {
             self.checkpoint_indexes(epoch);
         }
         self.clear_result_cache();
+        self.data_generation = self.data_generation.wrapping_add(1);
+        let _ = self.publish_run_lookup_directory();
+        if eager_index_build {
+            let _ = self.publish_read_generation();
+        }
+        Ok(epoch)
+    }
+
+    /// General bulk-load path for schemas with non-native columns (e.g.
+    /// `TypeId::Embedding` with ANN indexes, `Decimal128`, `Uuid`, etc.) or
+    /// partial index predicates. Writes a clean compressed `.sr` directly
+    /// (bypassing per-row WAL and memtable) and builds all secondary indexes
+    /// including ANN, Sparse, FM, Bitmap, MinHash, LearnedRange, and HOT.
+    fn bulk_load_rows(&mut self, mut batch: Vec<Vec<(u16, Value)>>) -> Result<Epoch> {
+        let mut prepared = Vec::with_capacity(batch.len());
+        for mut cols in batch.drain(..) {
+            self.fill_auto_inc(&mut cols)?;
+            self.apply_defaults(&mut cols)?;
+            self.schema.validate_values(&cols)?;
+            prepared.push(cols);
+        }
+        // Resolve within-batch primary-key winners (last writer wins).
+        let winners: Vec<Vec<(u16, Value)>> = if let Some(pk_col) = self.schema.primary_key() {
+            let pk_id = pk_col.id;
+            let mut last_pos: HashMap<Vec<u8>, usize> = HashMap::with_capacity(prepared.len());
+            for (idx, cols) in prepared.iter().enumerate() {
+                if let Some((_, val)) = cols.iter().find(|(id, _)| *id == pk_id) {
+                    let key = self.index_lookup_key(pk_id, val);
+                    last_pos.insert(key, idx);
+                }
+            }
+            if last_pos.len() == prepared.len() {
+                prepared
+            } else {
+                let mut keep: Vec<usize> = last_pos.into_values().collect();
+                keep.sort_unstable();
+                let mut slots: Vec<Option<Vec<(u16, Value)>>> =
+                    prepared.into_iter().map(Some).collect();
+                keep.into_iter().filter_map(|i| slots[i].take()).collect()
+            }
+        } else {
+            prepared
+        };
+        let write_n = winners.len();
+        if !self.memtable.is_empty() || !self.mutable_run.is_empty() {
+            self.force_flush()?;
+        }
+        let epoch = self.commit_new_epoch()?;
+        let eager_index_build = self.index_build_policy == IndexBuildPolicy::Eager
+            && self.indexes_complete
+            && self.run_refs.is_empty()
+            && self.memtable.is_empty()
+            && self.mutable_run.is_empty();
+        let first = self.allocator.alloc_range(write_n as u64)?.0;
+        let mut rows = Vec::with_capacity(write_n);
+        for (i, cols) in winners.into_iter().enumerate() {
+            let rid = RowId(first + i as u64);
+            self.reservoir.offer(rid.0);
+            let mut row = Row::new(rid, epoch);
+            for (cid, val) in cols {
+                row.columns.insert(cid, val);
+            }
+            rows.push(row);
+        }
+        let run_id = self.alloc_run_id()?;
+        let path = self.run_path(run_id);
+        let mut writer = RunWriter::new(&self.schema, run_id as u128, epoch, 0).clean(true);
+        if let Some(kek) = &self.kek {
+            writer = writer.with_encryption(kek.as_ref(), self.indexable_column_specs());
+        }
+        let header = match self.create_run_file(run_id)? {
+            Some(file) => writer.write_file(file, &rows)?,
+            None => writer.write(&path, &rows)?,
+        };
+        self.run_refs.push(RunRef {
+            run_id: run_id as u128,
+            level: 0,
+            epoch_created: epoch.0,
+            row_count: header.row_count,
+        });
+        self.refresh_active_run_fingerprint();
+        self.run_row_id_ranges
+            .insert(run_id as u128, (header.min_row_id, header.max_row_id));
+        self.live_count = self.live_count.saturating_add(write_n as u64);
+        if eager_index_build {
+            if let Some(pk_col) = self.schema.primary_key() {
+                let pk_id = pk_col.id;
+                for row in &rows {
+                    if let Some(val) = row.columns.get(&pk_id) {
+                        let key = self.index_lookup_key(pk_id, val);
+                        self.insert_hot_pk(key, row.row_id);
+                    }
+                }
+            } else {
+                for row in &rows {
+                    self.hot
+                        .insert(row.row_id.0.to_be_bytes().to_vec(), row.row_id);
+                }
+            }
+            for row in &rows {
+                self.index_row(row);
+            }
+            self.indexes_complete = true;
+            self.build_learned_ranges()?;
+        } else {
+            self.indexes_complete = false;
+        }
+        self.mark_flushed(epoch)?;
+        self.persist_manifest(epoch)?;
+        if eager_index_build {
+            self.checkpoint_indexes(epoch);
+        }
+        self.clear_result_cache();
+        self.data_generation = self.data_generation.wrapping_add(1);
+        let _ = self.publish_run_lookup_directory();
+        if eager_index_build {
+            let _ = self.publish_read_generation();
+        }
         Ok(epoch)
     }
 
@@ -10387,13 +10637,7 @@ impl Table {
         let Some(b) = self.bitmap.get(&fk_column_id) else {
             return Ok(Vec::new());
         };
-        let mut join_set = {
-            let mut acc = roaring::RoaringBitmap::new();
-            for v in pk_values {
-                acc |= b.get(v);
-            }
-            RowIdSet::from_roaring(acc)
-        };
+        let mut join_set = b.union_keys_row_id_set(pk_values.iter().map(Vec::as_slice));
         if !fk_conditions.is_empty() {
             let mut sets: Vec<RowIdSet> = Vec::with_capacity(fk_conditions.len() + 1);
             sets.push(join_set);
@@ -10420,15 +10664,12 @@ impl Table {
         let Some(b) = self.bitmap.get(&fk_column_id) else {
             return Ok(0);
         };
-        let mut acc = roaring::RoaringBitmap::new();
-        for v in pk_values {
-            acc |= b.get(v);
-        }
+        let join_set = b.union_keys_row_id_set(pk_values.iter().map(Vec::as_slice));
         if fk_conditions.is_empty() {
-            return Ok(acc.len());
+            return Ok(join_set.len() as u64);
         }
         let mut sets: Vec<RowIdSet> = Vec::with_capacity(fk_conditions.len() + 1);
-        sets.push(RowIdSet::from_roaring(acc));
+        sets.push(join_set);
         for c in fk_conditions {
             sets.push(self.resolve_condition(c, snapshot)?);
         }
@@ -10637,19 +10878,19 @@ impl Table {
                 let lookup = self.index_lookup_key_bytes(*column_id, value);
                 self.bitmap
                     .get(column_id)
-                    .map(|b| RowIdSet::from_roaring(b.get(&lookup)))
+                    .map(|b| b.get_row_id_set(&lookup))
                     .unwrap_or_else(RowIdSet::empty)
             }
             Condition::BitmapIn { column_id, values } => {
-                let bm = self.bitmap.get(column_id);
-                let mut acc = roaring::RoaringBitmap::new();
-                if let Some(b) = bm {
-                    for v in values {
-                        let lookup = self.index_lookup_key_bytes(*column_id, v);
-                        acc |= b.get(&lookup);
-                    }
+                if let Some(b) = self.bitmap.get(column_id) {
+                    let lookups: Vec<Vec<u8>> = values
+                        .iter()
+                        .map(|v| self.index_lookup_key_bytes(*column_id, v))
+                        .collect();
+                    b.union_keys_row_id_set(lookups.iter().map(Vec::as_slice))
+                } else {
+                    RowIdSet::empty()
                 }
-                RowIdSet::from_roaring(acc)
             }
             Condition::BytesPrefix { column_id, prefix } => {
                 // §5.6: enumerate bitmap keys sharing the prefix for an exact
@@ -10658,13 +10899,12 @@ impl Table {
                 // column has a bitmap index.
                 if let Some(b) = self.bitmap.get(column_id) {
                     let lookup_prefix = self.index_lookup_key_bytes(*column_id, prefix);
-                    let mut acc = roaring::RoaringBitmap::new();
-                    for key in b.keys() {
-                        if key.starts_with(&lookup_prefix) {
-                            acc |= b.get(&key);
-                        }
-                    }
-                    RowIdSet::from_roaring(acc)
+                    let matching: Vec<Vec<u8>> = b
+                        .keys()
+                        .into_iter()
+                        .filter(|key| key.starts_with(&lookup_prefix))
+                        .collect();
+                    b.union_keys_row_id_set(matching.iter().map(Vec::as_slice))
                 } else {
                     RowIdSet::empty()
                 }
@@ -11329,9 +11569,7 @@ impl Table {
         generation.wal = WalSink::ReadOnly;
         generation.pending_delete_rids.clear();
         generation.pending_put_cols.clear();
-        generation.pending_rows.clear();
-        generation.pending_rows_auto_inc.clear();
-        generation.pending_dels.clear();
+        generation.pending_ops.clear();
         generation.pending_truncate = None;
         generation.agg_cache = Arc::new(HashMap::new());
         // The pinned generation keeps the view published at its birth, not
@@ -11569,8 +11807,7 @@ impl Table {
         if self.ttl.is_none()
             && self.pending_put_cols.is_empty()
             && self.pending_delete_rids.is_empty()
-            && self.pending_rows.is_empty()
-            && self.pending_dels.is_empty()
+            && self.pending_ops.is_empty()
             && self.pending_truncate.is_none()
         {
             self.live_count
@@ -11633,8 +11870,7 @@ impl Table {
         self.ensure_indexes_complete()?;
         if !self.pending_put_cols.is_empty()
             || !self.pending_delete_rids.is_empty()
-            || !self.pending_rows.is_empty()
-            || !self.pending_dels.is_empty()
+            || !self.pending_ops.is_empty()
             || self.pending_truncate.is_some()
         {
             let mut sets = Vec::with_capacity(conditions.len());
@@ -11731,14 +11967,32 @@ impl Table {
         lz4: bool,
     ) -> Result<Epoch> {
         self.ensure_writable()?;
+        if self.is_shared() {
+            return Err(MongrelError::InvalidArgument(
+                "direct bulk loading on mounted tables requires Database::bulk_load".into(),
+            ));
+        }
+        if self.schema.clustered {
+            return Err(MongrelError::InvalidArgument(
+                "direct Table::bulk_load_columns is not supported on WITHOUT ROWID clustered tables; use Database::bulk_load or transactions"
+                    .into(),
+            ));
+        }
+        if self.has_pending_writes() {
+            return Err(MongrelError::Conflict(
+                "cannot bulk_load_columns while uncommitted writes are pending; commit or abort first"
+                    .into(),
+            ));
+        }
         let n = user_columns.first().map(|(_, c)| c.len()).unwrap_or(0);
         if n == 0 {
             return Ok(self.current_epoch());
         }
+        if !self.memtable.is_empty() || !self.mutable_run.is_empty() {
+            self.force_flush()?;
+        }
         let epoch = self.commit_new_epoch()?;
         let live_before = self.live_count;
-        // Spill pending mutable-run data before the Flush marker + WAL rotation.
-        self.spill_mutable_run(epoch)?;
         let eager_index_build = self.index_build_policy == IndexBuildPolicy::Eager
             && self.indexes_complete
             && self.run_refs.is_empty()
@@ -12065,11 +12319,17 @@ impl Table {
         if self.run_refs.is_empty() {
             return roaring::RoaringBitmap::new();
         }
-        // Try the single-run fast path.
+        // Try the single-run fast path. Tables whose surviving RowIds exceed
+        // u32::MAX (e.g. clustered WITHOUT ROWID tables) return an empty
+        // footprint so any subsequent delete conservatively invalidates the
+        // cached entry instead of missing a high-bit id.
         if self.run_refs.len() == 1 {
             if let Ok(mut reader) = self.open_reader(self.run_refs[0].run_id) {
                 if let Ok(rids) = self.resolve_survivor_rids(conditions, &mut reader, snapshot) {
-                    return rids.to_roaring_lossy();
+                    let bitmap = rids.to_roaring_lossy();
+                    if bitmap.len() as usize == rids.len() {
+                        return bitmap;
+                    }
                 }
             }
         }
@@ -13112,30 +13372,29 @@ impl Table {
                     let lookup = self.index_lookup_key_bytes(*column_id, value);
                     self.bitmap
                         .get(column_id)
-                        .map(|b| RowIdSet::from_roaring(b.get(&lookup)))
+                        .map(|b| b.get_row_id_set(&lookup))
                         .unwrap_or_else(RowIdSet::empty)
                 }
                 Condition::BitmapIn { column_id, values } => {
-                    let bm = self.bitmap.get(column_id);
-                    let mut acc = roaring::RoaringBitmap::new();
-                    if let Some(b) = bm {
-                        for v in values {
-                            let lookup = self.index_lookup_key_bytes(*column_id, v);
-                            acc |= b.get(&lookup);
-                        }
+                    if let Some(b) = self.bitmap.get(column_id) {
+                        let lookups: Vec<Vec<u8>> = values
+                            .iter()
+                            .map(|v| self.index_lookup_key_bytes(*column_id, v))
+                            .collect();
+                        b.union_keys_row_id_set(lookups.iter().map(Vec::as_slice))
+                    } else {
+                        RowIdSet::empty()
                     }
-                    RowIdSet::from_roaring(acc)
                 }
                 Condition::BytesPrefix { column_id, prefix } => {
                     if let Some(b) = self.bitmap.get(column_id) {
                         let lookup_prefix = self.index_lookup_key_bytes(*column_id, prefix);
-                        let mut acc = roaring::RoaringBitmap::new();
-                        for key in b.keys() {
-                            if key.starts_with(&lookup_prefix) {
-                                acc |= b.get(&key);
-                            }
-                        }
-                        RowIdSet::from_roaring(acc)
+                        let matching: Vec<Vec<u8>> = b
+                            .keys()
+                            .into_iter()
+                            .filter(|key| key.starts_with(&lookup_prefix))
+                            .collect();
+                        b.union_keys_row_id_set(matching.iter().map(Vec::as_slice))
                     } else {
                         RowIdSet::empty()
                     }
@@ -13537,7 +13796,7 @@ impl Table {
         let mut distinct = bm.value_count() as u64;
         // A null key (explicit `Value::Null`) is indexed but excluded from
         // COUNT(DISTINCT). (Schema-evolution-absent columns are never indexed.)
-        if !bm.get(&Value::Null.encode_key()).is_empty() {
+        if !bm.get_row_id_set(&Value::Null.encode_key()).is_empty() {
             distinct = distinct.saturating_sub(1);
         }
         Ok(Some(distinct))
@@ -14040,7 +14299,7 @@ impl Table {
         column_name: &str,
         change: &AlterColumn,
     ) -> Result<(ColumnDef, Option<Schema>)> {
-        if !self.pending_rows.is_empty() || !self.pending_dels.is_empty() {
+        if !self.pending_ops.is_empty() {
             return Err(MongrelError::InvalidArgument(
                 "ALTER COLUMN requires committing staged writes first".into(),
             ));
@@ -15807,7 +16066,7 @@ fn preflight_standalone_open(
     schema: &Schema,
     records: &[crate::wal::Record],
     kek: Option<Arc<Kek>>,
-) -> Result<()> {
+) -> Result<Option<global_idx::LoadedIndexes>> {
     crate::wal::validate_shared_transaction_framing(records)?;
     if manifest.schema_id > schema.schema_id
         || manifest.flushed_epoch > manifest.current_epoch
@@ -15881,14 +16140,10 @@ fn preflight_standalone_open(
         }
     }
     let idx_dek = kek.as_ref().map(|key| key.derive_idx_key());
-    match idx_root {
-        Some(root) => {
-            global_idx::read_root(root, manifest.table_id, schema, idx_dek.as_deref())?;
-        }
-        None => {
-            global_idx::read(dir, manifest.table_id, schema, idx_dek.as_deref())?;
-        }
-    }
+    let loaded_idx = match idx_root {
+        Some(root) => global_idx::read_root(root, manifest.table_id, schema, idx_dek.as_deref())?,
+        None => global_idx::read(dir, manifest.table_id, schema, idx_dek.as_deref())?,
+    };
 
     let committed = records
         .iter()
@@ -15898,7 +16153,7 @@ fn preflight_standalone_open(
         })
         .collect::<HashMap<_, _>>();
     for record in records {
-        let Some(&_commit_epoch) = committed.get(&record.txn_id) else {
+        let Some(&commit_epoch) = committed.get(&record.txn_id) else {
             continue;
         };
         match &record.op {
@@ -15911,6 +16166,9 @@ fn preflight_standalone_open(
                             manifest.table_id
                         ),
                     });
+                }
+                if commit_epoch <= manifest.flushed_epoch {
+                    continue;
                 }
                 let rows: Vec<Row> =
                     bincode::deserialize(rows).map_err(|error| MongrelError::CorruptWal {
@@ -15964,7 +16222,7 @@ fn preflight_standalone_open(
             _ => {}
         }
     }
-    Ok(())
+    Ok(loaded_idx)
 }
 
 fn next_wal_segment(wal_dir: &Path) -> Result<PathBuf> {

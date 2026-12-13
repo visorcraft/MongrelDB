@@ -11,11 +11,42 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include "mongreldb.h"
+#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <assert.h>
+
+static void remove_tree(const char *path) {
+    struct stat st;
+    if (lstat(path, &st) != 0) {
+        return;
+    }
+    if (S_ISDIR(st.st_mode)) {
+        DIR *d = opendir(path);
+        if (d) {
+            struct dirent *ent;
+            while ((ent = readdir(d)) != NULL) {
+                if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) {
+                    continue;
+                }
+                size_t len = strlen(path) + 1 + strlen(ent->d_name) + 1;
+                char *child = (char *)malloc(len);
+                if (child) {
+                    snprintf(child, len, "%s/%s", path, ent->d_name);
+                    remove_tree(child);
+                    free(child);
+                }
+            }
+            closedir(d);
+        }
+        rmdir(path);
+    } else {
+        unlink(path);
+    }
+}
 
 #define CHECK(call) do { \
     int32_t _rc = (call); \
@@ -360,8 +391,8 @@ int main(void) {
     assert(build_info != NULL);
     /* Version is checked against CARGO_PKG_VERSION of the linked library
      * after bump-version; print the payload so CI mismatches are obvious. */
-    if (strstr(build_info, "\"engine_version\":\"0.67.2\"") == NULL ||
-        strstr(build_info, "\"query_version\":\"0.67.2\"") == NULL) {
+    if (strstr(build_info, "\"engine_version\":\"0.68.0\"") == NULL ||
+        strstr(build_info, "\"query_version\":\"0.68.0\"") == NULL) {
         fprintf(stderr, "unexpected mongreldb_build_info: %s\n", build_info);
         mongreldb_free_string(build_info);
         return 1;
@@ -580,6 +611,148 @@ int main(void) {
     mongreldb_database_free(db);
     test_authenticated_native_reads();
     printf("19. authenticated native reads enforced\n");
+
+    /* ── 20. v0.68.0 checkpoint, gc, retention, flush, txn_put_batch,
+     *        bulk_load, and sparse_encode_text_v1 ───────────────────────── */
+    {
+        char v68_dir[] = "/tmp/mdb_c_v68_XXXXXX";
+        char *dir = mkdtemp(v68_dir);
+        assert(dir != NULL);
+        mongreldb_database_t *vdb = mongreldb_create(dir);
+        assert(vdb != NULL);
+
+        /* Encode sparse text natively in Rust and verify non-empty bincode. */
+        const char *doc1 = "Cortex_A520 fast sparse_index v1";
+        const char *doc2 = "Another chunk_2 with FM_search";
+        uint8_t *sp1 = NULL;
+        size_t sp1_len = 0;
+        CHECK(mongreldb_sparse_encode_text_v1(
+            (const uint8_t *)doc1, strlen(doc1), 4096, &sp1, &sp1_len));
+        assert(sp1 != NULL && sp1_len > 8);
+
+        uint8_t *sp2 = NULL;
+        size_t sp2_len = 0;
+        CHECK(mongreldb_sparse_encode_text_v1(
+            (const uint8_t *)doc2, strlen(doc2), 4096, &sp2, &sp2_len));
+        assert(sp2 != NULL && sp2_len > 8);
+
+        /* Schema with PK + FM text + Sparse + Dense ANN (4-dim). */
+        mongreldb_schema_builder_t *sb = mongreldb_schema_begin();
+        assert(sb != NULL);
+        mongreldb_string_array no_enums = {0};
+        mongreldb_column_def c1 = {
+            .id = 1, .name = "id", .ty = MDB_TYPE_INT64,
+            .flags = MDB_COL_PRIMARY_KEY, .enum_variants = no_enums,
+        };
+        mongreldb_column_def c2 = {
+            .id = 2, .name = "text", .ty = MDB_TYPE_BYTES,
+            .flags = 0, .enum_variants = no_enums,
+        };
+        mongreldb_column_def c3 = {
+            .id = 3, .name = "sparse", .ty = MDB_TYPE_BYTES,
+            .flags = 0, .enum_variants = no_enums,
+        };
+        mongreldb_column_def c4 = {
+            .id = 4, .name = "emb", .ty = MDB_TYPE_EMBEDDING,
+            .flags = 0, .embedding_dim = 4, .enum_variants = no_enums,
+        };
+        CHECK(mongreldb_schema_add_column(sb, &c1));
+        CHECK(mongreldb_schema_add_column(sb, &c2));
+        CHECK(mongreldb_schema_add_column(sb, &c3));
+        CHECK(mongreldb_schema_add_column(sb, &c4));
+
+        mongreldb_index_def idx_fm = { .name = "idx_fm", .column_id = 2, .kind = MDB_INDEX_FM };
+        mongreldb_index_def idx_sp = { .name = "idx_sp", .column_id = 3, .kind = MDB_INDEX_SPARSE };
+        mongreldb_index_def idx_ann = { .name = "idx_ann", .column_id = 4, .kind = MDB_INDEX_ANN };
+        mongreldb_index_options_v1 ann_opts = {
+            .struct_size = sizeof(mongreldb_index_options_v1),
+            .version = 1,
+            .ann_m = 8,
+            .ann_ef_construction = 32,
+            .ann_ef_search = 32,
+            .ann_quantization = MDB_ANN_QUANTIZATION_DENSE,
+        };
+        CHECK(mongreldb_schema_add_index(sb, &idx_fm));
+        CHECK(mongreldb_schema_add_index(sb, &idx_sp));
+        CHECK(mongreldb_schema_add_index_v2(sb, &idx_ann, &ann_opts));
+
+        mongreldb_schema_t *sch = mongreldb_schema_build(sb);
+        assert(sch != NULL);
+        mongreldb_schema_builder_free(sb);
+        uint64_t tbl_id = 0;
+        CHECK(mongreldb_create_table(vdb, "chunks", sch, &tbl_id));
+
+        mongreldb_table_t *vt = mongreldb_database_table(vdb, "chunks");
+        assert(vt != NULL);
+
+        float e1[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        float e2[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+        mongreldb_cell_input r1[4] = {
+            { .column_id = 1, .value = { .tag = MDB_VALUE_INT64, .v = { .i64 = 101 } } },
+            { .column_id = 2, .value = { .tag = MDB_VALUE_BYTES, .v = { .bytes = { (const uint8_t *)doc1, strlen(doc1) } } } },
+            { .column_id = 3, .value = { .tag = MDB_VALUE_BYTES, .v = { .bytes = { sp1, sp1_len } } } },
+            { .column_id = 4, .value = { .tag = MDB_VALUE_EMBEDDING, .v = { .embedding = { e1, 4 } } } },
+        };
+        mongreldb_cell_input_array bulk_rows_arr[1] = { { .data = r1, .len = 4 } };
+        mongreldb_row_input_array bulk_batch = { .data = bulk_rows_arr, .len = 1 };
+        CHECK(mongreldb_table_bulk_load(vt, &bulk_batch));
+
+        mongreldb_cell_input r2[4] = {
+            { .column_id = 1, .value = { .tag = MDB_VALUE_INT64, .v = { .i64 = 102 } } },
+            { .column_id = 2, .value = { .tag = MDB_VALUE_BYTES, .v = { .bytes = { (const uint8_t *)doc2, strlen(doc2) } } } },
+            { .column_id = 3, .value = { .tag = MDB_VALUE_BYTES, .v = { .bytes = { sp2, sp2_len } } } },
+            { .column_id = 4, .value = { .tag = MDB_VALUE_EMBEDDING, .v = { .embedding = { e2, 4 } } } },
+        };
+        mongreldb_cell_input_array txn_rows_arr[1] = { { .data = r2, .len = 4 } };
+        mongreldb_row_input_array txn_batch = { .data = txn_rows_arr, .len = 1 };
+        mongreldb_transaction_t *vtx = mongreldb_begin(vdb);
+        assert(vtx != NULL);
+        CHECK(mongreldb_txn_put_batch(vtx, "chunks", &txn_batch));
+        uint64_t vepoch = 0;
+        CHECK(mongreldb_txn_commit(vtx, &vepoch));
+        assert(vepoch > 0);
+        mongreldb_txn_free(vtx);
+
+        CHECK(mongreldb_table_flush(vt));
+        CHECK(mongreldb_database_set_history_retention_epochs(vdb, 0));
+        CHECK(mongreldb_database_gc(vdb));
+        CHECK(mongreldb_database_checkpoint(vdb));
+
+        uint64_t cnt = 0;
+        CHECK(mongreldb_table_count(vt, &cnt));
+        assert(cnt == 2);
+
+        mongreldb_free_bytes(sp1, sp1_len);
+        mongreldb_free_bytes(sp2, sp2_len);
+        mongreldb_free_bytes(NULL, 0);
+        mongreldb_table_free(vt);
+        mongreldb_database_free(vdb);
+
+        /* Reopen and verify count + FM query after checkpoint. */
+        vdb = mongreldb_open(dir);
+        assert(vdb != NULL);
+        vt = mongreldb_database_table(vdb, "chunks");
+        assert(vt != NULL);
+        CHECK(mongreldb_table_count(vt, &cnt));
+        assert(cnt == 2);
+        mongreldb_query_t *vq = mongreldb_query_begin();
+        mongreldb_condition vcond = {0};
+        vcond.kind = MDB_COND_FM_CONTAINS;
+        vcond.column_id = 2;
+        vcond.bytes.data = (const uint8_t *)"Cortex_A520";
+        vcond.bytes.len = strlen("Cortex_A520");
+        CHECK(mongreldb_query_add(vq, &vcond));
+        mongreldb_query_t *vq_built = mongreldb_query_build(vq);
+        mongreldb_result_t *vres = mongreldb_table_query(vt, vq_built);
+        assert(vres != NULL);
+        assert(mongreldb_result_count(vres) == 1);
+        mongreldb_result_free(vres);
+        mongreldb_query_free(vq_built);
+        mongreldb_table_free(vt);
+        mongreldb_database_free(vdb);
+        remove_tree(dir);
+    }
+    printf("20. checkpoint, gc, retention, flush, txn_put_batch, bulk_load, sparse_encode_text_v1\n");
     printf("\nAll C smoke tests passed!\n");
     return 0;
 }

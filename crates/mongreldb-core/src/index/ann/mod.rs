@@ -195,33 +195,7 @@ impl AnnIndex {
         ef_search: usize,
         options: &AnnOptions,
     ) -> Result<Self> {
-        if dim == 0 {
-            return Err(MongrelError::Schema(
-                "ANN embedding dimension must be greater than zero".into(),
-            ));
-        }
-        let mut effective = options.clone();
-        effective.m = m;
-        effective.ef_construction = ef_construction;
-        effective.ef_search = ef_search;
-        crate::schema::IndexDef {
-            name: "ann".into(),
-            column_id: 0,
-            kind: crate::schema::IndexKind::Ann,
-            predicate: None,
-            options: crate::schema::IndexOptions {
-                ann: Some(effective.clone()),
-                ..crate::schema::IndexOptions::default()
-            },
-        }
-        .validate_options()?;
-        if let AnnQuantization::Product { num_subvectors, .. } = effective.quantization {
-            if !dim.is_multiple_of(num_subvectors as usize) {
-                return Err(MongrelError::Schema(format!(
-                    "product quantization num_subvectors {num_subvectors} must divide embedding dimension {dim}"
-                )));
-            }
-        }
+        let effective = validate_ann_config(dim, m, ef_construction, ef_search, options)?;
         Ok(Self::with_full_options(
             dim,
             m,
@@ -475,22 +449,69 @@ impl AnnIndex {
         self.active.is_empty() && self.frozen.is_empty()
     }
 
-    /// Checkpoint the whole graph (O(N) load, no O(N log N) rebuild).
+    /// Checkpoint the graph without rebuilding nodes:
+    /// - a single populated active graph (`frozen.is_empty()`) freezes directly,
+    /// - a single frozen layer with an empty active graph freezes directly,
+    /// - multiple non-empty layers freeze as a layered checkpoint without
+    ///   reconstructing every node from scratch.
     pub fn freeze(&self) -> Vec<u8> {
-        let backend_checkpoint = self.consolidated_backend_checkpoint();
-        let payload = match (self.quantization, backend_checkpoint) {
+        let payload = if self.frozen.is_empty() {
+            AnnCheckpointPayload::Single(Box::new(
+                self.backend_checkpoint_to_layer(self.active.freeze()),
+            ))
+        } else if self.active.is_empty() && self.frozen.len() == 1 {
+            AnnCheckpointPayload::Single(Box::new(
+                self.backend_checkpoint_to_layer(self.frozen[0].freeze()),
+            ))
+        } else {
+            let mut layers =
+                Vec::with_capacity(self.frozen.len() + usize::from(!self.active.is_empty()));
+            for layer in self.frozen.iter() {
+                if !layer.is_empty() {
+                    layers.push(self.backend_checkpoint_to_layer(layer.freeze()));
+                }
+            }
+            if !self.active.is_empty() {
+                layers.push(self.backend_checkpoint_to_layer(self.active.freeze()));
+            }
+            match layers.len() {
+                0 => AnnCheckpointPayload::Single(Box::new(
+                    self.backend_checkpoint_to_layer(self.active.freeze()),
+                )),
+                1 => AnnCheckpointPayload::Single(Box::new(layers.pop().expect("single layer"))),
+                _ => AnnCheckpointPayload::Layered { layers },
+            }
+        };
+        bincode::serialize(&AnnCheckpoint {
+            quantization: self.quantization,
+            dim: self.dim,
+            m: self.m,
+            ef_construction: self.ef_construction,
+            ef_search: self.ef_search,
+            options: AnnCheckpointOptions::from(&self.options),
+            semantic_identity: self.semantic_identity.clone(),
+            payload,
+        })
+        .expect("ann index serializable")
+    }
+
+    fn backend_checkpoint_to_layer(
+        &self,
+        backend_checkpoint: AnnBackendCheckpoint,
+    ) -> AnnLayerPayload {
+        match (self.quantization, backend_checkpoint) {
             (
                 AnnQuantization::BinarySign,
                 AnnBackendCheckpoint::HnswBinarySign {
                     bytes_per_vec,
                     graph,
                 },
-            ) => AnnCheckpointPayload::BinarySign {
+            ) => AnnLayerPayload::BinarySign {
                 bytes_per_vec,
                 graph,
             },
             (AnnQuantization::Dense, AnnBackendCheckpoint::HnswDense { graph }) => {
-                AnnCheckpointPayload::Dense { graph }
+                AnnLayerPayload::Dense { graph }
             }
             (
                 AnnQuantization::Product {
@@ -509,7 +530,7 @@ impl AnnIndex {
                 if num_subvectors as usize != cb_nsv || bits != cb_bits {
                     unreachable!("Product checkpoint num_subvectors/bits mismatch in freeze");
                 }
-                AnnCheckpointPayload::Product {
+                AnnLayerPayload::Product {
                     num_subvectors: cb_nsv,
                     bits: cb_bits,
                     rerank_factor,
@@ -527,7 +548,7 @@ impl AnnIndex {
                     alpha,
                     graph,
                 },
-            ) => AnnCheckpointPayload::DiskAnn {
+            ) => AnnLayerPayload::DiskAnn {
                 r,
                 l,
                 beam_width,
@@ -544,7 +565,7 @@ impl AnnIndex {
                     lists,
                     seed,
                 },
-            ) => AnnCheckpointPayload::Ivf {
+            ) => AnnLayerPayload::Ivf {
                 nlist,
                 nprobe,
                 centroids,
@@ -552,41 +573,7 @@ impl AnnIndex {
                 seed,
             },
             _ => unreachable!("quantization/backend tag mismatch in freeze"),
-        };
-        bincode::serialize(&AnnCheckpoint {
-            quantization: self.quantization,
-            dim: self.dim,
-            m: self.m,
-            ef_construction: self.ef_construction,
-            ef_search: self.ef_search,
-            options: AnnCheckpointOptions::from(&self.options),
-            payload,
-        })
-        .expect("ann index serializable")
-    }
-
-    /// Build a single checkpoint for the consolidated (base + deltas + active)
-    /// graph by replaying every layer's entries into a fresh backend. This is
-    /// the same path the pre-trait `freeze` used.
-    fn consolidated_backend_checkpoint(&self) -> AnnBackendCheckpoint {
-        if self.active.is_empty() && self.frozen.len() == 1 {
-            return self.frozen[0].freeze();
         }
-        let template = self
-            .frozen
-            .first()
-            .map(|layer| layer.as_ref())
-            .unwrap_or_else(|| self.active.as_ref());
-        let mut entries: Vec<(Vec<u8>, RowId)> = Vec::new();
-        for graph in self
-            .frozen
-            .iter()
-            .map(|layer| layer.as_ref())
-            .chain(std::iter::once(self.active.as_ref()))
-        {
-            entries.extend(graph.entries());
-        }
-        template.rebuild_from_entries(&entries).freeze()
     }
 
     /// Rehydrate from bytes produced by [`AnnIndex::freeze`].
@@ -616,71 +603,119 @@ impl AnnIndex {
         {
             return Err("ANN checkpoint options mismatch header".into());
         }
-        match (checkpoint.quantization, checkpoint.payload) {
+        let options = validate_ann_config(
+            checkpoint.dim,
+            checkpoint.m,
+            checkpoint.ef_construction,
+            checkpoint.ef_search,
+            &options,
+        )
+        .map_err(|err| format!("ANN checkpoint invalid options: {err}"))?;
+        if let Some(ref identity) = checkpoint.semantic_identity {
+            if identity.provider_id.is_empty()
+                || identity.provider_version.is_empty()
+                || identity.model_id.is_empty()
+                || identity.model_version.is_empty()
+                || identity.dimension as usize != checkpoint.dim
+            {
+                return Err(
+                    "ANN checkpoint semantic_identity is malformed or dim-mismatched".into(),
+                );
+            }
+        }
+        let frozen_layers: Vec<Arc<dyn AnnBackend>> = match checkpoint.payload {
+            AnnCheckpointPayload::Layered { layers } => {
+                if layers.is_empty() || layers.len() > crate::MAX_READ_GENERATION_LAYERS {
+                    return Err("ANN layered checkpoint has invalid layer count".into());
+                }
+                let mut out = Vec::with_capacity(layers.len());
+                for layer_payload in layers {
+                    out.push(Self::backend_from_layer(
+                        checkpoint.quantization,
+                        checkpoint.dim,
+                        checkpoint.m,
+                        checkpoint.ef_construction,
+                        &options,
+                        layer_payload,
+                    )?);
+                }
+                out
+            }
+            AnnCheckpointPayload::Single(layer_payload) => vec![Self::backend_from_layer(
+                checkpoint.quantization,
+                checkpoint.dim,
+                checkpoint.m,
+                checkpoint.ef_construction,
+                &options,
+                *layer_payload,
+            )?],
+        };
+        let active = new_backend(
+            checkpoint.dim,
+            checkpoint.m,
+            checkpoint.ef_construction,
+            &options,
+        );
+        Ok(Self {
+            dim: checkpoint.dim,
+            m: checkpoint.m,
+            ef_construction: checkpoint.ef_construction,
+            ef_search: checkpoint.ef_search,
+            quantization: checkpoint.quantization,
+            options,
+            frozen: Arc::new(frozen_layers),
+            active,
+            semantic_identity: checkpoint.semantic_identity,
+        })
+    }
+
+    fn backend_from_layer(
+        quantization: AnnQuantization,
+        dim: usize,
+        m: usize,
+        ef_construction: usize,
+        options: &AnnOptions,
+        payload: AnnLayerPayload,
+    ) -> std::result::Result<Arc<dyn AnnBackend>, String> {
+        match (quantization, payload) {
             (
                 AnnQuantization::BinarySign,
-                AnnCheckpointPayload::BinarySign {
+                AnnLayerPayload::BinarySign {
                     bytes_per_vec,
                     graph,
                 },
             ) => {
-                let (m, ef_construction) = graph.options();
-                if m != checkpoint.m || ef_construction != checkpoint.ef_construction {
+                if options.algorithm != crate::schema::AnnAlgorithm::Hnsw {
+                    return Err("ANN BinarySign checkpoint requires Hnsw algorithm".into());
+                }
+                let (gm, gef) = graph.options();
+                if gm != m || gef != ef_construction {
                     return Err("ANN BinarySign checkpoint graph options mismatch header".into());
                 }
-                if bytes_per_vec != checkpoint.dim.div_ceil(8) {
+                if bytes_per_vec != dim.div_ceil(8) || graph.bytes_per_vec() != bytes_per_vec {
                     return Err("ANN BinarySign checkpoint bytes_per_vec mismatch header".into());
                 }
-                let active = new_backend(
-                    checkpoint.dim,
-                    checkpoint.m,
-                    checkpoint.ef_construction,
-                    &options,
-                );
-                Ok(Self {
-                    dim: checkpoint.dim,
-                    m: checkpoint.m,
-                    ef_construction: checkpoint.ef_construction,
-                    ef_search: checkpoint.ef_search,
-                    quantization: AnnQuantization::BinarySign,
-                    options,
-                    frozen: Arc::new(vec![Arc::new(graph) as Arc<dyn AnnBackend>]),
-                    active,
-                    semantic_identity: None,
-                })
+                Ok(Arc::new(graph) as Arc<dyn AnnBackend>)
             }
-            (AnnQuantization::Dense, AnnCheckpointPayload::Dense { graph }) => {
-                let (m, ef_construction) = graph.options();
-                if m != checkpoint.m || ef_construction != checkpoint.ef_construction {
+            (AnnQuantization::Dense, AnnLayerPayload::Dense { graph }) => {
+                if options.algorithm != crate::schema::AnnAlgorithm::Hnsw {
+                    return Err("ANN Dense checkpoint requires Hnsw algorithm".into());
+                }
+                let (gm, gef) = graph.options();
+                if gm != m || gef != ef_construction {
                     return Err("ANN Dense checkpoint graph options mismatch header".into());
                 }
-                if graph.dim() != checkpoint.dim {
+                if graph.dim() != dim {
                     return Err("ANN Dense checkpoint graph dim mismatch header".into());
                 }
-                let active = new_backend(
-                    checkpoint.dim,
-                    checkpoint.m,
-                    checkpoint.ef_construction,
-                    &options,
-                );
-                Ok(Self {
-                    dim: checkpoint.dim,
-                    m: checkpoint.m,
-                    ef_construction: checkpoint.ef_construction,
-                    ef_search: checkpoint.ef_search,
-                    quantization: AnnQuantization::Dense,
-                    options,
-                    frozen: Arc::new(vec![Arc::new(graph) as Arc<dyn AnnBackend>]),
-                    active,
-                    semantic_identity: None,
-                })
+                Ok(Arc::new(graph) as Arc<dyn AnnBackend>)
             }
             (
                 AnnQuantization::Product {
                     num_subvectors,
                     bits,
                 },
-                AnnCheckpointPayload::Product {
+                AnnLayerPayload::Product {
                     num_subvectors: cb_nsv,
                     bits: cb_bits,
                     rerank_factor,
@@ -690,7 +725,7 @@ impl AnnIndex {
             ) => {
                 if num_subvectors as usize != cb_nsv
                     || bits != cb_bits
-                    || quantizer.dim() != checkpoint.dim
+                    || quantizer.dim() != dim
                     || quantizer.num_subvectors() != cb_nsv
                 {
                     return Err("ANN Product checkpoint codebook/header mismatch".into());
@@ -703,37 +738,13 @@ impl AnnIndex {
                     return Err("ANN Product checkpoint options mismatch payload".into());
                 }
                 let backend = pq_backend::PqBackend::from_checkpoint(
-                    checkpoint.dim,
-                    cb_nsv,
-                    bits,
-                    &product,
-                    quantizer,
-                    codes,
+                    dim, cb_nsv, bits, &product, quantizer, codes,
                 )?;
-                let active = new_backend(
-                    checkpoint.dim,
-                    checkpoint.m,
-                    checkpoint.ef_construction,
-                    &options,
-                );
-                Ok(Self {
-                    dim: checkpoint.dim,
-                    m: checkpoint.m,
-                    ef_construction: checkpoint.ef_construction,
-                    ef_search: checkpoint.ef_search,
-                    quantization: AnnQuantization::Product {
-                        num_subvectors,
-                        bits,
-                    },
-                    options,
-                    frozen: Arc::new(vec![Arc::new(backend) as Arc<dyn AnnBackend>]),
-                    active,
-                    semantic_identity: None,
-                })
+                Ok(Arc::new(backend) as Arc<dyn AnnBackend>)
             }
             (
                 AnnQuantization::Dense,
-                AnnCheckpointPayload::DiskAnn {
+                AnnLayerPayload::DiskAnn {
                     r,
                     l,
                     beam_width,
@@ -745,31 +756,15 @@ impl AnnIndex {
                 if options.algorithm != crate::schema::AnnAlgorithm::DiskAnn
                     || (diskann.r, diskann.l, diskann.beam_width, diskann.alpha)
                         != (r, l, beam_width, alpha)
-                    || !graph.matches_checkpoint(checkpoint.dim, &diskann)
+                    || !graph.matches_checkpoint(dim, &diskann)
                 {
                     return Err("ANN DiskAnn checkpoint options mismatch payload".into());
                 }
-                let active = new_backend(
-                    checkpoint.dim,
-                    checkpoint.m,
-                    checkpoint.ef_construction,
-                    &options,
-                );
-                Ok(Self {
-                    dim: checkpoint.dim,
-                    m: checkpoint.m,
-                    ef_construction: checkpoint.ef_construction,
-                    ef_search: checkpoint.ef_search,
-                    quantization: AnnQuantization::Dense,
-                    options,
-                    frozen: Arc::new(vec![Arc::new(graph) as Arc<dyn AnnBackend>]),
-                    active,
-                    semantic_identity: None,
-                })
+                Ok(Arc::new(graph) as Arc<dyn AnnBackend>)
             }
             (
                 AnnQuantization::Dense,
-                AnnCheckpointPayload::Ivf {
+                AnnLayerPayload::Ivf {
                     nlist,
                     nprobe,
                     centroids,
@@ -784,7 +779,7 @@ impl AnnIndex {
                     return Err("ANN IVF checkpoint options mismatch payload".into());
                 }
                 let backend = ivf::IvfBackend::from_checkpoint(
-                    checkpoint.dim,
+                    dim,
                     nlist,
                     nprobe,
                     ivf.training_samples,
@@ -792,23 +787,7 @@ impl AnnIndex {
                     lists,
                     seed,
                 )?;
-                let active = new_backend(
-                    checkpoint.dim,
-                    checkpoint.m,
-                    checkpoint.ef_construction,
-                    &options,
-                );
-                Ok(Self {
-                    dim: checkpoint.dim,
-                    m: checkpoint.m,
-                    ef_construction: checkpoint.ef_construction,
-                    ef_search: checkpoint.ef_search,
-                    quantization: AnnQuantization::Dense,
-                    options,
-                    frozen: Arc::new(vec![Arc::new(backend) as Arc<dyn AnnBackend>]),
-                    active,
-                    semantic_identity: None,
-                })
+                Ok(Arc::new(backend) as Arc<dyn AnnBackend>)
             }
             _ => Err("ANN checkpoint quantization/payload tag mismatch".into()),
         }
@@ -876,6 +855,43 @@ impl AnnIndex {
 /// - Hnsw + Product → flat PQ compatibility backend (no HNSW graph)
 /// - DiskAnn + Dense → Vamana single-layer graph (Phase 4)
 /// - Ivf + Dense → inverted-file backend
+fn validate_ann_config(
+    dim: usize,
+    m: usize,
+    ef_construction: usize,
+    ef_search: usize,
+    options: &AnnOptions,
+) -> Result<AnnOptions> {
+    if dim == 0 {
+        return Err(MongrelError::Schema(
+            "ANN embedding dimension must be greater than zero".into(),
+        ));
+    }
+    let mut effective = options.clone();
+    effective.m = m;
+    effective.ef_construction = ef_construction;
+    effective.ef_search = ef_search;
+    crate::schema::IndexDef {
+        name: "ann".into(),
+        column_id: 0,
+        kind: crate::schema::IndexKind::Ann,
+        predicate: None,
+        options: crate::schema::IndexOptions {
+            ann: Some(effective.clone()),
+            ..crate::schema::IndexOptions::default()
+        },
+    }
+    .validate_options()?;
+    if let AnnQuantization::Product { num_subvectors, .. } = effective.quantization {
+        if !dim.is_multiple_of(num_subvectors as usize) {
+            return Err(MongrelError::Schema(format!(
+                "product quantization num_subvectors {num_subvectors} must divide embedding dimension {dim}"
+            )));
+        }
+    }
+    Ok(effective)
+}
+
 fn new_backend(
     dim: usize,
     m: usize,
@@ -970,6 +986,7 @@ struct AnnCheckpoint {
     ef_construction: usize,
     ef_search: usize,
     options: AnnCheckpointOptions,
+    semantic_identity: Option<crate::embedding::EmbeddingProviderRef>,
     payload: AnnCheckpointPayload,
 }
 
@@ -1015,8 +1032,9 @@ impl From<AnnCheckpointOptions> for AnnOptions {
     }
 }
 
+/// Non-recursive single-layer ANN backend checkpoint.
 #[derive(serde::Serialize, serde::Deserialize)]
-enum AnnCheckpointPayload {
+enum AnnLayerPayload {
     BinarySign {
         bytes_per_vec: usize,
         graph: Hnsw,
@@ -1049,6 +1067,14 @@ enum AnnCheckpointPayload {
         lists: std::collections::BTreeMap<usize, Vec<(RowId, Vec<f32>)>>,
         seed: u64,
     },
+}
+
+/// Top-level ANN checkpoint payload: either a single layer or a flat list of
+/// layers. Nesting `Layered` inside `Layered` is structurally impossible.
+#[derive(serde::Serialize, serde::Deserialize)]
+enum AnnCheckpointPayload {
+    Single(Box<AnnLayerPayload>),
+    Layered { layers: Vec<AnnLayerPayload> },
 }
 
 #[cfg(test)]
@@ -1365,6 +1391,57 @@ mod tests {
                 ..AnnOptions::default()
             }
         ));
+    }
+
+    #[test]
+    fn dense_direct_active_and_layered_freeze_round_trip() {
+        let mut index = AnnIndex::with_quantization(8, 8, 32, 32, AnnQuantization::Dense);
+        for i in 0..20u64 {
+            let mut v = vec![0.0f32; 8];
+            v[(i as usize) % 8] = 1.0;
+            v[((i as usize) + 1) % 8] = (i as f32) * 0.05;
+            index.insert(&v, RowId(i)).unwrap();
+        }
+        // Single populated active graph freezes directly into Dense payload (not Layered).
+        let active_bytes = index.freeze();
+        let active_ckpt: AnnCheckpoint = bincode::deserialize(&active_bytes).unwrap();
+        assert!(matches!(
+            active_ckpt.payload,
+            AnnCheckpointPayload::Single(ref layer)
+                if matches!(layer.as_ref(), AnnLayerPayload::Dense { .. })
+        ));
+        let thawed_single = AnnIndex::thaw(&active_bytes).unwrap();
+        let q = [1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            index.search(&q, 5).unwrap(),
+            thawed_single.search(&q, 5).unwrap()
+        );
+
+        // Sealing and inserting a second delta freezes as Layered without rebuild.
+        index.seal();
+        for i in 20..30u64 {
+            let mut v = vec![0.0f32; 8];
+            v[(i as usize) % 8] = -1.0;
+            index.insert(&v, RowId(i)).unwrap();
+        }
+        let layered_bytes = index.freeze();
+        let layered_ckpt: AnnCheckpoint = bincode::deserialize(&layered_bytes).unwrap();
+        assert!(matches!(
+            layered_ckpt.payload,
+            AnnCheckpointPayload::Layered { ref layers } if layers.len() == 2
+        ));
+        let thawed_layered = AnnIndex::thaw(&layered_bytes).unwrap();
+        assert_eq!(thawed_layered.len(), 30);
+        assert_eq!(thawed_layered.frozen_layer_count(), 2);
+        assert_eq!(
+            index.search(&q, 5).unwrap(),
+            thawed_layered.search(&q, 5).unwrap()
+        );
+        let q2 = [-1.0f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        assert_eq!(
+            index.search(&q2, 5).unwrap(),
+            thawed_layered.search(&q2, 5).unwrap()
+        );
     }
 
     #[test]
@@ -1735,7 +1812,10 @@ mod tests {
         let mut index = product_index(16, 8);
         index.insert(&[1.0; 16], RowId(7)).unwrap();
         let mut checkpoint: AnnCheckpoint = bincode::deserialize(&index.freeze()).unwrap();
-        let AnnCheckpointPayload::Product { codes, .. } = &mut checkpoint.payload else {
+        let AnnCheckpointPayload::Single(layer) = &mut checkpoint.payload else {
+            panic!("expected Single checkpoint");
+        };
+        let AnnLayerPayload::Product { codes, .. } = layer.as_mut() else {
             panic!("expected Product checkpoint");
         };
         codes.get_mut(&RowId(7)).unwrap().pop();
@@ -2021,5 +2101,94 @@ mod tests {
                 .iter()
                 .all(|hit| ((batch * 8) as u64..(batch * 8 + 8) as u64).contains(&hit.0 .0)));
         }
+    }
+
+    #[test]
+    fn semantic_identity_survives_freeze_thaw_and_rejects_mismatched_provider() {
+        let make_ref = |model_ver: &str, hash_byte: u8| crate::embedding::EmbeddingProviderRef {
+            provider_id: "test-provider".into(),
+            provider_version: "1.0".into(),
+            model_id: "embed-mini".into(),
+            model_version: model_ver.into(),
+            model_artifact_sha256: [hash_byte; 32],
+            tokenizer_sha256: [0x11; 32],
+            preprocessing_sha256: [0x22; 32],
+            dimension: 4,
+            normalization: crate::embedding::EmbeddingNormalization::L2,
+        };
+        let id_a = make_ref("1", 0xAA);
+        let id_b = make_ref("2", 0xBB);
+
+        let mut idx = AnnIndex::with_quantization(4, 8, 32, 32, AnnQuantization::Dense);
+        idx.bind_or_check_semantic_identity(&id_a).unwrap();
+        idx.insert(&[1.0, 0.0, 0.0, 0.0], RowId(1)).unwrap();
+
+        // Single-layer freeze/thaw preserves semantic_identity and rejects id_b.
+        let mut thawed = AnnIndex::thaw(&idx.freeze()).unwrap();
+        assert_eq!(thawed.semantic_identity(), Some(&id_a));
+        assert!(thawed.bind_or_check_semantic_identity(&id_a).is_ok());
+        assert!(thawed.bind_or_check_semantic_identity(&id_b).is_err());
+
+        // Multi-layer freeze/thaw preserves semantic_identity too.
+        idx.seal();
+        idx.insert(&[0.0, 1.0, 0.0, 0.0], RowId(2)).unwrap();
+        let mut thawed_layered = AnnIndex::thaw(&idx.freeze()).unwrap();
+        assert_eq!(thawed_layered.semantic_identity(), Some(&id_a));
+        assert!(thawed_layered
+            .bind_or_check_semantic_identity(&id_b)
+            .is_err());
+    }
+
+    #[test]
+    fn malformed_hnsw_and_dense_hnsw_checkpoints_fail_closed() {
+        // 1. DenseHnsw: corrupt vector dim, NaN, out-of-range neighbor, bad entry.
+        let mut dense = AnnIndex::with_quantization(4, 8, 32, 32, AnnQuantization::Dense);
+        dense.insert(&[1.0, 0.0, 0.0, 0.0], RowId(1)).unwrap();
+        dense.insert(&[0.0, 1.0, 0.0, 0.0], RowId(2)).unwrap();
+        let valid_dense_bytes = dense.freeze();
+        assert!(AnnIndex::thaw(&valid_dense_bytes).is_ok());
+
+        // Corrupt a BinarySign checkpoint's bytes_per_vec mismatch.
+        let mut bin = AnnIndex::with_options(16, 8, 32, 32);
+        bin.insert(&[1.0; 16], RowId(1)).unwrap();
+        let mut bin_ckpt: AnnCheckpoint = bincode::deserialize(&bin.freeze()).unwrap();
+        if let AnnCheckpointPayload::Single(ref mut layer) = bin_ckpt.payload {
+            if let AnnLayerPayload::BinarySign { bytes_per_vec, .. } = layer.as_mut() {
+                *bytes_per_vec = 99;
+            }
+        }
+        assert!(AnnIndex::thaw(&bincode::serialize(&bin_ckpt).unwrap()).is_err());
+
+        // Corrupt semantic_identity dimension mismatch.
+        let mut dense_ckpt: AnnCheckpoint = bincode::deserialize(&valid_dense_bytes).unwrap();
+        dense_ckpt.semantic_identity = Some(crate::embedding::EmbeddingProviderRef {
+            provider_id: "p".into(),
+            provider_version: "1".into(),
+            model_id: "m".into(),
+            model_version: "1".into(),
+            model_artifact_sha256: [1; 32],
+            tokenizer_sha256: [2; 32],
+            preprocessing_sha256: [3; 32],
+            dimension: 999,
+            normalization: crate::embedding::EmbeddingNormalization::L2,
+        });
+        assert!(AnnIndex::thaw(&bincode::serialize(&dense_ckpt).unwrap()).is_err());
+
+        // Tampered BinarySign HNSW payload with DiskAnn algorithm must return Err
+        // (never reach new_backend's unreachable! panic).
+        let mut tampered_algo: AnnCheckpoint = bincode::deserialize(&bin.freeze()).unwrap();
+        tampered_algo.options.algorithm = crate::schema::AnnAlgorithm::DiskAnn;
+        assert!(AnnIndex::thaw(&bincode::serialize(&tampered_algo).unwrap()).is_err());
+
+        // Tampered Dense HNSW payload with Ivf algorithm must return Err (no panic).
+        let mut tampered_dense_algo: AnnCheckpoint =
+            bincode::deserialize(&valid_dense_bytes).unwrap();
+        tampered_dense_algo.options.algorithm = crate::schema::AnnAlgorithm::Ivf;
+        assert!(AnnIndex::thaw(&bincode::serialize(&tampered_dense_algo).unwrap()).is_err());
+
+        // Invalid dim == 0 or invalid algorithm options must fail closed before backend creation.
+        let mut tampered_dim: AnnCheckpoint = bincode::deserialize(&valid_dense_bytes).unwrap();
+        tampered_dim.dim = 0;
+        assert!(AnnIndex::thaw(&bincode::serialize(&tampered_dim).unwrap()).is_err());
     }
 }

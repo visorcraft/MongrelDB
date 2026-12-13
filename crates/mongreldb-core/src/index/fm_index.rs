@@ -2,12 +2,14 @@
 //! `O(m log σ)` with a representation ~the size of the text.
 //!
 //! Built from the concatenated documents (each followed by a reserved separator
-//! byte, with a unique terminator), via: suffix array → BWT → `C` array → a
-//! **wavelet matrix** over the BWT for `Occ(c, i) = rank`. Count uses backward
-//! search; locate walks `LF` links to sampled suffix-array positions. An agent
-//! composes `fm_contains(s) ∩ semsearch(e, k)` then re-ranks.
+//! byte, with a unique terminator), via: linear-time SA-IS suffix array → BWT →
+//! `C` array → a **wavelet tree** over the BWT for `Occ(c, i) = rank`. Count
+//! uses backward search; locate walks `LF` links to sampled suffix-array
+//! positions. An agent composes `fm_contains(s) ∩ semsearch(e, k)` then
+//! re-ranks.
 
 use crate::rowid::RowId;
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -16,53 +18,421 @@ const SA_SAMPLE_RATE: usize = 4;
 /// `rank` is `O(1)` (was `O(i/64)`). 512 is the standard wavelet-tree block.
 const RANK_BLOCK_BITS: usize = 512;
 const RANK_BLOCK_WORDS: usize = RANK_BLOCK_BITS / 64;
+const MAX_BWT_PREALLOC_BYTES: usize = 16 * 1024 * 1024;
 
-/// A wavelet tree over byte symbols with `rank` (count of `c` in `[0, i)`).
-#[derive(Clone)]
-struct WaveletTree {
-    root: WtNode,
+fn serialize_bytes_bulk<S>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_bytes(bytes)
 }
 
-#[derive(Clone)]
-enum WtNode {
-    Leaf,
-    Inner {
-        lo: u32,
-        hi: u32,
-        bits: Vec<u64>,
-        len: usize,
-        /// Cumulative one-count at each `RANK_BLOCK_BITS` boundary: `rank1(i)`
-        /// = `rank_prefix[i / RANK_BLOCK_BITS]` + popcount of the ≤8 words inside
-        /// the block up to `i`. Makes `rank` O(1) instead of O(i/64).
-        rank_prefix: Vec<usize>,
-        left: Box<WtNode>,
-        right: Box<WtNode>,
-    },
+fn deserialize_bytes_bulk<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    struct Visitor;
+
+    impl<'de> serde::de::Visitor<'de> for Visitor {
+        type Value = Vec<u8>;
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a byte buffer")
+        }
+
+        fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E> {
+            Ok(v)
+        }
+
+        fn visit_seq<A>(self, mut seq: A) -> Result<Self::Value, A::Error>
+        where
+            A: serde::de::SeqAccess<'de>,
+        {
+            let cap = seq.size_hint().unwrap_or(0).min(MAX_BWT_PREALLOC_BYTES);
+            let mut out = Vec::with_capacity(cap);
+            while let Some(b) = seq.next_element()? {
+                out.push(b);
+            }
+            Ok(out)
+        }
+    }
+
+    deserializer.deserialize_bytes(Visitor)
+}
+
+/// Linear-time O(N) suffix array construction via SA-IS (Nong-Zhang-Chan 2009)
+/// in pure safe Rust.
+///
+/// Appends a unique virtual smallest sentinel (`0`, with input bytes shifted to
+/// `1..=256`) so the returned suffix ordering matches `text[a..].cmp(&text[b..])`
+/// identically for every possible byte slice (including slices containing `0u8`
+/// or all 256 byte values).
+fn sais_bytes(text: &[u8]) -> Vec<u32> {
+    let n = text.len();
+    if n == 0 {
+        return Vec::new();
+    }
+    if n == 1 {
+        return vec![0];
+    }
+    assert!(
+        n < u32::MAX as usize,
+        "FM-index segment length {n} exceeds u32 capacity"
+    );
+    let mut s = Vec::with_capacity(n + 1);
+    for &b in text {
+        s.push(u32::from(b) + 1);
+    }
+    s.push(0); // unique smallest virtual sentinel
+    let sa = sais_rec(&s, 257);
+    debug_assert_eq!(sa[0] as usize, n);
+    sa[1..].to_vec()
+}
+
+/// Recursive SA-IS over an integer string `s` of length `m >= 1` whose last
+/// symbol `s[m - 1] == 0` is strictly smaller than every symbol in `s[..m - 1]`,
+/// with all symbols in `0..alphabet_size`.
+fn sais_rec(s: &[u32], alphabet_size: usize) -> Vec<u32> {
+    const EMPTY: u32 = u32::MAX;
+    let m = s.len();
+    if m == 0 {
+        return Vec::new();
+    }
+    if m == 1 {
+        return vec![0];
+    }
+    if m == 2 {
+        return vec![1, 0];
+    }
+
+    // 1. Classify every position as S-type (true) or L-type (false).
+    let mut is_s = vec![false; m];
+    is_s[m - 1] = true;
+    for i in (0..m - 1).rev() {
+        is_s[i] = if s[i] < s[i + 1] {
+            true
+        } else if s[i] > s[i + 1] {
+            false
+        } else {
+            is_s[i + 1]
+        };
+    }
+
+    #[inline]
+    fn is_lms(is_s: &[bool], i: usize) -> bool {
+        i > 0 && is_s[i] && !is_s[i - 1]
+    }
+
+    // 2. Bucket sizes.
+    let mut counts = vec![0usize; alphabet_size];
+    for &c in s {
+        counts[c as usize] += 1;
+    }
+
+    let bucket_heads = |counts: &[usize]| -> Vec<usize> {
+        let mut heads = Vec::with_capacity(counts.len());
+        let mut acc = 0usize;
+        for &cnt in counts {
+            heads.push(acc);
+            acc += cnt;
+        }
+        heads
+    };
+    let bucket_tails = |counts: &[usize]| -> Vec<usize> {
+        let mut tails = Vec::with_capacity(counts.len());
+        let mut acc = 0usize;
+        for &cnt in counts {
+            acc += cnt;
+            tails.push(acc);
+        }
+        tails
+    };
+
+    let induce_sort = |sa: &mut [u32]| {
+        // Left-to-right pass: induce L-type suffixes into bucket heads.
+        let mut heads = bucket_heads(&counts);
+        for i in 0..m {
+            let p = sa[i];
+            if p != EMPTY && p > 0 {
+                let j = (p - 1) as usize;
+                if !is_s[j] {
+                    let c = s[j] as usize;
+                    sa[heads[c]] = j as u32;
+                    heads[c] += 1;
+                }
+            }
+        }
+        // Right-to-left pass: induce S-type suffixes into bucket tails.
+        let mut tails = bucket_tails(&counts);
+        for i in (0..m).rev() {
+            let p = sa[i];
+            if p != EMPTY && p > 0 {
+                let j = (p - 1) as usize;
+                if is_s[j] {
+                    let c = s[j] as usize;
+                    tails[c] -= 1;
+                    sa[tails[c]] = j as u32;
+                }
+            }
+        }
+    };
+
+    // 3. Initial placement of all LMS positions at bucket tails, then induced sort.
+    let mut sa = vec![EMPTY; m];
+    {
+        let mut tails = bucket_tails(&counts);
+        for (i, &sym) in s.iter().enumerate().skip(1) {
+            if is_lms(&is_s, i) {
+                let c = sym as usize;
+                tails[c] -= 1;
+                sa[tails[c]] = i as u32;
+            }
+        }
+    }
+    induce_sort(&mut sa);
+
+    // 4. Compact sorted LMS positions and assign lexicographic names to LMS substrings.
+    let mut sorted_lms = Vec::new();
+    for &p in &sa {
+        let pos = p as usize;
+        if is_lms(&is_s, pos) {
+            sorted_lms.push(pos);
+        }
+    }
+
+    let mut names = vec![EMPTY; m];
+    let mut cur_name = 0u32;
+    let mut prev = sorted_lms[0];
+    names[prev] = 0;
+
+    for &pos in &sorted_lms[1..] {
+        let mut diff = false;
+        let mut d = 0usize;
+        loop {
+            let p1 = prev + d;
+            let p2 = pos + d;
+            if s[p1] != s[p2] || is_s[p1] != is_s[p2] {
+                diff = true;
+                break;
+            }
+            if d > 0 && (is_lms(&is_s, p1) || is_lms(&is_s, p2)) {
+                if is_lms(&is_s, p1) != is_lms(&is_s, p2) {
+                    diff = true;
+                }
+                break;
+            }
+            d += 1;
+        }
+        if diff {
+            cur_name += 1;
+            prev = pos;
+        }
+        names[pos] = cur_name;
+    }
+
+    let lms_count = sorted_lms.len();
+    let mut lms_positions = Vec::with_capacity(lms_count);
+    let mut s1 = Vec::with_capacity(lms_count);
+    for (i, &name) in names.iter().enumerate() {
+        if name != EMPTY {
+            lms_positions.push(i as u32);
+            s1.push(name);
+        }
+    }
+    let num_names = cur_name as usize + 1;
+
+    // 5. Solve reduced problem (direct inverse if all names are unique, else recurse).
+    let sa1 = if num_names == lms_count {
+        let mut inv = vec![0u32; lms_count];
+        for (i, &name) in s1.iter().enumerate() {
+            inv[name as usize] = i as u32;
+        }
+        inv
+    } else {
+        sais_rec(&s1, num_names)
+    };
+
+    // 6. Final induced sort placing LMS suffixes in exact sorted order.
+    sa.fill(EMPTY);
+    {
+        let mut tails = bucket_tails(&counts);
+        for &lms_idx in sa1.iter().rev() {
+            let pos = lms_positions[lms_idx as usize] as usize;
+            let c = s[pos] as usize;
+            tails[c] -= 1;
+            sa[tails[c]] = pos as u32;
+        }
+    }
+    induce_sort(&mut sa);
+    sa
+}
+
+const WT_LEAF: u16 = u16::MAX;
+const MAX_WT_NODES: usize = 255;
+
+/// Flat, non-recursive wavelet tree over byte symbols with O(1) blocked `rank`.
+///
+/// Stored as a flat pre-order arena (`nodes.len() <= 255`, depth `<= 8`) so
+/// deserializing untrusted checkpoint bytes performs zero stack recursion.
+#[derive(Clone, Serialize, Deserialize)]
+struct WaveletTree {
+    nodes: Vec<WtNode>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct WtNode {
+    lo: u16,
+    hi: u16,
+    len: u32,
+    bits: Vec<u64>,
+    /// Cumulative one-count at each `RANK_BLOCK_BITS` boundary: `rank1(i)`
+    /// = `rank_prefix[i / RANK_BLOCK_BITS]` + popcount of the ≤8 words inside
+    /// the block up to `i`. Makes `rank` O(1) instead of O(i/64).
+    rank_prefix: Vec<u32>,
+    /// Child indices into `WaveletTree::nodes`, or `WT_LEAF` for a leaf.
+    left: u16,
+    right: u16,
 }
 
 impl WaveletTree {
     fn build(symbols: &[u8]) -> Self {
-        Self {
-            root: build_node(symbols, 0, 256),
-        }
+        let mut nodes = Vec::new();
+        build_flat_node(&mut nodes, symbols, 0, 256);
+        Self { nodes }
     }
 
     /// Count of symbol `c` in `[0, i)`.
-    fn rank(&self, c: u8, i: usize) -> usize {
-        rank_node(&self.root, c as u32, i)
+    fn rank(&self, c: u8, mut i: usize) -> usize {
+        if self.nodes.is_empty() {
+            return i;
+        }
+        let sym = u16::from(c);
+        let mut idx = 0usize;
+        loop {
+            let node = &self.nodes[idx];
+            let mid = (node.lo + node.hi) / 2;
+            let ones = rank1(&node.bits, node.len as usize, &node.rank_prefix, i);
+            let next = if sym < mid {
+                i = i.saturating_sub(ones);
+                node.left
+            } else {
+                i = ones;
+                node.right
+            };
+            if next == WT_LEAF {
+                return i;
+            }
+            idx = next as usize;
+        }
+    }
+
+    fn validate(&self, expected_len: usize) -> bool {
+        if self.nodes.len() > MAX_WT_NODES {
+            return false;
+        }
+        if self.nodes.is_empty() {
+            return expected_len == 0;
+        }
+        let mut visited = vec![false; self.nodes.len()];
+        if !validate_flat_wt_node(&self.nodes, &mut visited, 0, expected_len, 0, 256, 0) {
+            return false;
+        }
+        visited.into_iter().all(|v| v)
     }
 }
 
-fn build_node(symbols: &[u8], lo: u32, hi: u32) -> WtNode {
-    if lo + 1 == hi {
-        return WtNode::Leaf; // single-symbol range: all positions are this symbol
+fn validate_flat_wt_node(
+    nodes: &[WtNode],
+    visited: &mut [bool],
+    idx: usize,
+    expected_len: usize,
+    expected_lo: u16,
+    expected_hi: u16,
+    depth: u8,
+) -> bool {
+    if depth >= 8 || idx >= nodes.len() || visited[idx] {
+        return false;
+    }
+    visited[idx] = true;
+    let node = &nodes[idx];
+    if node.lo != expected_lo || node.hi != expected_hi || node.lo + 1 >= node.hi {
+        return false;
+    }
+    if expected_len == 0 || node.len as usize != expected_len {
+        return false;
+    }
+    if node.bits.len() != expected_len.div_ceil(64) {
+        return false;
+    }
+    // Unused trailing bits in the last word must be zero so popcount is exact.
+    let rem_bits = expected_len % 64;
+    if rem_bits != 0 {
+        let mask = !((1u64 << rem_bits) - 1);
+        if node.bits.last().is_some_and(|&w| (w & mask) != 0) {
+            return false;
+        }
+    }
+    let expected_prefix = build_rank_prefix(&node.bits, expected_len);
+    if node.rank_prefix != expected_prefix {
+        return false;
+    }
+    let total_ones = *node.rank_prefix.last().unwrap() as usize;
+    if total_ones > expected_len {
+        return false;
+    }
+    let left_len = expected_len - total_ones;
+    let right_len = total_ones;
+    let mid = (node.lo + node.hi) / 2;
+
+    let left_ok = if node.left == WT_LEAF {
+        node.lo + 1 == mid || left_len == 0
+    } else {
+        validate_flat_wt_node(
+            nodes,
+            visited,
+            node.left as usize,
+            left_len,
+            node.lo,
+            mid,
+            depth + 1,
+        )
+    };
+    if !left_ok {
+        return false;
+    }
+    if node.right == WT_LEAF {
+        mid + 1 == node.hi || right_len == 0
+    } else {
+        validate_flat_wt_node(
+            nodes,
+            visited,
+            node.right as usize,
+            right_len,
+            mid,
+            node.hi,
+            depth + 1,
+        )
+    }
+}
+
+fn build_flat_node(nodes: &mut Vec<WtNode>, symbols: &[u8], lo: u16, hi: u16) -> u16 {
+    if lo + 1 == hi || symbols.is_empty() {
+        return WT_LEAF; // single-symbol or empty range
     }
     let mid = (lo + hi) / 2;
     let mut bits = vec![0u64; symbols.len().div_ceil(64)];
-    let mut left_syms = Vec::new();
-    let mut right_syms = Vec::new();
+    let mut left_syms = Vec::with_capacity(symbols.len() / 2);
+    let mut right_syms = Vec::with_capacity(symbols.len() / 2);
     for (i, &s) in symbols.iter().enumerate() {
-        if (s as u32) < mid {
+        if u16::from(s) < mid {
             left_syms.push(s);
         } else {
             right_syms.push(s);
@@ -70,30 +440,36 @@ fn build_node(symbols: &[u8], lo: u32, hi: u32) -> WtNode {
         }
     }
     let rank_prefix = build_rank_prefix(&bits, symbols.len());
-    WtNode::Inner {
+    let idx = nodes.len() as u16;
+    nodes.push(WtNode {
         lo,
         hi,
+        len: symbols.len() as u32,
         bits,
-        len: symbols.len(),
         rank_prefix,
-        left: Box::new(build_node(&left_syms, lo, mid)),
-        right: Box::new(build_node(&right_syms, mid, hi)),
-    }
+        left: WT_LEAF,
+        right: WT_LEAF,
+    });
+    let left = build_flat_node(nodes, &left_syms, lo, mid);
+    let right = build_flat_node(nodes, &right_syms, mid, hi);
+    nodes[idx as usize].left = left;
+    nodes[idx as usize].right = right;
+    idx
 }
 
 /// Prefix popcount at every `RANK_BLOCK_BITS` boundary, for O(1) `rank1`.
-fn build_rank_prefix(bits: &[u64], len: usize) -> Vec<usize> {
+fn build_rank_prefix(bits: &[u64], len: usize) -> Vec<u32> {
     let n_blocks = len.div_ceil(RANK_BLOCK_BITS) + 1;
     let mut prefix = Vec::with_capacity(n_blocks);
     prefix.push(0);
-    let mut acc = 0usize;
+    let mut acc = 0u32;
     let n_words = bits.len();
     let total_blocks = len.div_ceil(RANK_BLOCK_BITS);
     for b in 0..total_blocks {
         let w_start = b * RANK_BLOCK_WORDS;
         let w_end = (w_start + RANK_BLOCK_WORDS).min(n_words);
         for w in &bits[w_start..w_end] {
-            acc += w.count_ones() as usize;
+            acc += w.count_ones();
         }
         prefix.push(acc);
     }
@@ -102,10 +478,11 @@ fn build_rank_prefix(bits: &[u64], len: usize) -> Vec<usize> {
 
 /// `rank1` in `O(1)`: block prefix + popcount of the ≤`RANK_BLOCK_WORDS` words
 /// inside the block up to `i`.
-fn rank1(bits: &[u64], len: usize, rank_prefix: &[usize], i: usize) -> usize {
+#[inline]
+fn rank1(bits: &[u64], len: usize, rank_prefix: &[u32], i: usize) -> usize {
     let i = i.min(len);
     let block = i / RANK_BLOCK_BITS;
-    let base = rank_prefix[block];
+    let base = rank_prefix[block] as usize;
     let w_start = block * RANK_BLOCK_WORDS;
     let full = i / 64;
     let mut ones = base;
@@ -121,51 +498,232 @@ fn rank1(bits: &[u64], len: usize, rank_prefix: &[usize], i: usize) -> usize {
     ones
 }
 
-fn rank_node(node: &WtNode, c: u32, i: usize) -> usize {
-    match node {
-        WtNode::Leaf => i,
-        WtNode::Inner {
-            lo,
-            hi,
-            bits,
-            len,
-            rank_prefix,
-            left,
-            right,
-        } => {
-            let mid = (lo + hi) / 2;
-            let ones = rank1(bits, *len, rank_prefix, i);
-            if c < mid {
-                rank_node(left, c, i - ones)
-            } else {
-                rank_node(right, c, ones)
+/// The derived (query-ready) FM-index structures. Persisted directly inside
+/// `_idx/global.idx` so reopening requires zero suffix-array or wavelet-tree
+/// reconstruction on the first query.
+#[derive(Clone, Serialize, Deserialize)]
+struct Built {
+    doc_start: Vec<u32>,
+    doc_rids: Vec<RowId>,
+    #[serde(
+        serialize_with = "serialize_bytes_bulk",
+        deserialize_with = "deserialize_bytes_bulk"
+    )]
+    bwt: Vec<u8>,
+    c: Vec<u32>, // always length 256
+    wave: WaveletTree,
+    /// Compact sampled SA storing only positions `sa[0], sa[stride], ...`.
+    sa_sample: Vec<u32>,
+    n: u32,
+    /// BWT row where `sa[primary_row] == 0` (enables exact inverse-BWT recovery).
+    primary_row: u32,
+    term: u8,
+    sep: u8,
+    sentinels_unique: bool,
+}
+
+impl Built {
+    fn validate(&self) -> bool {
+        if !self.sentinels_unique {
+            return false;
+        }
+        let n = self.n as usize;
+        if n < 2 || self.c.len() != 256 || self.bwt.len() != n {
+            return false;
+        }
+        if self.doc_start.is_empty() || self.doc_start.len() != self.doc_rids.len() {
+            return false;
+        }
+        if self.doc_start[0] != 0
+            || !self.doc_start.windows(2).all(|w| w[0] < w[1])
+            || (*self.doc_start.last().unwrap() as usize) + 1 >= n
+        {
+            return false;
+        }
+        if self.sa_sample.len() != n.div_ceil(SA_SAMPLE_RATE) {
+            return false;
+        }
+        if self.sa_sample.iter().any(|&pos| (pos as usize) >= n) {
+            return false;
+        }
+        if (self.primary_row as usize) >= n {
+            return false;
+        }
+        // Recompute exact symbol frequencies and cumulative table `c` from `bwt`.
+        let mut freq = [0u32; 256];
+        for &b in &self.bwt {
+            freq[b as usize] = match freq[b as usize].checked_add(1) {
+                Some(v) => v,
+                None => return false,
+            };
+        }
+        let mut acc = 0u32;
+        for s in 0..256 {
+            if self.c[s] != acc {
+                return false;
+            }
+            acc = match acc.checked_add(freq[s]) {
+                Some(v) => v,
+                None => return false,
+            };
+        }
+        if acc as usize != n {
+            return false;
+        }
+        if self.sentinels_unique
+            && (self.term == self.sep
+                || freq[self.term as usize] != 1
+                || freq[self.sep as usize] as usize != self.doc_start.len())
+        {
+            return false;
+        }
+        if !self.wave.validate(n) {
+            return false;
+        }
+        for (sym, &expected_freq) in freq.iter().enumerate() {
+            if self.wave.rank(sym as u8, n) != expected_freq as usize {
+                return false;
             }
         }
+        // Verify full inverse-LF Hamiltonian cycle, every LF transition bound,
+        // every sampled SA position, and exact document sentinel boundaries.
+        let mut visited = vec![0u8; n.div_ceil(8)];
+        let mut r = self.primary_row as usize;
+        let mut sep_idx = self.doc_start.len();
+        let mut expected_sep_pos: Option<usize> = Some(n - 2);
+        for pos in (0..n).rev() {
+            if r >= n {
+                return false;
+            }
+            let byte = &mut visited[r / 8];
+            let bit = 1u8 << (r % 8);
+            if (*byte & bit) != 0 {
+                return false;
+            }
+            *byte |= bit;
+
+            let expected_sa = (pos + 1) % n;
+            if r.is_multiple_of(SA_SAMPLE_RATE)
+                && self.sa_sample[r / SA_SAMPLE_RATE] as usize != expected_sa
+            {
+                return false;
+            }
+
+            let ch = self.bwt[r];
+            if self.sentinels_unique {
+                if pos == n - 1 {
+                    if ch != self.term {
+                        return false;
+                    }
+                } else {
+                    if ch == self.term {
+                        return false;
+                    }
+                    if expected_sep_pos == Some(pos) {
+                        if ch != self.sep {
+                            return false;
+                        }
+                        sep_idx -= 1;
+                        expected_sep_pos = if sep_idx > 0 {
+                            Some(self.doc_start[sep_idx] as usize - 1)
+                        } else {
+                            None
+                        };
+                    } else if ch == self.sep {
+                        return false;
+                    }
+                }
+            }
+
+            let occ = self.wave.rank(ch, r);
+            if occ >= freq[ch as usize] as usize {
+                return false;
+            }
+            let next_r = self.c[ch as usize] as usize + occ;
+            if next_r >= n {
+                return false;
+            }
+            r = next_r;
+        }
+        if r != self.primary_row as usize {
+            return false;
+        }
+        if self.sentinels_unique && sep_idx != 0 {
+            return false;
+        }
+        true
+    }
+
+    /// Reconstruct `(doc_bytes, RowId)` from the BWT via O(N) inverse LF walk.
+    fn recover_docs(&self) -> Vec<(Vec<u8>, RowId)> {
+        let n = self.n as usize;
+        let doc_count = self.doc_rids.len();
+        if doc_count == 0 {
+            return Vec::new();
+        }
+        let mut text = vec![0u8; n];
+        let mut r = self.primary_row as usize;
+        for pos in (0..n).rev() {
+            let ch = self.bwt[r];
+            text[pos] = ch;
+            r = self.c[ch as usize] as usize + self.wave.rank(ch, r);
+        }
+        let mut docs = Vec::with_capacity(doc_count);
+        for i in 0..doc_count {
+            let start = self.doc_start[i] as usize;
+            let end_with_sep = if i + 1 < doc_count {
+                self.doc_start[i + 1] as usize
+            } else {
+                n.saturating_sub(1)
+            };
+            let end = end_with_sep.saturating_sub(1).max(start).min(n);
+            docs.push((text[start..end].to_vec(), self.doc_rids[i]));
+        }
+        docs
     }
 }
 
-/// The derived (rebuilt-on-demand) FM-index structures. Kept separate from the
-/// source `docs` so [`FmIndex::insert`] can simply append + invalidate instead
-/// of rebuilding the suffix array / BWT / wavelet tree on every single insert
-/// (Phase 11.3: amortized incremental updates — the build runs lazily on the
-/// first query after a batch of inserts, not once per row).
-#[derive(Clone)]
-struct Built {
-    doc_start: Vec<usize>,
-    bwt: Vec<u8>,
-    c: [usize; 256],
-    wave: WaveletTree,
-    sa_sample: Vec<Option<usize>>,
-    n: usize,
+/// Serializable query-ready snapshot for one `FmSegment`.
+#[derive(Clone, Serialize, Deserialize)]
+enum FmSegmentSnapshot {
+    /// Query-ready BWT + WaveletTree + sampled SA for segments that have two
+    /// unused byte values for unique `sep` and `term` sentinels.
+    Built(Built),
+    /// Document-only fallback for binary segments using ≥255 distinct byte
+    /// values where unique sentinels do not exist.
+    DocsOnly { docs: Vec<(Vec<u8>, RowId)> },
+}
+
+fn has_two_unused_bytes(docs: &[(Vec<u8>, RowId)]) -> bool {
+    let mut used = [false; 256];
+    let mut distinct = 0usize;
+    for (text, _) in docs {
+        for &b in text {
+            if !used[b as usize] {
+                used[b as usize] = true;
+                distinct += 1;
+                if distinct >= 255 {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+/// Query-ready checkpoint snapshot for an [`FmIndex`], persisted in `_idx/global.idx`.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct FmIndexSnapshot {
+    segments: Vec<FmSegmentSnapshot>,
 }
 
 struct FmSegment {
-    docs: Vec<(Vec<u8>, RowId)>,
+    /// Original documents when populated in memory (active writes or binary
+    /// fallback). `None` on frozen segments loaded from a query-ready
+    /// checkpoint; `docs()` recovers them on demand via inverse BWT.
+    docs: Option<Vec<(Vec<u8>, RowId)>>,
     /// `None` (dirty) when inserts have landed since the last build; rebuilt
-    /// lazily by [`Self::ensure_built`]. The query methods take `&self`, so this
-    /// uses a thread-safe interior-mutability cell — a `Mutex` (not `RefCell`)
-    /// so that `FmIndex` (and by extension `Table`) is `Sync` and a `&Table`
-    /// can be shared across read threads.
+    /// lazily by [`Self::ensure_built`]. Uses `Mutex` so `FmIndex` is `Sync`.
     built: parking_lot::Mutex<Option<Built>>,
 }
 
@@ -181,37 +739,102 @@ impl Clone for FmSegment {
 impl FmSegment {
     pub fn new() -> Self {
         Self {
-            docs: Vec::new(),
+            docs: Some(Vec::new()),
             built: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn from_snapshot(snap: FmSegmentSnapshot) -> Option<Self> {
+        match snap {
+            FmSegmentSnapshot::Built(built) => {
+                if !built.sentinels_unique || !built.validate() {
+                    return None;
+                }
+                Some(Self {
+                    docs: None,
+                    built: parking_lot::Mutex::new(Some(built)),
+                })
+            }
+            FmSegmentSnapshot::DocsOnly { docs } => {
+                if docs.is_empty()
+                    || docs.iter().any(|(_, rid)| rid.0 >= u64::MAX - 1)
+                    || has_two_unused_bytes(&docs)
+                {
+                    return None;
+                }
+                Some(Self::from_docs(docs))
+            }
         }
     }
 
     /// Insert a document. **Does not rebuild** — the index is marked dirty and
     /// rebuilt once on the next query, so a batch of inserts pays a single
-    /// `O(text log text)` build instead of one per row.
+    /// linear-time SA-IS build instead of one per row.
     pub fn insert(&mut self, text: Vec<u8>, row_id: RowId) {
-        self.docs.push((text, row_id));
+        if self.docs.is_none() {
+            let recovered = self
+                .built
+                .lock()
+                .as_ref()
+                .map(Built::recover_docs)
+                .unwrap_or_default();
+            self.docs = Some(recovered);
+        }
+        self.docs
+            .as_mut()
+            .expect("docs present")
+            .push((text, row_id));
         *self.built.lock() = None;
     }
 
     pub fn doc_count(&self) -> usize {
-        self.docs.len()
+        if let Some(docs) = &self.docs {
+            docs.len()
+        } else {
+            self.built
+                .lock()
+                .as_ref()
+                .map_or(0, |built| built.doc_rids.len())
+        }
     }
 
-    /// Snapshot the source `(text, row_id)` documents for checkpointing to
-    /// `_idx/global.idx`. The BWT/wavelet-tree/SA are derived, so they are
-    /// rebuilt (deterministically) on load via [`FmIndex::from_docs`].
+    /// Snapshot the source `(text, row_id)` documents (recovering them from
+    /// the BWT if this segment was loaded query-ready from a checkpoint).
     pub fn docs(&self) -> Vec<(Vec<u8>, RowId)> {
-        self.docs.clone()
+        if let Some(docs) = &self.docs {
+            return docs.clone();
+        }
+        self.built
+            .lock()
+            .as_ref()
+            .map(Built::recover_docs)
+            .unwrap_or_default()
     }
 
-    /// Rebuild from a snapshot produced by [`FmIndex::docs`] (also used on
-    /// reopen). The build is deferred to the first query — `from_docs` just
-    /// installs the source docs.
+    /// Rebuild from a document list. The build is deferred to the first query.
     pub fn from_docs(docs: Vec<(Vec<u8>, RowId)>) -> Self {
-        let mut idx = Self::new();
-        idx.docs = docs;
-        idx
+        Self {
+            docs: Some(docs),
+            built: parking_lot::Mutex::new(None),
+        }
+    }
+
+    fn to_snapshot(&self) -> Option<FmSegmentSnapshot> {
+        if self.doc_count() == 0 {
+            return None;
+        }
+        if let Some(docs) = &self.docs {
+            if !has_two_unused_bytes(docs) {
+                return Some(FmSegmentSnapshot::DocsOnly { docs: docs.clone() });
+            }
+        }
+        self.ensure_built();
+        let built = self.built.lock().clone()?;
+        if built.sentinels_unique {
+            Some(FmSegmentSnapshot::Built(built))
+        } else {
+            Some(FmSegmentSnapshot::DocsOnly { docs: self.docs() })
+        }
     }
 
     /// Rebuild the derived structures now if inserts have dirtied the index.
@@ -223,43 +846,56 @@ impl FmSegment {
         *self.built.lock() = Some(b);
     }
 
-    /// Force a rebuild now (e.g. before serializing if a caller wants the
-    /// structures warm). No-op when already built.
+    /// Force a rebuild now (e.g. before serializing). No-op when already built.
     pub fn flush_build(&self) {
         self.ensure_built();
     }
 
     fn build_inner(&self) -> Built {
-        // Reserve two byte values not present in any document as separator and
-        // terminator (terminator must be < separator and < all real symbols for
-        // the suffix-array/BWT ordering to behave).
-        let used: HashSet<u8> = self
+        let docs = self
             .docs
-            .iter()
-            .flat_map(|(t, _)| t.iter().copied())
-            .collect();
-        let mut reserved = (0u16..256).filter(|b| !used.contains(&(*b as u8)));
-        let term = reserved.next().unwrap_or(0) as u8; // smallest unused ⇒ acts as '$'
-        let sep = reserved.next().unwrap_or(1) as u8;
+            .as_deref()
+            .expect("dirty FmSegment must retain source docs");
+        // Reserve two byte values not present in any document as separator and
+        // terminator (terminator must be < separator and < all real symbols
+        // whenever possible).
+        let mut used = [false; 256];
+        let mut total_bytes = 1usize; // terminator
+        for (t, _) in docs {
+            total_bytes += t.len() + 1; // doc + separator
+            for &b in t {
+                used[b as usize] = true;
+            }
+        }
+        let mut reserved = (0u16..256).filter(|&b| !used[b as usize]);
+        let opt_term = reserved.next();
+        let opt_sep = reserved.next();
+        let sentinels_unique = opt_term.is_some() && opt_sep.is_some();
+        let term = opt_term.unwrap_or(0) as u8;
+        let sep = opt_sep.unwrap_or(1) as u8;
 
-        let mut text = Vec::new();
-        let mut doc_start = Vec::with_capacity(self.docs.len());
-        for (t, _) in &self.docs {
-            doc_start.push(text.len());
+        let mut text = Vec::with_capacity(total_bytes);
+        let mut doc_start = Vec::with_capacity(docs.len());
+        let mut doc_rids = Vec::with_capacity(docs.len());
+        for (t, rid) in docs {
+            doc_start.push(text.len() as u32);
+            doc_rids.push(*rid);
             text.extend_from_slice(t);
             text.push(sep);
         }
         text.push(term);
         let n = text.len();
 
-        // Suffix array by sorting suffix offsets (naive; fine for prototype sizes).
-        let mut sa: Vec<usize> = (0..n).collect();
-        sa.sort_by(|&a, &b| text[a..].cmp(&text[b..]));
+        // Linear-time O(N) SA-IS suffix array.
+        let sa = sais_bytes(&text);
 
         // BWT: char preceding each suffix; terminator position → terminator.
         let mut bwt = Vec::with_capacity(n);
-        for &suff in &sa {
+        let mut primary_row = 0u32;
+        for (row, &suff_u32) in sa.iter().enumerate() {
+            let suff = suff_u32 as usize;
             if suff == 0 {
+                primary_row = row as u32;
                 bwt.push(term);
             } else {
                 bwt.push(text[suff - 1]);
@@ -267,51 +903,46 @@ impl FmSegment {
         }
 
         // C[c] = number of symbols strictly less than c in text.
-        let mut freq = [0usize; 256];
+        let mut freq = [0u32; 256];
         for &b in &text {
             freq[b as usize] += 1;
         }
-        let mut c = [0usize; 256];
-        let mut acc = 0;
+        let mut c = vec![0u32; 256];
+        let mut acc = 0u32;
         for s in 0..256 {
             c[s] = acc;
             acc += freq[s];
         }
 
-        // Wavelet matrix over BWT, and sampled SA.
+        // Wavelet tree over BWT, and compact sampled SA at stride SA_SAMPLE_RATE.
         let wave = WaveletTree::build(&bwt);
-        let sa_sample: Vec<Option<usize>> = (0..n)
-            .map(|i| {
-                if i % SA_SAMPLE_RATE == 0 {
-                    Some(sa[i])
-                } else {
-                    None
-                }
-            })
-            .collect();
+        let sa_sample: Vec<u32> = (0..n).step_by(SA_SAMPLE_RATE).map(|i| sa[i]).collect();
 
         Built {
             doc_start,
+            doc_rids,
             bwt,
             c,
             wave,
             sa_sample,
-            n,
+            n: n as u32,
+            primary_row,
+            term,
+            sep,
+            sentinels_unique,
         }
     }
 
-    /// Backward search; returns `(lo, hi)` BWT-row range (count = `hi - lo`).
-    fn backward(&self, pattern: &[u8]) -> (usize, usize) {
-        self.ensure_built();
-        let b = self.built.lock();
-        let b = b.as_ref().expect("fm built");
+    /// Backward search on an already-locked `Built` structure; returns `(lo, hi)`.
+    fn backward_built(b: &Built, pattern: &[u8]) -> (usize, usize) {
         let mut lo = 0usize;
-        let mut hi = b.n;
+        let mut hi = b.n as usize;
         for &c in pattern.iter().rev() {
             let occ_lo = b.wave.rank(c, lo);
             let occ_hi = b.wave.rank(c, hi);
-            lo = b.c[c as usize] + occ_lo;
-            hi = b.c[c as usize] + occ_hi;
+            let base = b.c[c as usize] as usize;
+            lo = base + occ_lo;
+            hi = base + occ_hi;
             if lo >= hi {
                 return (lo, lo);
             }
@@ -319,22 +950,19 @@ impl FmSegment {
         (lo, hi)
     }
 
-    fn locate_range(&self, lo: usize, hi: usize) -> Vec<RowId> {
-        self.ensure_built();
-        let b = self.built.lock();
-        let b = b.as_ref().expect("fm built");
+    fn locate_range_built(b: &Built, lo: usize, hi: usize) -> Vec<RowId> {
         let mut hits: HashSet<u64> = HashSet::new();
         let mut out = Vec::new();
         for row in lo..hi {
-            let tpos = Self::locate_row(b, row);
+            let tpos = Self::locate_row(b, row) as u32;
             // Map text position → document.
             let d = match b.doc_start.partition_point(|&o| o <= tpos) {
                 0 => 0,
                 k => k - 1,
             };
-            if let Some((_, rid)) = self.docs.get(d) {
+            if let Some(&rid) = b.doc_rids.get(d) {
                 if hits.insert(rid.0) {
-                    out.push(*rid);
+                    out.push(rid);
                 }
             }
         }
@@ -343,31 +971,83 @@ impl FmSegment {
 
     /// Walk sampled `LF` links from `row` to a sampled suffix-array position.
     fn locate_row(b: &Built, row: usize) -> usize {
+        let n = b.n as usize;
         let mut r = row;
         let mut steps = 0usize;
         loop {
-            if let Some(Some(pos)) = b.sa_sample.get(r) {
-                return (*pos + steps) % b.n;
+            if r >= n {
+                return n;
+            }
+            if r.is_multiple_of(SA_SAMPLE_RATE) {
+                if let Some(&pos) = b.sa_sample.get(r / SA_SAMPLE_RATE) {
+                    return (pos as usize + steps) % n;
+                }
             }
             let c = b.bwt[r];
-            r = b.c[c as usize] + b.wave.rank(c, r);
+            r = b.c[c as usize] as usize + b.wave.rank(c, r);
             steps += 1;
-            if steps > b.n {
-                return b.n; // safety; should not happen
+            if steps > n {
+                return n; // safety; should not happen
             }
         }
     }
 
+    fn locate_in_docs(docs: &[(Vec<u8>, RowId)], pattern: &[u8]) -> Vec<RowId> {
+        let mut hits: HashSet<u64> = HashSet::new();
+        let mut out = Vec::new();
+        for (text, rid) in docs {
+            if text.len() >= pattern.len()
+                && text.windows(pattern.len()).any(|window| window == pattern)
+                && hits.insert(rid.0)
+            {
+                out.push(*rid);
+            }
+        }
+        out
+    }
+
     /// Row ids of documents containing `pattern` (deduplicated).
     pub fn locate(&self, pattern: &[u8]) -> Vec<RowId> {
-        if pattern.is_empty() {
-            return self.docs.iter().map(|(_, r)| *r).collect();
+        if self.doc_count() == 0 {
+            return Vec::new();
         }
-        let (lo, hi) = self.backward(pattern);
+        if pattern.is_empty() {
+            if let Some(docs) = &self.docs {
+                return docs.iter().map(|(_, r)| *r).collect();
+            }
+            return self
+                .built
+                .lock()
+                .as_ref()
+                .map(|b| b.doc_rids.clone())
+                .unwrap_or_default();
+        }
+        if let Some(docs) = &self.docs {
+            if self.built.lock().is_none() && !has_two_unused_bytes(docs) {
+                return Self::locate_in_docs(docs, pattern);
+            }
+        }
+        self.ensure_built();
+        let guard = self.built.lock();
+        let b = guard.as_ref().expect("fm built");
+        if !b.sentinels_unique {
+            // Segment uses ≥255 distinct byte values so synthetic sentinels
+            // collide with document bytes; scan retained source docs directly
+            // to avoid false separator/cross-document hits.
+            drop(guard);
+            let docs = self.docs.as_deref().unwrap_or(&[]);
+            return Self::locate_in_docs(docs, pattern);
+        }
+        // Neither unique sentinel byte appears in any document; reject early so
+        // queries never match synthetic terminators or cross document boundaries.
+        if pattern.iter().any(|&byte| byte == b.term || byte == b.sep) {
+            return Vec::new();
+        }
+        let (lo, hi) = Self::backward_built(b, pattern);
         if lo >= hi {
             return Vec::new();
         }
-        self.locate_range(lo, hi)
+        Self::locate_range_built(b, lo, hi)
     }
 }
 
@@ -414,6 +1094,35 @@ impl FmIndex {
             frozen: Arc::new(Vec::new()),
             active: FmSegment::from_docs(docs),
         }
+    }
+
+    /// Produce a query-ready checkpoint snapshot containing prebuilt BWT,
+    /// wavelet tree, cumulative table, compact SA samples, and document offsets.
+    pub fn snapshot(&self) -> FmIndexSnapshot {
+        let mut segments = Vec::new();
+        for layer in self.layers() {
+            if let Some(seg) = layer.to_snapshot() {
+                segments.push(seg);
+            }
+        }
+        FmIndexSnapshot { segments }
+    }
+
+    /// Restore a query-ready [`FmIndex`] from a persisted snapshot with zero
+    /// suffix-array or wavelet-tree reconstruction. Returns `None` if the
+    /// snapshot fails structural validation.
+    pub fn from_snapshot(snapshot: FmIndexSnapshot) -> Option<Self> {
+        if snapshot.segments.len() > crate::MAX_READ_GENERATION_LAYERS {
+            return None;
+        }
+        let mut frozen = Vec::with_capacity(snapshot.segments.len());
+        for seg in snapshot.segments {
+            frozen.push(Arc::new(FmSegment::from_snapshot(seg)?));
+        }
+        Some(Self {
+            frozen: Arc::new(frozen),
+            active: FmSegment::new(),
+        })
     }
 
     pub fn flush_build(&self) {
@@ -472,6 +1181,286 @@ impl FmIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn brute_sa(text: &[u8]) -> Vec<u32> {
+        let mut sa: Vec<u32> = (0..text.len() as u32).collect();
+        sa.sort_by(|&a, &b| text[a as usize..].cmp(&text[b as usize..]));
+        sa
+    }
+
+    #[test]
+    fn sais_matches_brute_force_across_edge_and_random_inputs() {
+        // Empty, 1-byte, 2-byte, repetitive, Fibonacci-like, zero-byte, full-256, and random.
+        let mut cases: Vec<Vec<u8>> = vec![
+            vec![],
+            vec![b'a'],
+            vec![0],
+            vec![b'a', b'a'],
+            vec![b'b', b'a'],
+            vec![b'a', b'b'],
+            vec![b'a'; 64],
+            b"banana$".to_vec(),
+            b"mississippi$".to_vec(),
+            b"abracadabra".to_vec(),
+            b"mmiissiissiippii".to_vec(),
+            vec![0, 1, 0, 1, 0, 0, 1, 0, 1, 1, 0, 0, 0],
+            (0u8..=255).collect(),
+            (0u8..=255).rev().collect(),
+        ];
+        // Multi-doc concatenation with separators and terminators.
+        let mut multi = Vec::new();
+        for i in 0..40 {
+            multi.extend_from_slice(format!("doc-{i:02}-alpha-beta-doc-{i:02}").as_bytes());
+            multi.push(1);
+        }
+        multi.push(0);
+        cases.push(multi);
+
+        // Pseudo-random inputs over small and full alphabets.
+        let mut seed = 0x1234_5678_9ABC_DEF0u64;
+        for &(len, modulo) in &[(17, 2u8), (128, 3), (512, 4), (1024, 16), (2048, 255)] {
+            let mut v = Vec::with_capacity(len);
+            for _ in 0..len {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                v.push(((seed >> 33) as u8) % modulo);
+            }
+            cases.push(v);
+        }
+
+        for (idx, text) in cases.iter().enumerate() {
+            let got = sais_bytes(text);
+            let expected = brute_sa(text);
+            assert_eq!(
+                got,
+                expected,
+                "SA-IS mismatch on case #{idx} (len={})",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn sais_builds_20k_docs_accurately() {
+        let mut idx = FmIndex::new();
+        for i in 0..20_000u64 {
+            idx.insert(
+                format!(
+                    "chunk_{i:05} alpha beta gamma delta epsilon zeta token_{} payload_data_here",
+                    i % 389
+                )
+                .into_bytes(),
+                RowId(i),
+            );
+        }
+        idx.flush_build();
+        assert_eq!(idx.doc_count(), 20_000);
+        assert_eq!(idx.locate(b"chunk_19999"), vec![RowId(19_999)]);
+        assert_eq!(idx.locate(b"chunk_00000"), vec![RowId(0)]);
+        assert_eq!(idx.count(b"payload_data_here"), 20_000);
+        assert!(idx.locate(b"nonexistent_needle").is_empty());
+    }
+
+    #[test]
+    fn snapshot_roundtrip_is_query_ready_and_recovers_docs_for_consolidate() {
+        let mut idx = FmIndex::new();
+        idx.insert(b"the quick brown fox".to_vec(), RowId(1));
+        idx.insert(b"".to_vec(), RowId(2));
+        idx.insert(b"fox in socks".to_vec(), RowId(3));
+        idx.seal();
+        idx.insert(b"box of frogs".to_vec(), RowId(4));
+        // Binary doc containing NUL byte verifies non-zero sentinel recovery.
+        idx.insert(b"\x00binary\x00fox".to_vec(), RowId(5));
+
+        let snap = idx.snapshot();
+        let bytes = bincode::serialize(&snap).unwrap();
+        let decoded: FmIndexSnapshot = bincode::deserialize(&bytes).unwrap();
+        let mut restored = FmIndex::from_snapshot(decoded).expect("valid snapshot");
+
+        // All frozen segments must already be built (zero rebuild on first query).
+        assert_eq!(restored.doc_count(), 5);
+        for seg in restored.frozen.iter() {
+            assert!(
+                seg.built.lock().is_some(),
+                "frozen segment must be prebuilt"
+            );
+            assert!(
+                seg.docs.is_none(),
+                "text segment should not duplicate raw docs"
+            );
+        }
+
+        let mut fox = restored.locate(b"fox");
+        fox.sort_by_key(|r| r.0);
+        assert_eq!(fox, vec![RowId(1), RowId(3), RowId(5)]);
+        assert_eq!(restored.count(b""), 5);
+        assert_eq!(restored.docs(), idx.docs());
+
+        // Subsequent inserts + seals + consolidation must work seamlessly.
+        for i in 10..(10 + crate::MAX_READ_GENERATION_LAYERS as u64 + 2) {
+            restored.insert(format!("extra fox {i}").into_bytes(), RowId(i));
+            restored.seal();
+        }
+        assert!(restored.frozen_layer_count() < crate::MAX_READ_GENERATION_LAYERS);
+        let hits = restored.locate(b"fox");
+        assert!(hits.contains(&RowId(1)));
+        assert!(hits.contains(&RowId(3)));
+        assert!(hits.contains(&RowId(5)));
+        assert!(hits.contains(&RowId(10)));
+    }
+
+    #[test]
+    fn snapshot_rejects_corrupt_metadata() {
+        let mut idx = FmIndex::new();
+        idx.insert(b"hello world".to_vec(), RowId(1));
+        idx.insert(b"second doc".to_vec(), RowId(2));
+        let valid_snap = idx.snapshot();
+
+        let mutate_built = |snap: &FmIndexSnapshot, f: &dyn Fn(&mut Built)| -> FmIndexSnapshot {
+            let mut s = snap.clone();
+            let FmSegmentSnapshot::Built(ref mut built) = s.segments[0] else {
+                panic!("expected Built snapshot variant");
+            };
+            f(built);
+            s
+        };
+
+        // 1. Truncated cumulative count table `c`.
+        let s = mutate_built(&valid_snap, &|b| {
+            b.c.pop();
+        });
+        assert!(FmIndex::from_snapshot(s).is_none());
+
+        // 2. Monotonic but inconsistent `c` (does not match BWT frequencies).
+        let s = mutate_built(&valid_snap, &|b| {
+            let orig = b.c[b'a' as usize];
+            b.c[b'a' as usize] = b.c[b'b' as usize].saturating_add(1);
+            if b.c[b'a' as usize] == orig {
+                b.c[b'a' as usize] = orig.wrapping_add(1);
+            }
+        });
+        assert!(FmIndex::from_snapshot(s).is_none());
+
+        // 3. Corrupted wavelet rank_prefix popcount.
+        let s = mutate_built(&valid_snap, &|b| {
+            if let Some(last) = b.wave.nodes[0].rank_prefix.last_mut() {
+                *last = last.saturating_add(1);
+            }
+        });
+        assert!(FmIndex::from_snapshot(s).is_none());
+
+        // 4. Corrupted sampled SA position.
+        let s = mutate_built(&valid_snap, &|b| {
+            b.sa_sample[0] = (b.sa_sample[0] + 1) % b.n;
+        });
+        assert!(FmIndex::from_snapshot(s).is_none());
+
+        // 5. Out-of-bounds or cyclic wavelet tree child index.
+        let s = mutate_built(&valid_snap, &|b| {
+            b.wave.nodes[0].left = 0; // self-cycle
+        });
+        assert!(FmIndex::from_snapshot(s).is_none());
+
+        // 6. Excess wavelet node count (> 255).
+        let s = mutate_built(&valid_snap, &|b| {
+            let template = b.wave.nodes[0].clone();
+            b.wave.nodes = vec![template; MAX_WT_NODES + 1];
+        });
+        assert!(FmIndex::from_snapshot(s).is_none());
+
+        // 7. Wrong document boundary (`doc_start` shifted).
+        let s = mutate_built(&valid_snap, &|b| {
+            b.doc_start[1] += 1;
+        });
+        assert!(FmIndex::from_snapshot(s).is_none());
+
+        // 8. Built variant with sentinels_unique = false must be rejected.
+        let s = mutate_built(&valid_snap, &|b| {
+            b.sentinels_unique = false;
+        });
+        assert!(FmIndex::from_snapshot(s).is_none());
+
+        // 9. DocsOnly variant rejects empty docs, invalid RowIds, and non-colliding text.
+        assert!(FmIndex::from_snapshot(FmIndexSnapshot {
+            segments: vec![FmSegmentSnapshot::DocsOnly { docs: Vec::new() }],
+        })
+        .is_none());
+        assert!(FmIndex::from_snapshot(FmIndexSnapshot {
+            segments: vec![FmSegmentSnapshot::DocsOnly {
+                docs: vec![(b"plain ascii".to_vec(), RowId(1))],
+            }],
+        })
+        .is_none());
+        assert!(FmIndex::from_snapshot(FmIndexSnapshot {
+            segments: vec![FmSegmentSnapshot::DocsOnly {
+                docs: vec![((0u8..=255).collect(), RowId(u64::MAX))],
+            }],
+        })
+        .is_none());
+    }
+
+    #[test]
+    fn sentinel_patterns_never_match_separators_or_cross_documents() {
+        let mut idx = FmIndex::new();
+        idx.insert(b"a".to_vec(), RowId(1));
+        idx.insert(b"b".to_vec(), RowId(2));
+
+        // Verify live FM index never matches synthetic sentinels or crosses docs.
+        assert!(idx.locate(&[0x00]).is_empty());
+        assert!(idx.locate(&[0x01]).is_empty());
+        assert!(idx.locate(&[0x61, 0x01, 0x62]).is_empty());
+        assert_eq!(idx.locate(b"a"), vec![RowId(1)]);
+        assert_eq!(idx.locate(b"b"), vec![RowId(2)]);
+
+        // Same invariant must hold after snapshot round-trip.
+        let snap = idx.snapshot();
+        let restored = FmIndex::from_snapshot(snap).expect("valid snapshot");
+        assert!(restored.locate(&[0x00]).is_empty());
+        assert!(restored.locate(&[0x01]).is_empty());
+        assert!(restored.locate(&[0x61, 0x01, 0x62]).is_empty());
+        assert_eq!(restored.locate(b"a"), vec![RowId(1)]);
+        assert_eq!(restored.locate(b"b"), vec![RowId(2)]);
+
+        // Binary corpus using all 256 distinct byte values (colliding sentinels):
+        // locate must consult fallback docs directly and never cross doc boundaries.
+        let all_256: Vec<u8> = (0u8..=255).collect();
+        let mut bin_idx = FmIndex::new();
+        bin_idx.insert(all_256, RowId(10));
+        bin_idx.insert(b"tail_doc".to_vec(), RowId(20));
+
+        assert_eq!(bin_idx.locate(&[0x00]), vec![RowId(10)]);
+        assert_eq!(bin_idx.locate(&[0x01]), vec![RowId(10)]);
+        // Pattern spanning doc1's last byte (0xff) + separator (0x01) + doc2's 't'
+        assert!(bin_idx.locate(&[0xff, 0x01, b't']).is_empty());
+        assert_eq!(bin_idx.locate(b"tail_doc"), vec![RowId(20)]);
+
+        let bin_restored = FmIndex::from_snapshot(bin_idx.snapshot()).expect("valid binary snap");
+        assert_eq!(bin_restored.locate(&[0x00]), vec![RowId(10)]);
+        assert!(bin_restored.locate(&[0xff, 0x01, b't']).is_empty());
+        assert_eq!(bin_restored.locate(b"tail_doc"), vec![RowId(20)]);
+
+        // Single document containing all 256 bytes in descending order (255..=0):
+        // emits DocsOnly snapshot, round-trips cleanly via bincode, and locates accurately.
+        let desc_256: Vec<u8> = (0u8..=255u8).rev().collect();
+        let mut desc_idx = FmIndex::new();
+        desc_idx.insert(desc_256.clone(), RowId(42));
+        let desc_snap = desc_idx.snapshot();
+        assert!(matches!(
+            desc_snap.segments.as_slice(),
+            [FmSegmentSnapshot::DocsOnly { .. }]
+        ));
+        let desc_bytes = bincode::serialize(&desc_snap).unwrap();
+        let desc_decoded: FmIndexSnapshot = bincode::deserialize(&desc_bytes).unwrap();
+        let desc_restored =
+            FmIndex::from_snapshot(desc_decoded).expect("descending 256-byte snapshot must load");
+        assert_eq!(desc_restored.doc_count(), 1);
+        assert_eq!(desc_restored.docs(), vec![(desc_256, RowId(42))]);
+        assert_eq!(desc_restored.locate(&[0x00]), vec![RowId(42)]);
+        assert_eq!(desc_restored.locate(&[0xff, 0xfe, 0xfd]), vec![RowId(42)]);
+        assert_eq!(desc_restored.locate(&[0x01, 0x00]), vec![RowId(42)]);
+        assert!(desc_restored.locate(&[0x00, 0x01]).is_empty());
+    }
 
     #[test]
     fn substring_count_and_locate() {
@@ -550,6 +1539,7 @@ mod tests {
             .map(|i| (i.wrapping_mul(2654435761) >> 16) as u8)
             .collect();
         let wave = WaveletTree::build(&symbols);
+        assert!(wave.validate(n));
         for &c in &[0u8, 1, 17, 64, 128, 200, 255] {
             let mut brute = 0usize;
             for (i, &s) in symbols.iter().enumerate() {

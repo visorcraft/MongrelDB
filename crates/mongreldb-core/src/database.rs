@@ -878,6 +878,7 @@ struct SpilledRun {
     pending_path: PathBuf,
     final_path: PathBuf,
     rows: Vec<crate::memtable::Row>,
+    staged_row_ids: Vec<RowId>,
     row_count: u64,
     min_rid: u64,
     max_rid: u64,
@@ -1960,8 +1961,14 @@ pub struct DatabaseCore {
     /// handles: lets `shutdown()` transition the registry entry through
     /// `Closing` to removal. `None` for exclusively-owned cores.
     registry: std::sync::OnceLock<crate::manager::CoreRegistration>,
-    /// Set by `_meta/replica`; user writes are rejected on follower copies.
+    /// Set by `_meta/replica`, offline validation, or cluster-replica mode;
+    /// user writes are rejected on read-only handles.
     read_only: bool,
+    /// `true` ONLY when this core was opened or created through the dedicated
+    /// cluster-replica runtime entry points (`create_cluster_replica` /
+    /// `open_cluster_replica`). Offline-validation and ordinary read-only
+    /// handles ALWAYS have this set to `false`.
+    cluster_replica_runtime: bool,
     catalog: RwLock<Catalog>,
     security_coordinator: Arc<SecurityCoordinator>,
     security_catalog_disk_reads: AtomicU64,
@@ -3837,6 +3844,13 @@ impl Database {
                 .into());
             }
         }
+        let cluster_replica_runtime = match &mode_gate {
+            OpenModeGate::ClusterRuntime { .. } => true,
+            OpenModeGate::Create(mode) => mode.cluster_identity().is_some(),
+            OpenModeGate::OfflineValidation | OpenModeGate::Normal | OpenModeGate::SharedCore => {
+                false
+            }
+        };
         let read_only = match &mode_gate {
             OpenModeGate::OfflineValidation | OpenModeGate::ClusterRuntime { .. } => true,
             // A freshly created cluster replica rejects user writes from the
@@ -3884,6 +3898,7 @@ impl Database {
         };
         let (history_epochs, history_start) =
             read_history_retention(&durable_root, Epoch(cat.db_epoch))?;
+        let mut preloaded_indexes = HashMap::<u64, Option<crate::global_idx::LoadedIndexes>>::new();
         let open_generation = if existing {
             let checkpoint = recovery_checkpoint.as_ref().ok_or_else(|| {
                 MongrelError::Other("existing open has no catalog recovery checkpoint".into())
@@ -3914,7 +3929,7 @@ impl Database {
                 })
                 .map(|entry| entry.table_id)
                 .collect::<HashSet<_>>();
-            validate_shared_wal_recovery_plan(
+            preloaded_indexes = validate_shared_wal_recovery_plan(
                 &durable_root,
                 &cat,
                 &recovered_table_ids,
@@ -4209,6 +4224,7 @@ impl Database {
                 table_name: Some(entry.name.clone()),
                 auth: auth_checker.clone(),
                 read_only,
+                preloaded_idx: preloaded_indexes.remove(&entry.table_id),
             };
             let t = Table::open_in(&tdir, ctx)?;
             tables.insert(entry.table_id, TableHandle::new(t));
@@ -4267,6 +4283,7 @@ impl Database {
             lifecycle,
             registry: std::sync::OnceLock::new(),
             read_only,
+            cluster_replica_runtime,
             catalog: RwLock::new(cat),
             security_coordinator,
             security_catalog_disk_reads: AtomicU64::new(0),
@@ -5372,6 +5389,7 @@ impl Database {
             table_name: Some(entry.name.clone()),
             auth: self.table_auth_checker(),
             read_only: self.read_only,
+            preloaded_idx: None,
         };
         let table = Table::create_in(&tdir, entry.schema.clone(), entry.table_id, ctx)?;
         self.tables
@@ -12840,6 +12858,10 @@ impl Database {
             locks: &self.lock_manager,
             txn_id,
         };
+        if !context.bound_schemas.is_empty() {
+            let catalog = self.catalog.read();
+            validate_bound_schemas(&catalog, &context.bound_schemas)?;
+        }
 
         // ── S1B-005: idempotency check BEFORE the proposal. A repeated key
         // with an identical request replays the original receipt without
@@ -12905,8 +12927,10 @@ impl Database {
             prepared
         };
 
-        // ── 1. Prepare: fill generated values, expand triggers, validate, then
-        // derive write keys from the final atomic write set.
+        // ── 1. Prepare: validate row column uniqueness, fill generated values,
+        // expand triggers, validate, then derive write keys from the final atomic
+        // write set.
+        validate_staging_no_duplicate_columns(&staging)?;
         self.fill_auto_increment_for_staging(txn_id, &mut staging, control)?;
         self.expand_table_triggers(
             txn_id,
@@ -12916,6 +12940,7 @@ impl Database {
             &mut external_states,
             control,
         )?;
+        validate_staging_no_duplicate_columns(&staging)?;
         self.fill_auto_increment_for_staging(txn_id, &mut staging, control)?;
         external_states = dedup_external_states(external_states);
         let expected_external_generations = {
@@ -13104,15 +13129,22 @@ impl Database {
         {
             let mut table_bytes: HashMap<u64, u64> = HashMap::new();
             let mut put_indexes: HashMap<u64, Vec<usize>> = HashMap::new();
+            let mut delete_tables: HashSet<u64> = HashSet::new();
             for (staged_index, (table_id, staged)) in staging.iter().enumerate() {
                 commit_prepare_checkpoint(control, staged_index)?;
-                if let Staged::Put(cells) = staged {
-                    let bytes = cells.iter().fold(32_u64, |bytes, (_, value)| {
-                        bytes.saturating_add(value.estimated_bytes())
-                    });
-                    let table_bytes = table_bytes.entry(*table_id).or_default();
-                    *table_bytes = table_bytes.saturating_add(bytes);
-                    put_indexes.entry(*table_id).or_default().push(staged_index);
+                match staged {
+                    Staged::Put(cells) => {
+                        let bytes = cells.iter().fold(32_u64, |bytes, (_, value)| {
+                            bytes.saturating_add(value.estimated_bytes())
+                        });
+                        let table_bytes = table_bytes.entry(*table_id).or_default();
+                        *table_bytes = table_bytes.saturating_add(bytes);
+                        put_indexes.entry(*table_id).or_default().push(staged_index);
+                    }
+                    Staged::Delete(_) => {
+                        delete_tables.insert(*table_id);
+                    }
+                    Staged::Truncate | Staged::Update { .. } => {}
                 }
             }
             let tables = self.tables.read();
@@ -13128,8 +13160,14 @@ impl Database {
                 let Some(handle) = tables.get(&table_id) else {
                     continue;
                 };
-                spill_guard.get_or_insert_with(|| self.active_spills.register(txn_id));
                 let mut t = handle.lock();
+                if t.schema_ref().clustered && delete_tables.contains(&table_id) {
+                    // Clustered tables derive deterministic RowIds from PKs, so
+                    // mixing deletes and puts for the same table in one txn must
+                    // stay in the memtable to preserve exact within-epoch order.
+                    continue;
+                }
+                spill_guard.get_or_insert_with(|| self.active_spills.register(txn_id));
                 let tdir = t.table_dir().to_path_buf();
                 let txn_dir = tdir.join("_txn").join(txn_id.to_string());
                 std::fs::create_dir_all(&txn_dir)?;
@@ -13138,6 +13176,8 @@ impl Database {
                 let final_path = t.run_path(run_id as u64);
 
                 let mut rows: Vec<Row> = Vec::new();
+                let mut staged_row_ids: Vec<RowId> =
+                    Vec::with_capacity(put_indexes[&table_id].len());
                 for (put_index, staged_index) in put_indexes[&table_id].iter().enumerate() {
                     commit_prepare_checkpoint(control, put_index)?;
                     let Staged::Put(cells) = &mut staging[*staged_index].1 else {
@@ -13146,7 +13186,8 @@ impl Database {
                         ));
                     };
                     t.validate_cells_not_null(cells)?;
-                    let row_id = t.alloc_row_id()?;
+                    let row_id = t.assign_row_id_for_cells(cells)?;
+                    staged_row_ids.push(row_id);
                     let mut row = Row::new(row_id, Epoch(0));
                     row.columns.extend(std::mem::take(cells));
                     rows.push(row);
@@ -13155,6 +13196,20 @@ impl Database {
                 let kek = t.kek_ref().cloned();
                 let specs = t.indexable_column_specs();
                 drop(t);
+
+                if schema.clustered {
+                    // Clustered (WITHOUT ROWID) rows derive physical RowId from
+                    // the PK hash, so staged rows arrive out of RowId order and
+                    // may repeat a clustered key within one batch. Resolve
+                    // duplicate clustered keys (last write wins) and sort by
+                    // ascending RowId before writing the sorted run.
+                    let mut deduped: std::collections::BTreeMap<RowId, Row> =
+                        std::collections::BTreeMap::new();
+                    for row in rows {
+                        deduped.insert(row.row_id, row);
+                    }
+                    rows = deduped.into_values().collect();
+                }
 
                 let mut writer = crate::sorted_run::RunWriter::new(&schema, run_id, Epoch(0), 0)
                     .uniform_epoch(true);
@@ -13174,6 +13229,7 @@ impl Database {
                     pending_path,
                     final_path,
                     rows,
+                    staged_row_ids,
                     row_count,
                     min_rid,
                     max_rid,
@@ -13230,7 +13286,8 @@ impl Database {
                     match &staging[index].1 {
                         Staged::Put(cells) if !spilled_tables.contains(&table_id) => {
                             t.validate_cells_not_null(cells)?;
-                            let mut row = Row::new(t.alloc_row_id()?, Epoch(0));
+                            let row_id = t.assign_row_id_for_cells(cells)?;
+                            let mut row = Row::new(row_id, Epoch(0));
                             for (column, value) in cells {
                                 row.columns.insert(*column, value.clone());
                             }
@@ -13290,12 +13347,7 @@ impl Database {
 
         let mut spilled_row_ids: HashMap<u64, VecDeque<RowId>> = spilled
             .iter()
-            .map(|run| {
-                (
-                    run.table_id,
-                    run.rows.iter().map(|row| row.row_id).collect(),
-                )
-            })
+            .map(|run| (run.table_id, run.staged_row_ids.iter().copied().collect()))
             .collect();
         let committed_row_ids = staging
             .iter()
@@ -13376,6 +13428,7 @@ impl Database {
                         )));
                     }
                 }
+                validate_bound_schemas(&catalog, &context.bound_schemas)?;
                 for (name, created_epoch) in &expected_external_generations {
                     let current = catalog
                         .external_tables
@@ -13933,7 +13986,52 @@ impl Database {
     /// may already have been compacted. Increasing the window likewise cannot
     /// recreate history that fell outside the previous guarantee.
     pub fn set_history_retention_epochs(&self, epochs: u64) -> Result<()> {
-        let _guard = self.ddl_lock.lock();
+        self.require(&crate::auth::Permission::Ddl)?;
+        let _operation = self.admit_operation()?;
+        let _ddl = self.ddl_lock.lock();
+        let _security = self.security_coordinator.gate.read();
+        self.require(&crate::auth::Permission::Ddl)?;
+        if self.read_only {
+            return Err(MongrelError::ReadOnlyReplica);
+        }
+        if self.poisoned.load(Ordering::Relaxed) {
+            return Err(MongrelError::Other(
+                "database poisoned by post-commit failure; reopen required".into(),
+            ));
+        }
+        self.set_history_retention_epochs_locked(epochs)
+    }
+
+    /// Cluster-replica internal hook used by `EngineApplySink` to pin local
+    /// tablet history during split, merge, and migration. Strictly restricted
+    /// to handles created/opened via `create_cluster_replica` /
+    /// `open_cluster_replica`; offline-validation, ordinary read-only, and
+    /// standalone handles are rejected. Public callers must use
+    /// [`Self::set_history_retention_epochs`], which enforces `Permission::Ddl`.
+    #[doc(hidden)]
+    pub fn set_history_retention_epochs_for_replica(&self, epochs: u64) -> Result<()> {
+        self.ensure_owner_process()?;
+        if !self.cluster_replica_runtime {
+            return Err(if self.read_only {
+                MongrelError::ReadOnlyReplica
+            } else {
+                MongrelError::InvalidArgument(
+                    "set_history_retention_epochs_for_replica requires a cluster-replica runtime handle"
+                        .into(),
+                )
+            });
+        }
+        let _operation = self.admit_operation()?;
+        let _ddl = self.ddl_lock.lock();
+        if self.poisoned.load(Ordering::Relaxed) {
+            return Err(MongrelError::Other(
+                "database poisoned by post-commit failure; reopen required".into(),
+            ));
+        }
+        self.set_history_retention_epochs_locked(epochs)
+    }
+
+    fn set_history_retention_epochs_locked(&self, epochs: u64) -> Result<()> {
         let current = self.epoch.visible();
         let (old_epochs, old_start) = self.snapshots.history_config();
         let earliest_already_guaranteed = if old_epochs == 0 {
@@ -14005,6 +14103,83 @@ impl Database {
             .filter(|t| matches!(t.state, TableState::Live))
             .map(|t| t.name.clone())
             .collect()
+    }
+
+    /// Authorized, coordinated bulk load for a single table.
+    ///
+    /// Insert a batch of rows in a single coordinated durable transaction.
+    ///
+    /// Routes through [`Self::transaction_for_current_principal_with_epoch`] and
+    /// [`Transaction::put_batch`] so authorization, column-level permissions,
+    /// CHECK/FK/UNIQUE constraints, triggers, materialized views, RLS,
+    /// WITHOUT ROWID clustered row-id derivation, PITR/replication/CDC WAL
+    /// logging, and the large-transaction spill protocol are all preserved.
+    pub fn bulk_load(&self, table_name: &str, batch: Vec<Vec<(u16, Value)>>) -> Result<Epoch> {
+        let name = table_name.to_string();
+        if batch.is_empty() {
+            self.require(&crate::auth::Permission::Insert {
+                table: name.clone(),
+            })?;
+            let _operation = self.admit_operation()?;
+            let _ = self.table(&name)?;
+            return Ok(self.epoch.visible());
+        }
+        self.transaction_for_current_principal_with_epoch(|tx| tx.put_batch(&name, batch))
+            .map(|(epoch, _)| epoch)
+    }
+
+    /// Coordinated bulk load bound to the exact `(expected_table_id, expected_schema_id)`
+    /// used to decode `batch`. Rejects concurrent drop/recreate or schema
+    /// evolution with [`MongrelError::Conflict`].
+    #[doc(hidden)]
+    pub fn bulk_load_bound(
+        &self,
+        table_name: &str,
+        expected_table_id: u64,
+        expected_schema_id: u64,
+        batch: Vec<Vec<(u16, Value)>>,
+    ) -> Result<Epoch> {
+        let name = table_name.to_string();
+        if batch.is_empty() {
+            self.require(&crate::auth::Permission::Insert {
+                table: name.clone(),
+            })?;
+            let _operation = self.admit_operation()?;
+            let current = self.table_identity(&name)?;
+            if current != (expected_table_id, expected_schema_id) {
+                return Err(MongrelError::Conflict(format!(
+                    "table {name:?} changed after request authorization"
+                )));
+            }
+            let _ = self.table_by_id(expected_table_id)?;
+            return Ok(self.epoch.visible());
+        }
+        self.transaction_for_current_principal_with_epoch(|tx| {
+            tx.put_batch_bound(&name, expected_table_id, expected_schema_id, batch)
+        })
+        .map(|(epoch, _)| epoch)
+    }
+
+    /// Force-flush a single live table's memtable and mutable run to a durable
+    /// `.sr` sorted run after validating DDL maintenance authorization and
+    /// resolving the live table under coordination locks.
+    pub fn flush_table(&self, table_name: &str) -> Result<Epoch> {
+        self.require(&crate::auth::Permission::Ddl)?;
+        let _operation = self.admit_operation()?;
+        let _ddl = self.ddl_lock.lock();
+        let _security = self.security_coordinator.gate.read();
+        self.require(&crate::auth::Permission::Ddl)?;
+        if self.read_only {
+            return Err(MongrelError::ReadOnlyReplica);
+        }
+        if self.poisoned.load(Ordering::Relaxed) {
+            return Err(MongrelError::Other(
+                "database poisoned by post-commit failure; reopen required".into(),
+            ));
+        }
+        let handle = self.table(table_name)?;
+        let mut table = handle.lock();
+        table.force_flush()
     }
 
     /// Best-effort flush-on-close (§4.4): force-flush every mounted table
@@ -14408,6 +14583,7 @@ impl Database {
             table_name: Some(name.to_string()),
             auth: self.table_auth_checker(),
             read_only: self.read_only,
+            preloaded_idx: None,
         };
         let table = Table::create_in(&tdir, schema.clone(), table_id, ctx)?;
 
@@ -15969,6 +16145,13 @@ impl Database {
             if table.run_count() >= 2 || table.should_compact() {
                 table.compact()?;
             }
+            // Ensure secondary indexes are built and persisted in `_idx/global.idx`
+            // so reopening after checkpoint never pays an unnecessary rebuild.
+            table.ensure_indexes_complete()?;
+            let flushed = table.flushed_epoch();
+            if flushed > 0 && table.global_idx_epoch() < flushed {
+                table.checkpoint_indexes(Epoch(flushed));
+            }
         }
 
         before_wal_reset()?;
@@ -15988,12 +16171,28 @@ impl Database {
             table.reap_retiring(min_active, &backup_pinned)?;
         }
 
+        // Advance and persist catalog.db_epoch BEFORE resetting the shared WAL
+        // so reopening after WAL replacement always recovers the exact epoch
+        // high-water mark (keeping `_meta/history_retention` and table
+        // flushed_epochs consistent even without WAL records).
+        let catalog_snapshot = {
+            let mut cat = self.catalog.write();
+            let max_flushed = tables
+                .iter()
+                .map(|(_, table)| table.flushed_epoch())
+                .max()
+                .unwrap_or(0);
+            cat.db_epoch = cat.db_epoch.max(maintenance_epoch.0).max(max_flushed);
+            cat.clone()
+        };
+        catalog::write_atomic(&self.root, &catalog_snapshot, self.meta_dek.as_ref())?;
+
         // Publish a fresh synced active WAL, then durably reap every older
-        // segment. This point is reached only after every strict flush succeeds.
+        // segment. This point is reached only after every strict flush succeeds
+        // and the authoritative catalog epoch is durable.
         self.shared_wal.lock().reset_after_checkpoint()?;
 
         // Remove catalog-unreachable directories and stale transaction state.
-        let catalog_snapshot = self.catalog.read().clone();
         for entry in &catalog_snapshot.tables {
             if matches!(entry.state, TableState::Dropped { at_epoch } if at_epoch <= min_active.0) {
                 crate::durable_file::remove_directory_all(
@@ -16570,6 +16769,34 @@ fn current_external_state_bytes(
     read_external_state_file(root, name)
 }
 
+fn validate_bound_schemas(catalog: &Catalog, bound_schemas: &HashMap<u64, u64>) -> Result<()> {
+    for (&table_id, &expected_schema_id) in bound_schemas {
+        let matches = catalog.tables.iter().any(|entry| {
+            entry.table_id == table_id
+                && matches!(entry.state, TableState::Live | TableState::Building { .. })
+                && entry.schema.schema_id == expected_schema_id
+        });
+        if !matches {
+            return Err(MongrelError::Conflict(format!(
+                "table {table_id} schema changed from expected generation {expected_schema_id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_staging_no_duplicate_columns(staging: &[(u64, crate::txn::Staged)]) -> Result<()> {
+    for (_, staged) in staging {
+        match staged {
+            crate::txn::Staged::Put(cells) | crate::txn::Staged::Update { new_row: cells, .. } => {
+                crate::schema::validate_no_duplicate_columns(cells)?;
+            }
+            crate::txn::Staged::Delete(_) | crate::txn::Staged::Truncate => {}
+        }
+    }
+    Ok(())
+}
+
 fn dedup_external_states(external_states: Vec<(String, Vec<u8>)>) -> Vec<(String, Vec<u8>)> {
     let mut out = external_states;
     dedup_external_states_in_place(&mut out);
@@ -16682,12 +16909,15 @@ fn validate_recovered_data_table(
     }
 }
 
-type RecoveryTableStage = (
-    Vec<crate::memtable::Row>,
-    Vec<(crate::rowid::RowId, Epoch)>,
-    Option<Epoch>,
-    Epoch,
-);
+pub(crate) enum RecoveryOp {
+    Put(Vec<crate::memtable::Row>),
+    Delete {
+        row_ids: Vec<crate::rowid::RowId>,
+        epoch: Epoch,
+    },
+}
+
+type RecoveryTableStage = (Vec<RecoveryOp>, Option<Epoch>, Epoch);
 
 #[derive(Clone)]
 struct RecoveryValidationTable {
@@ -16703,9 +16933,10 @@ fn validate_shared_wal_recovery_plan(
     meta_dek: Option<&[u8; META_DEK_LEN]>,
     kek: Option<Arc<crate::encryption::Kek>>,
     records: &[crate::wal::Record],
-) -> Result<()> {
+) -> Result<HashMap<u64, Option<crate::global_idx::LoadedIndexes>>> {
     use crate::wal::{DdlOp, Op};
 
+    let mut preloaded_indexes = HashMap::<u64, Option<crate::global_idx::LoadedIndexes>>::new();
     let mut tables = HashMap::<u64, RecoveryValidationTable>::new();
     for entry in &catalog.tables {
         if !matches!(entry.state, TableState::Live) {
@@ -16739,13 +16970,14 @@ fn validate_shared_wal_recovery_plan(
                 )));
             }
             let idx_dek = kek.as_ref().map(|key| key.derive_idx_key());
-            crate::global_idx::read_durable_for(
+            let loaded_idx = crate::global_idx::read_durable_for(
                 durable_root,
                 &relative_dir,
                 entry.table_id,
                 &entry.schema,
                 idx_dek.as_deref(),
             )?;
+            preloaded_indexes.insert(entry.table_id, loaded_idx);
             let mut run_ids = HashSet::new();
             let mut maximum_row_id = None::<u64>;
             for run in &manifest.runs {
@@ -16857,6 +17089,14 @@ fn validate_shared_wal_recovery_plan(
                     commit_epoch,
                     record.seq.0,
                 )?;
+                let Some(table) = table else {
+                    continue;
+                };
+                // Skip bincode-deserializing historical Put payloads whose
+                // committed epoch is already durable in a validated `.sr` run.
+                if commit_epoch <= table.flushed_epoch {
+                    continue;
+                }
                 let decoded: Vec<crate::memtable::Row> =
                     bincode::deserialize(rows).map_err(|error| MongrelError::CorruptWal {
                         offset: record.seq.0,
@@ -16865,23 +17105,22 @@ fn validate_shared_wal_recovery_plan(
                             record.txn_id
                         ),
                     })?;
-                if let Some(table) = table {
-                    for row in &decoded {
-                        if !recovered_row_ids
+                for row in &decoded {
+                    if !table.schema.clustered
+                        && !recovered_row_ids
                             .entry(*table_id)
                             .or_default()
                             .insert(row.row_id.0)
-                        {
-                            return Err(MongrelError::CorruptWal {
-                                offset: record.seq.0,
-                                reason: format!(
-                                    "committed WAL repeats recovered row id {} for table {table_id}",
-                                    row.row_id.0
-                                ),
-                            });
-                        }
-                        validate_recovered_row(&table.schema, row)?;
+                    {
+                        return Err(MongrelError::CorruptWal {
+                            offset: record.seq.0,
+                            reason: format!(
+                                "committed WAL repeats recovered row id {} for table {table_id}",
+                                row.row_id.0
+                            ),
+                        });
                     }
+                    validate_recovered_row(&table.schema, row)?;
                 }
             }
             Op::Delete { table_id, .. } | Op::TruncateTable { table_id } => {
@@ -16947,7 +17186,7 @@ fn validate_shared_wal_recovery_plan(
             _ => {}
         }
     }
-    Ok(())
+    Ok(preloaded_indexes)
 }
 
 fn validate_recovery_data_table_plan<'a>(
@@ -17330,26 +17569,26 @@ fn recover_shared_wal(
         Write { name: String, state: Vec<u8> },
         Reset { name: String },
     }
+    let flushed_epochs: HashMap<u64, u64> = tables
+        .iter()
+        .map(|(&table_id, handle)| (table_id, handle.lock().flushed_epoch()))
+        .collect();
     let mut stage: HashMap<u64, RecoveryTableStage> = HashMap::new();
     let mut external_actions = Vec::new();
     let mut max_epoch = epoch.visible().0;
-    for r in records.iter().cloned() {
+    for r in records {
         let Some(&ce) = committed.get(&r.txn_id) else {
             continue; // aborted / in-flight — discard
         };
         let commit_epoch = Epoch(ce);
         max_epoch = max_epoch.max(ce);
-        match r.op {
+        match &r.op {
             Op::Put { table_id, rows } => {
                 // Skip if this table already flushed past the commit epoch.
-                let skip = tables
-                    .get(&table_id)
-                    .map(|h| h.lock().flushed_epoch() >= ce)
-                    .unwrap_or(true);
-                if skip {
+                if flushed_epochs.get(table_id).is_none_or(|&fe| fe >= ce) {
                     continue;
                 }
-                let rows: Vec<Row> = bincode::deserialize(&rows).map_err(|error| {
+                let rows: Vec<Row> = bincode::deserialize(rows).map_err(|error| {
                     MongrelError::CorruptWal {
                         offset: r.seq.0,
                         reason: format!(
@@ -17374,55 +17613,49 @@ fn recover_shared_wal(
                     })
                     .collect();
                 let entry = stage
-                    .entry(table_id)
-                    .or_insert_with(|| (Vec::new(), Vec::new(), None, commit_epoch));
-                entry.0.extend(rows);
-                entry.3 = commit_epoch;
+                    .entry(*table_id)
+                    .or_insert_with(|| (Vec::new(), None, commit_epoch));
+                entry.0.push(RecoveryOp::Put(rows));
+                entry.2 = commit_epoch;
             }
             Op::Delete { table_id, row_ids } => {
-                let skip = tables
-                    .get(&table_id)
-                    .map(|h| h.lock().flushed_epoch() >= ce)
-                    .unwrap_or(true);
-                if skip {
+                if flushed_epochs.get(table_id).is_none_or(|&fe| fe >= ce) {
                     continue;
                 }
-                let dels = row_ids.into_iter().map(|rid| (rid, commit_epoch));
                 let entry = stage
-                    .entry(table_id)
-                    .or_insert_with(|| (Vec::new(), Vec::new(), None, commit_epoch));
-                entry.1.extend(dels);
-                entry.3 = commit_epoch;
+                    .entry(*table_id)
+                    .or_insert_with(|| (Vec::new(), None, commit_epoch));
+                entry.0.push(RecoveryOp::Delete {
+                    row_ids: row_ids.clone(),
+                    epoch: commit_epoch,
+                });
+                entry.2 = commit_epoch;
             }
             Op::TruncateTable { table_id } => {
-                let skip = tables
-                    .get(&table_id)
-                    .map(|h| h.lock().flushed_epoch() >= ce)
-                    .unwrap_or(true);
-                if skip {
+                if flushed_epochs.get(table_id).is_none_or(|&fe| fe >= ce) {
                     continue;
                 }
-                stage.insert(
-                    table_id,
-                    (Vec::new(), Vec::new(), Some(commit_epoch), commit_epoch),
-                );
+                stage.insert(*table_id, (Vec::new(), Some(commit_epoch), commit_epoch));
             }
             Op::ExternalTableState { name, state } => {
                 let current_generation = catalog
                     .external_tables
                     .iter()
-                    .find(|entry| entry.name == name)
+                    .find(|entry| entry.name == *name)
                     .map(|entry| entry.created_epoch);
                 if current_generation.is_some_and(|created_epoch| ce >= created_epoch) {
-                    validate_recovered_external_name(&name)?;
-                    external_actions.push(ExternalRecoveryAction::Write { name, state });
+                    validate_recovered_external_name(name)?;
+                    external_actions.push(ExternalRecoveryAction::Write {
+                        name: name.clone(),
+                        state: state.clone(),
+                    });
                 }
             }
             Op::Ddl(DdlOp::ResetExternalTableState {
                 name,
                 generation_epoch,
             }) => {
-                if generation_epoch != ce {
+                if *generation_epoch != ce {
                     return Err(MongrelError::CorruptWal {
                         offset: r.seq.0,
                         reason: format!(
@@ -17430,8 +17663,8 @@ fn recover_shared_wal(
                     ),
                     });
                 }
-                validate_recovered_external_name(&name)?;
-                external_actions.push(ExternalRecoveryAction::Reset { name });
+                validate_recovered_external_name(name)?;
+                external_actions.push(ExternalRecoveryAction::Reset { name: name.clone() });
             }
             Op::Flush { .. }
             | Op::TxnCommit { .. }
@@ -17467,7 +17700,7 @@ fn recover_shared_wal(
             }
         }
     }
-    for (table_id, (rows, deletes, truncate_epoch, table_epoch)) in stage {
+    for (table_id, (ops, truncate_epoch, table_epoch)) in stage {
         let Some(handle) = tables.get(&table_id) else {
             continue;
         };
@@ -17475,7 +17708,7 @@ fn recover_shared_wal(
         if let Some(epoch) = truncate_epoch {
             t.apply_truncate(epoch);
         }
-        t.recover_apply(rows, deletes)?;
+        t.recover_apply(ops)?;
         // The WAL can be newer than the copied/persisted manifest after a
         // crash or replication apply. Rebuild O(1) count metadata from the
         // recovered state before endorsing the commit epoch in the manifest.
@@ -17578,7 +17811,7 @@ fn validate_recovery_table_stages(
     tables: &HashMap<u64, TableHandle>,
     stages: &HashMap<u64, RecoveryTableStage>,
 ) -> Result<()> {
-    for (table_id, (rows, _, _, _)) in stages {
+    for (table_id, (ops, _, _)) in stages {
         let handle = tables
             .get(table_id)
             .ok_or_else(|| MongrelError::CorruptWal {
@@ -17589,8 +17822,12 @@ fn validate_recovery_table_stages(
         // Force all existing immutable runs through their integrity/decode path
         // before any other table manifest can be changed.
         table.visible_rows(Snapshot::unbounded())?;
-        for row in rows {
-            validate_recovered_row(table.schema(), row)?;
+        for op in ops {
+            if let RecoveryOp::Put(rows) = op {
+                for row in rows {
+                    validate_recovered_row(table.schema(), row)?;
+                }
+            }
         }
     }
     Ok(())

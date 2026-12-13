@@ -19,7 +19,7 @@ pub mod sparse;
 
 pub use ann::{AnnDistance, AnnIndex};
 pub use bitmap::BitmapIndex;
-pub use fm_index::FmIndex;
+pub use fm_index::{FmIndex, FmIndexSnapshot};
 pub use generation::{IndexFamilyGeneration, IndexGeneration};
 pub use hot::HotIndex;
 pub use learned_range::{ColumnLearnedRange, ColumnLearnedRangeSnapshot};
@@ -31,4 +31,4 @@ pub use minhash::{
     minhash_member_hash_v1, minhash_token_hash, token_hashes_from_bytes, MinHashIndex,
 };
 pub use pgm::LearnedIndex;
-pub use sparse::SparseIndex;
+pub use sparse::{encode_sparse_text_v1, sparse_terms_from_text_v1, SparseIndex};

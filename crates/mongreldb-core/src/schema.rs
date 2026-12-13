@@ -730,6 +730,33 @@ pub struct Schema {
     pub clustered: bool,
 }
 
+/// Reject repeated column IDs in a row before physical-id derivation,
+/// conflict-key extraction, or constraint evaluation.
+pub(crate) fn validate_no_duplicate_columns(columns: &[(u16, Value)]) -> Result<()> {
+    if columns.len() <= 16 {
+        for i in 0..columns.len() {
+            let id = columns[i].0;
+            for (other, _) in &columns[(i + 1)..] {
+                if *other == id {
+                    return Err(MongrelError::InvalidArgument(format!(
+                        "duplicate column id {id} in row"
+                    )));
+                }
+            }
+        }
+        return Ok(());
+    }
+    let mut seen = std::collections::HashSet::with_capacity(columns.len());
+    for &(id, _) in columns {
+        if !seen.insert(id) {
+            return Err(MongrelError::InvalidArgument(format!(
+                "duplicate column id {id} in row"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Schema {
     pub const MAX_EMBEDDING_DIM: u32 = 65_536;
 
@@ -878,6 +905,7 @@ impl Schema {
     }
 
     pub fn validate_values(&self, columns: &[(u16, Value)]) -> Result<()> {
+        validate_no_duplicate_columns(columns)?;
         self.validate_not_null(columns)?;
         for (column_id, value) in columns {
             let Some(column) = self.columns.iter().find(|column| column.id == *column_id) else {
@@ -1045,11 +1073,246 @@ impl Schema {
         self.validate_values(&resolved)
     }
 
+    /// Return the index representation (Sparse / MinHash / FmIndex) bound to
+    /// `column_id`, if any.
+    pub(crate) fn representation_index_kind(&self, column_id: u16) -> Option<IndexKind> {
+        self.indexes
+            .iter()
+            .find(|index| {
+                index.column_id == column_id
+                    && matches!(
+                        index.kind,
+                        IndexKind::Sparse | IndexKind::MinHash | IndexKind::FmIndex
+                    )
+            })
+            .map(|index| index.kind)
+    }
+
+    /// Validate a single column's persisted default sentinel when a non-null
+    /// column without AUTO_INCREMENT is missing or NULL in an older run.
+    pub(crate) fn validate_persisted_default_for(&self, column: &ColumnDef) -> Result<()> {
+        if column.flags.contains(ColumnFlags::NULLABLE)
+            || column.flags.contains(ColumnFlags::AUTO_INCREMENT)
+        {
+            return Ok(());
+        }
+        let Some(default) = &column.default_value else {
+            return Err(MongrelError::InvalidArgument(format!(
+                "column '{}' ({}) is NOT NULL but got NULL",
+                column.name, column.id
+            )));
+        };
+        let value = match default {
+            DefaultExpr::Static(Value::Null) => {
+                return Err(MongrelError::InvalidArgument(format!(
+                    "column '{}' ({}) is NOT NULL but has DEFAULT NULL",
+                    column.name, column.id
+                )));
+            }
+            DefaultExpr::Static(value) => value.clone(),
+            DefaultExpr::Now => match column.ty {
+                TypeId::Bytes => Value::Bytes(Vec::new()),
+                TypeId::TimestampNanos | TypeId::Date64 => Value::Int64(0),
+                _ => unreachable!("validated NOW() default has a temporal/bytes type"),
+            },
+            DefaultExpr::Uuid => match column.ty {
+                TypeId::Uuid => Value::Uuid([0; 16]),
+                TypeId::Bytes => Value::Bytes(vec![0; 16]),
+                _ => unreachable!("validated UUID() default has a uuid/bytes type"),
+            },
+        };
+        self.validate_single_cell(column, self.representation_index_kind(column.id), &value)
+    }
+
+    /// Validate a single non-null (or nullable) value against `column` and its
+    /// representation index without cloning the row or schema.
+    pub(crate) fn validate_single_cell(
+        &self,
+        column: &ColumnDef,
+        representation: Option<IndexKind>,
+        value: &Value,
+    ) -> Result<()> {
+        if matches!(value, Value::Null) {
+            if !column.flags.contains(ColumnFlags::NULLABLE)
+                && !column.flags.contains(ColumnFlags::AUTO_INCREMENT)
+            {
+                return self.validate_persisted_default_for(column);
+            }
+            return Ok(());
+        }
+        if !value_matches_type(value, column.ty.clone()) {
+            return Err(MongrelError::InvalidArgument(format!(
+                "column '{}' ({}) value {value:?} does not match type {:?}",
+                column.name, column.id, column.ty
+            )));
+        }
+        if let TypeId::Enum { variants } = &column.ty {
+            match value {
+                Value::Bytes(bytes) => {
+                    if !variants
+                        .iter()
+                        .any(|variant| variant.as_bytes() == bytes.as_slice())
+                    {
+                        return Err(MongrelError::InvalidArgument(format!(
+                            "column '{}' ({}) enum value {:?} is not one of {:?}",
+                            column.name,
+                            column.id,
+                            String::from_utf8_lossy(bytes),
+                            variants
+                        )));
+                    }
+                }
+                other => {
+                    return Err(MongrelError::InvalidArgument(format!(
+                        "column '{}' ({}) enum requires a string/bytes value, got {other:?}",
+                        column.name, column.id
+                    )));
+                }
+            }
+        }
+        match representation {
+            Some(IndexKind::Sparse) => match value {
+                Value::Bytes(bytes) => Self::validate_sparse_bytes_slice(column, bytes)?,
+                _ => {
+                    return Err(MongrelError::InvalidArgument(format!(
+                        "sparse column '{}' requires bytes or NULL",
+                        column.name
+                    )));
+                }
+            },
+            Some(IndexKind::MinHash) => match value {
+                Value::Bytes(bytes) => Self::validate_minhash_bytes_slice(column, bytes)?,
+                _ => {
+                    return Err(MongrelError::InvalidArgument(format!(
+                        "MinHash column '{}' requires bytes or NULL",
+                        column.name
+                    )));
+                }
+            },
+            Some(IndexKind::FmIndex) => match value {
+                Value::Bytes(_) => {}
+                _ => {
+                    return Err(MongrelError::InvalidArgument(format!(
+                        "FM text column '{}' requires bytes or NULL",
+                        column.name
+                    )));
+                }
+            },
+            _ => {}
+        }
+        if let TypeId::Embedding { dim } = &column.ty {
+            let Some(values) = value.as_embedding() else {
+                return Err(MongrelError::InvalidArgument(format!(
+                    "embedding column '{}' requires an embedding value",
+                    column.name
+                )));
+            };
+            if values.len() != *dim as usize {
+                return Err(MongrelError::InvalidArgument(format!(
+                    "embedding column '{}' dimension must be {}, got {}",
+                    column.name,
+                    dim,
+                    values.len()
+                )));
+            }
+            if values.iter().any(|v| !v.is_finite()) {
+                return Err(MongrelError::InvalidArgument(format!(
+                    "embedding column '{}' values must be finite",
+                    column.name
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Zero-allocation validation of a bincode 1.x encoded `Vec<(u32, f32)>`
+    /// slice (non-empty and all weights finite).
+    pub(crate) fn validate_sparse_bytes_slice(column: &ColumnDef, bytes: &[u8]) -> Result<()> {
+        if bytes.len() < 8 {
+            return Err(MongrelError::InvalidArgument(format!(
+                "sparse column '{}' requires an encoded sparse vector",
+                column.name
+            )));
+        }
+        let count = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let needed = count
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(8))
+            .and_then(|n| usize::try_from(n).ok());
+        let Some(needed) = needed else {
+            return Err(MongrelError::InvalidArgument(format!(
+                "sparse column '{}' requires an encoded sparse vector",
+                column.name
+            )));
+        };
+        if bytes.len() < needed {
+            return Err(MongrelError::InvalidArgument(format!(
+                "sparse column '{}' requires an encoded sparse vector",
+                column.name
+            )));
+        }
+        if count == 0 {
+            return Err(MongrelError::InvalidArgument(format!(
+                "sparse column '{}' must be non-empty with finite weights",
+                column.name
+            )));
+        }
+        let mut off = 8usize;
+        while off < needed {
+            let weight = f32::from_le_bytes([
+                bytes[off + 4],
+                bytes[off + 5],
+                bytes[off + 6],
+                bytes[off + 7],
+            ]);
+            if !weight.is_finite() {
+                return Err(MongrelError::InvalidArgument(format!(
+                    "sparse column '{}' must be non-empty with finite weights",
+                    column.name
+                )));
+            }
+            off += 8;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn validate_minhash_bytes_slice(column: &ColumnDef, bytes: &[u8]) -> Result<()> {
+        let members: serde_json::Value = serde_json::from_slice(bytes).map_err(|_| {
+            MongrelError::InvalidArgument(format!(
+                "MinHash column '{}' requires a JSON array",
+                column.name
+            ))
+        })?;
+        let serde_json::Value::Array(members) = members else {
+            return Err(MongrelError::InvalidArgument(format!(
+                "MinHash column '{}' requires a JSON array",
+                column.name
+            )));
+        };
+        if members.iter().any(|member| {
+            !matches!(
+                member,
+                serde_json::Value::String(_)
+                    | serde_json::Value::Number(_)
+                    | serde_json::Value::Bool(_)
+            )
+        }) {
+            return Err(MongrelError::InvalidArgument(format!(
+                "MinHash column '{}' members must be scalar",
+                column.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Validate row-level type constraints owned directly by the schema.
     /// Non-null columns must be present, and enum values must belong to their
     /// declared variant set. AUTO_INCREMENT columns may be omitted because the
     /// engine fills them before validation.
     pub fn validate_not_null(&self, columns: &[(u16, Value)]) -> Result<()> {
+        validate_no_duplicate_columns(columns)?;
         // Rows are short sparse `(id, value)` lists; a linear probe beats
         // materializing a HashMap (and cloning every Value) per row.
         let at = |id: u16| columns.iter().find(|(c, _)| *c == id).map(|(_, v)| v);
@@ -1191,6 +1454,15 @@ impl Schema {
             };
             match expr {
                 DefaultExpr::Static(v) => {
+                    if matches!(v, Value::Null)
+                        && !col.flags.contains(ColumnFlags::NULLABLE)
+                        && !col.flags.contains(ColumnFlags::AUTO_INCREMENT)
+                    {
+                        return Err(MongrelError::Schema(format!(
+                            "DEFAULT NULL is not allowed on NOT NULL column '{}'",
+                            col.name
+                        )));
+                    }
                     if !value_matches_type(v, col.ty.clone()) {
                         return Err(MongrelError::Schema(format!(
                             "DEFAULT value for column '{}' ({:?}) does not match type {:?}",
@@ -1814,5 +2086,40 @@ mod tests {
         let legacy: AnnOptions = serde_json::from_str(minimal).unwrap();
         assert_eq!(legacy.algorithm, AnnAlgorithm::Hnsw);
         assert!(legacy.diskann.is_none());
+    }
+
+    #[test]
+    fn not_null_column_with_default_null_is_rejected_without_recursion() {
+        let col = ColumnDef {
+            id: 2,
+            name: "required".into(),
+            ty: TypeId::Int64,
+            flags: ColumnFlags::empty(), // NOT NULL
+            default_value: Some(DefaultExpr::Static(Value::Null)),
+            embedding_source: None,
+        };
+        let schema = Schema {
+            schema_id: 0,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                col.clone(),
+            ],
+            indexes: vec![],
+            colocation: vec![],
+            constraints: Default::default(),
+            clustered: false,
+        };
+        assert!(schema.validate_defaults().is_err());
+        assert!(schema.validate_persisted_default_for(&col).is_err());
+        assert!(schema
+            .validate_single_cell(&col, None, &Value::Null)
+            .is_err());
     }
 }

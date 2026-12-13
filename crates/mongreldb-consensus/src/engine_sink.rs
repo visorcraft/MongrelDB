@@ -572,7 +572,7 @@ impl EngineApplySink {
                     }
                     .into());
                 }
-                db.set_history_retention_epochs(u64::MAX)?;
+                db.set_history_retention_epochs_for_replica(u64::MAX)?;
                 Some(record.previous_history_epochs)
             }
             None => None,
@@ -716,7 +716,7 @@ impl EngineApplySink {
                 }
                 .into());
             }
-            db.set_history_retention_epochs(u64::MAX)?;
+            db.set_history_retention_epochs_for_replica(u64::MAX)?;
             self.tablet_history_before = Some(record.previous_history_epochs);
         }
         Ok(())
@@ -1018,7 +1018,7 @@ impl EngineApplySink {
         if migration.state == TabletLedgerMigrationState::Complete {
             return Ok(());
         }
-        db.set_history_retention_epochs(u64::MAX)?;
+        db.set_history_retention_epochs_for_replica(u64::MAX)?;
         self.tablet_history_before = Some(migration.previous_history_epochs);
 
         let mut versions = BTreeMap::<HlcTimestamp, Vec<(Vec<u8>, Vec<u8>)>>::new();
@@ -1080,7 +1080,7 @@ impl EngineApplySink {
                 },
             )?;
         } else {
-            db.set_history_retention_epochs(migration.previous_history_epochs)?;
+            db.set_history_retention_epochs_for_replica(migration.previous_history_epochs)?;
             self.tablet_history_before = None;
         }
         migration.state = TabletLedgerMigrationState::Complete;
@@ -1146,7 +1146,7 @@ impl EngineApplySink {
                 record
             }
         };
-        db.set_history_retention_epochs(u64::MAX)?;
+        db.set_history_retention_epochs_for_replica(u64::MAX)?;
         self.tablet_history_before = Some(record.previous_history_epochs);
         let (_, guard) = db.snapshot_at_owned(Epoch(record.epoch))?;
         Ok(EngineTabletPin {
@@ -1164,7 +1164,7 @@ impl EngineApplySink {
             .map(|record| record.previous_history_epochs)
             .or(self.tablet_history_before)
             .unwrap_or_else(|| db.history_retention_epochs());
-        db.set_history_retention_epochs(previous)?;
+        db.set_history_retention_epochs_for_replica(previous)?;
         remove_tablet_pin(&self.db_root)?;
         self.tablet_history_before = None;
         Ok(())

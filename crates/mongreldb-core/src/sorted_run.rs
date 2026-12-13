@@ -1951,6 +1951,12 @@ pub struct RunReader {
     /// Per-run nonce prefix (overlaid per page with column_id + page_seq).
     nonce_prefix: [u8; 12],
     col_cache: HashMap<u16, Vec<Value>>,
+    /// Bounded per-reader decompressed raw buffers for `TypeId::Embedding` pages
+    /// (max `MAX_CACHED_RAW_EMBEDDING_PAGES` FIFO entries) so multi-row point
+    /// lookups (`rows_for_rids`) decompress each embedding page once without
+    /// retaining unbounded memory on wide scans.
+    raw_embedding_pages: HashMap<(u16, usize), Vec<u8>>,
+    raw_embedding_order: std::collections::VecDeque<(u16, usize)>,
     /// Shared, MVCC content-addressed page cache (Phase 9.2). Caches raw page
     /// bytes (ciphertext when encrypted) so all readers share decoded/decrypted
     /// pages. `None` only in standalone tests.
@@ -2135,7 +2141,7 @@ impl RunVisibleVersionCursor {
                     .snapshot
                     .observes_row(candidate.committed_epoch, candidate.commit_ts)
                     && best.is_none_or(|current| {
-                        crate::epoch::Snapshot::version_is_newer(
+                        crate::epoch::version_supersedes(
                             candidate.committed_epoch,
                             candidate.commit_ts,
                             current.committed_epoch,
@@ -2337,6 +2343,8 @@ impl RunReader {
             cipher,
             nonce_prefix,
             col_cache: HashMap::new(),
+            raw_embedding_pages: HashMap::new(),
+            raw_embedding_order: std::collections::VecDeque::new(),
             epoch_override: None,
             page_cache,
             decoded_cache,
@@ -2348,7 +2356,7 @@ impl RunReader {
     }
 
     pub(crate) fn validate_all_pages(&mut self) -> Result<()> {
-        let mut columns = std::collections::HashSet::new();
+        let mut columns = std::collections::HashSet::with_capacity(self.dir.len());
         let row_header = self.find_header(SYS_ROW_ID)?.clone();
         let expected_rows = row_header
             .page_stats
@@ -2360,25 +2368,42 @@ impl RunReader {
         let mut first = None::<u64>;
         let mut last = None::<u64>;
         let mut counted = 0_u64;
+
+        // 1. Validate SYS_ROW_ID pages once (ordering, bounds, length, stats).
         for (page, stat) in row_header.page_stats.iter().enumerate() {
             let bytes = self.read_page(SYS_ROW_ID, page)?;
+            if bytes.len() != stat.uncompressed_len as usize {
+                return Err(MongrelError::InvalidArgument(
+                    "sorted run page length differs from its metadata".into(),
+                ));
+            }
             let native =
                 columnar::decode_page_native(TypeId::Int64, &bytes, stat.row_count as usize)?;
-            if columnar::page_stat_for(TypeId::Int64, &native, 0, 0).null_count != 0 {
+            let computed = columnar::page_stat_for(TypeId::Int64, &native, 0, 0);
+            if computed.null_count != 0 {
                 return Err(MongrelError::InvalidArgument(
                     "sorted run row-id page contains nulls".into(),
                 ));
             }
-            let columnar::NativeColumn::Int64 { data, validity } = native else {
+            let columnar::NativeColumn::Int64 { data, .. } = native else {
                 return Err(MongrelError::InvalidArgument(
                     "sorted run row-id page has the wrong type".into(),
                 ));
             };
-            let _ = validity;
             if data.is_empty() {
                 if self.header.row_count != 0 || stat.row_count != 0 {
                     return Err(MongrelError::InvalidArgument(
                         "sorted run row-id page is unexpectedly empty".into(),
+                    ));
+                }
+                if stat.first_row_id != 0
+                    || stat.last_row_id != 0
+                    || stat.null_count != computed.null_count
+                    || stat.min != computed.min
+                    || stat.max != computed.max
+                {
+                    return Err(MongrelError::InvalidArgument(
+                        "sorted run page statistics differ from decoded values".into(),
                     ));
                 }
                 row_bounds.push((0, 0));
@@ -2410,6 +2435,14 @@ impl RunReader {
                     "sorted run row-id page bounds are stale".into(),
                 ));
             }
+            if stat.null_count != computed.null_count
+                || stat.min != computed.min
+                || stat.max != computed.max
+            {
+                return Err(MongrelError::InvalidArgument(
+                    "sorted run page statistics differ from decoded values".into(),
+                ));
+            }
             row_bounds.push((page_first, page_last));
         }
         if counted != self.header.row_count
@@ -2420,19 +2453,23 @@ impl RunReader {
                 "sorted run header row bounds differ from its pages".into(),
             ));
         }
-        for column in self.dir.clone() {
+
+        // 2. Validate column directory metadata up front before decoding pages.
+        let dir_snapshot = self.dir.clone();
+        for column in &dir_snapshot {
             if !columns.insert(column.column_id) {
                 return Err(MongrelError::InvalidArgument(format!(
                     "sorted run contains duplicate column {}",
                     column.column_id
                 )));
             }
-            let rows = column
-                .page_stats
-                .iter()
-                .map(|stat| stat.row_count)
-                .collect::<Vec<_>>();
-            if rows != expected_rows {
+            if column.page_stats.len() != expected_rows.len()
+                || column
+                    .page_stats
+                    .iter()
+                    .zip(&expected_rows)
+                    .any(|(stat, &expected)| stat.row_count != expected)
+            {
                 return Err(MongrelError::InvalidArgument(
                     "sorted run columns have inconsistent page row counts".into(),
                 ));
@@ -2451,50 +2488,11 @@ impl RunReader {
                     "sorted run column type or encoding is invalid".into(),
                 ));
             }
-            for (page, stat) in column.page_stats.iter().enumerate() {
-                let bytes = self.read_page(column.column_id, page)?;
-                if bytes.len() != stat.uncompressed_len as usize {
-                    return Err(MongrelError::InvalidArgument(
-                        "sorted run page length differs from its metadata".into(),
-                    ));
-                }
-                let native =
-                    match columnar::decode_page_native(ty.clone(), &bytes, stat.row_count as usize)
-                    {
-                        Ok(native) => native,
-                        Err(MongrelError::InvalidArgument(message))
-                            if message.starts_with("decode_page_native: unsupported ty") =>
-                        {
-                            let values =
-                                columnar::decode_page(ty.clone(), &bytes, stat.row_count as usize)?;
-                            columnar::values_to_native(ty.clone(), &values)
-                        }
-                        Err(error) => return Err(error),
-                    };
-                let (first_row_id, last_row_id) =
-                    row_bounds.get(page).copied().ok_or_else(|| {
-                        MongrelError::InvalidArgument(
-                            "sorted run column has more pages than its row-id column".into(),
-                        )
-                    })?;
-                let expected =
-                    columnar::page_stat_for(ty.clone(), &native, first_row_id, last_row_id);
-                if stat.first_row_id != expected.first_row_id
-                    || stat.last_row_id != expected.last_row_id
-                    || stat.null_count != expected.null_count
-                    || stat.min != expected.min
-                    || stat.max != expected.max
-                {
-                    return Err(MongrelError::InvalidArgument(
-                        "sorted run page statistics differ from decoded values".into(),
-                    ));
-                }
-            }
         }
         if !columns.contains(&SYS_ROW_ID)
             || !columns.contains(&SYS_EPOCH)
             || !columns.contains(&SYS_DELETED)
-            || expected_rows.into_iter().map(u64::from).sum::<u64>() != self.header.row_count
+            || expected_rows.iter().map(|&r| u64::from(r)).sum::<u64>() != self.header.row_count
         {
             return Err(MongrelError::InvalidArgument(
                 "sorted run system columns or row count are invalid".into(),
@@ -2511,55 +2509,340 @@ impl RunReader {
                 "sorted run is missing a column from its declared schema".into(),
             ));
         }
-
-        // Page encodings and statistics are not enough to establish semantic
-        // validity.  Reconstruct every materialized row and apply the schema's
-        // row-level rules before the run can participate in recovery.
-        for row_index in 0..usize::try_from(self.header.row_count).map_err(|_| {
+        let _ = usize::try_from(self.header.row_count).map_err(|_| {
             MongrelError::InvalidArgument("sorted run row count exceeds this platform".into())
-        })? {
-            let epoch = match self.column(SYS_EPOCH)?.get(row_index) {
-                Some(Value::Int64(value)) if *value >= 0 => *value as u64,
-                _ => {
-                    return Err(MongrelError::InvalidArgument(
-                        "sorted run contains an invalid commit epoch".into(),
-                    ))
-                }
-            };
-            if epoch > self.header.epoch_created || (self.header.is_uniform_epoch() && epoch != 0) {
+        })?;
+
+        // 3. Single-pass decode & validation of SYS_DELETED so user columns can
+        //    skip tombstoned rows directly during their own single decode pass.
+        let deleted_header = self.find_header(SYS_DELETED)?.clone();
+        let mut deleted_pages: Vec<Vec<u8>> = Vec::with_capacity(deleted_header.page_stats.len());
+        let mut has_live_rows = false;
+        for (page, stat) in deleted_header.page_stats.iter().enumerate() {
+            let bytes = self.read_page(SYS_DELETED, page)?;
+            if bytes.len() != stat.uncompressed_len as usize {
                 return Err(MongrelError::InvalidArgument(
-                    "sorted run commit epoch exceeds its creation epoch".into(),
+                    "sorted run page length differs from its metadata".into(),
                 ));
             }
-            let deleted = match self.column(SYS_DELETED)?.get(row_index) {
-                Some(Value::Bool(value)) => *value,
-                _ => {
-                    return Err(MongrelError::InvalidArgument(
-                        "sorted run contains an invalid tombstone marker".into(),
-                    ))
-                }
+            let native =
+                columnar::decode_page_native(TypeId::Bool, &bytes, stat.row_count as usize)?;
+            let (first_row_id, last_row_id) = row_bounds.get(page).copied().ok_or_else(|| {
+                MongrelError::InvalidArgument(
+                    "sorted run column has more pages than its row-id column".into(),
+                )
+            })?;
+            let expected =
+                columnar::page_stat_for(TypeId::Bool, &native, first_row_id, last_row_id);
+            if stat.first_row_id != expected.first_row_id
+                || stat.last_row_id != expected.last_row_id
+                || stat.null_count != expected.null_count
+                || stat.min != expected.min
+                || stat.max != expected.max
+            {
+                return Err(MongrelError::InvalidArgument(
+                    "sorted run page statistics differ from decoded values".into(),
+                ));
+            }
+            if expected.null_count != 0 {
+                return Err(MongrelError::InvalidArgument(
+                    "sorted run contains an invalid tombstone marker".into(),
+                ));
+            }
+            let columnar::NativeColumn::Bool { data, .. } = native else {
+                return Err(MongrelError::InvalidArgument(
+                    "sorted run contains an invalid tombstone marker".into(),
+                ));
             };
-            let mut values = Vec::with_capacity(self.schema.columns.len());
-            for column in self.schema.columns.clone() {
-                let value = if columns.contains(&column.id) {
-                    self.column(column.id)?
-                        .get(row_index)
-                        .cloned()
-                        .unwrap_or(Value::Null)
-                } else {
-                    Value::Null
-                };
-                values.push((column.id, value));
+            if data.contains(&0) {
+                has_live_rows = true;
             }
-            if !deleted {
-                self.schema
-                    .validate_persisted_values(&values)
-                    .map_err(|error| {
-                        MongrelError::InvalidArgument(format!(
-                            "sorted run row violates its schema: {error}"
-                        ))
+            deleted_pages.push(data);
+        }
+
+        // 4. Single-pass decode & validation of SYS_EPOCH.
+        let epoch_header = self.find_header(SYS_EPOCH)?.clone();
+        for (page, stat) in epoch_header.page_stats.iter().enumerate() {
+            let bytes = self.read_page(SYS_EPOCH, page)?;
+            if bytes.len() != stat.uncompressed_len as usize {
+                return Err(MongrelError::InvalidArgument(
+                    "sorted run page length differs from its metadata".into(),
+                ));
+            }
+            let native =
+                columnar::decode_page_native(TypeId::Int64, &bytes, stat.row_count as usize)?;
+            let (first_row_id, last_row_id) = row_bounds.get(page).copied().ok_or_else(|| {
+                MongrelError::InvalidArgument(
+                    "sorted run column has more pages than its row-id column".into(),
+                )
+            })?;
+            let expected =
+                columnar::page_stat_for(TypeId::Int64, &native, first_row_id, last_row_id);
+            if stat.first_row_id != expected.first_row_id
+                || stat.last_row_id != expected.last_row_id
+                || stat.null_count != expected.null_count
+                || stat.min != expected.min
+                || stat.max != expected.max
+            {
+                return Err(MongrelError::InvalidArgument(
+                    "sorted run page statistics differ from decoded values".into(),
+                ));
+            }
+            if expected.null_count != 0 {
+                return Err(MongrelError::InvalidArgument(
+                    "sorted run contains an invalid commit epoch".into(),
+                ));
+            }
+            let columnar::NativeColumn::Int64 { data, .. } = native else {
+                return Err(MongrelError::InvalidArgument(
+                    "sorted run contains an invalid commit epoch".into(),
+                ));
+            };
+            let is_uniform = self.header.is_uniform_epoch();
+            let epoch_created = self.header.epoch_created;
+            for &value in &data {
+                if value < 0 {
+                    return Err(MongrelError::InvalidArgument(
+                        "sorted run contains an invalid commit epoch".into(),
+                    ));
+                }
+                let epoch = value as u64;
+                if epoch > epoch_created || (is_uniform && epoch != 0) {
+                    return Err(MongrelError::InvalidArgument(
+                        "sorted run commit epoch exceeds its creation epoch".into(),
+                    ));
+                }
+            }
+        }
+
+        // 5. Single-pass page decode, stat verification, and column-level
+        //    semantic validation for every remaining column (zero duplicate
+        //    page decodes, zero per-row schema cloning, zero Value cloning).
+        let schema = self.schema.clone();
+        for column in &dir_snapshot {
+            if matches!(column.column_id, SYS_ROW_ID | SYS_DELETED | SYS_EPOCH) {
+                continue;
+            }
+            let ty = self.resolve_type(column.column_id);
+            let col_def = schema
+                .columns
+                .iter()
+                .find(|item| item.id == column.column_id);
+            let representation = col_def.and_then(|c| schema.representation_index_kind(c.id));
+            let mut default_validated = false;
+            for (page, stat) in column.page_stats.iter().enumerate() {
+                let bytes = self.read_page(column.column_id, page)?;
+                if bytes.len() != stat.uncompressed_len as usize {
+                    return Err(MongrelError::InvalidArgument(
+                        "sorted run page length differs from its metadata".into(),
+                    ));
+                }
+                let (first_row_id, last_row_id) =
+                    row_bounds.get(page).copied().ok_or_else(|| {
+                        MongrelError::InvalidArgument(
+                            "sorted run column has more pages than its row-id column".into(),
+                        )
                     })?;
+                let deleted = &deleted_pages[page];
+                let is_native_ty = matches!(
+                    ty,
+                    TypeId::Int64
+                        | TypeId::TimestampNanos
+                        | TypeId::Date64
+                        | TypeId::Time64
+                        | TypeId::Float64
+                        | TypeId::Bool
+                        | TypeId::Bytes
+                        | TypeId::Json
+                        | TypeId::Enum { .. }
+                );
+                if is_native_ty {
+                    let native =
+                        columnar::decode_page_native(ty.clone(), &bytes, stat.row_count as usize)?;
+                    let expected =
+                        columnar::page_stat_for(ty.clone(), &native, first_row_id, last_row_id);
+                    if stat.first_row_id != expected.first_row_id
+                        || stat.last_row_id != expected.last_row_id
+                        || stat.null_count != expected.null_count
+                        || stat.min != expected.min
+                        || stat.max != expected.max
+                    {
+                        return Err(MongrelError::InvalidArgument(
+                            "sorted run page statistics differ from decoded values".into(),
+                        ));
+                    }
+                    if let Some(cdef) = col_def {
+                        Self::validate_native_column_page(
+                            &schema,
+                            cdef,
+                            representation,
+                            &native,
+                            expected.null_count,
+                            deleted,
+                            &mut default_validated,
+                        )?;
+                    }
+                } else {
+                    let values =
+                        columnar::decode_page(ty.clone(), &bytes, stat.row_count as usize)?;
+                    let native = columnar::values_to_native(ty.clone(), &values);
+                    let expected =
+                        columnar::page_stat_for(ty.clone(), &native, first_row_id, last_row_id);
+                    if stat.first_row_id != expected.first_row_id
+                        || stat.last_row_id != expected.last_row_id
+                        || stat.null_count != expected.null_count
+                        || stat.min != expected.min
+                        || stat.max != expected.max
+                    {
+                        return Err(MongrelError::InvalidArgument(
+                            "sorted run page statistics differ from decoded values".into(),
+                        ));
+                    }
+                    if let Some(cdef) = col_def {
+                        for (row_idx, value) in values.iter().enumerate() {
+                            if deleted.get(row_idx).copied().unwrap_or(1) != 0 {
+                                continue;
+                            }
+                            schema
+                                .validate_single_cell(cdef, representation, value)
+                                .map_err(|error| {
+                                    MongrelError::InvalidArgument(format!(
+                                        "sorted run row violates its schema: {error}"
+                                    ))
+                                })?;
+                        }
+                    }
+                }
             }
+        }
+
+        // 6. Schema-evolved columns absent from older runs: validate once if
+        //    the run contains any live (non-deleted) rows.
+        if has_live_rows {
+            for cdef in &schema.columns {
+                if !columns.contains(&cdef.id) {
+                    schema
+                        .validate_persisted_default_for(cdef)
+                        .map_err(|error| {
+                            MongrelError::InvalidArgument(format!(
+                                "sorted run row violates its schema: {error}"
+                            ))
+                        })?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn validate_native_column_page(
+        schema: &Schema,
+        column: &crate::schema::ColumnDef,
+        representation: Option<crate::schema::IndexKind>,
+        native: &columnar::NativeColumn,
+        page_null_count: u64,
+        deleted: &[u8],
+        default_validated: &mut bool,
+    ) -> Result<()> {
+        let nullable = column.flags.contains(crate::schema::ColumnFlags::NULLABLE);
+        let auto_inc = column
+            .flags
+            .contains(crate::schema::ColumnFlags::AUTO_INCREMENT);
+        let validity = native.validity();
+        let row_count = native.len();
+
+        // 1. NOT NULL / persisted default check on live rows.
+        //    Fast path: when page_null_count == 0, every row on the page is non-null.
+        if page_null_count > 0 && !nullable && !auto_inc {
+            for (row_idx, &is_deleted) in deleted.iter().enumerate().take(row_count) {
+                if is_deleted == 0 && !columnar::validity_bit(validity, row_idx) {
+                    if !*default_validated {
+                        schema
+                            .validate_persisted_default_for(column)
+                            .map_err(|error| {
+                                MongrelError::InvalidArgument(format!(
+                                    "sorted run row violates its schema: {error}"
+                                ))
+                            })?;
+                        *default_validated = true;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 2. Column-level representation & Enum checks on live non-null values.
+        match native {
+            columnar::NativeColumn::Bytes {
+                offsets,
+                values,
+                validity,
+            } => {
+                let check_enum = match &column.ty {
+                    TypeId::Enum { variants } => Some(variants),
+                    _ => None,
+                };
+                let check_sparse = matches!(representation, Some(crate::schema::IndexKind::Sparse));
+                let check_minhash =
+                    matches!(representation, Some(crate::schema::IndexKind::MinHash));
+                if check_enum.is_some() || check_sparse || check_minhash {
+                    for (row_idx, &is_deleted) in deleted.iter().enumerate().take(row_count) {
+                        if is_deleted != 0 || !columnar::validity_bit(validity, row_idx) {
+                            continue;
+                        }
+                        let lo = offsets[row_idx] as usize;
+                        let hi = offsets[row_idx + 1] as usize;
+                        let slice = &values[lo..hi];
+                        if let Some(variants) = check_enum {
+                            if !variants.iter().any(|v| v.as_bytes() == slice) {
+                                return Err(MongrelError::InvalidArgument(format!(
+                                    "sorted run row violates its schema: column '{}' ({}) enum value {:?} is not one of {:?}",
+                                    column.name,
+                                    column.id,
+                                    String::from_utf8_lossy(slice),
+                                    variants
+                                )));
+                            }
+                        }
+                        if check_sparse {
+                            Schema::validate_sparse_bytes_slice(column, slice).map_err(
+                                |error| {
+                                    MongrelError::InvalidArgument(format!(
+                                        "sorted run row violates its schema: {error}"
+                                    ))
+                                },
+                            )?;
+                        }
+                        if check_minhash {
+                            Schema::validate_minhash_bytes_slice(column, slice).map_err(
+                                |error| {
+                                    MongrelError::InvalidArgument(format!(
+                                        "sorted run row violates its schema: {error}"
+                                    ))
+                                },
+                            )?;
+                        }
+                    }
+                }
+            }
+            _ if matches!(
+                representation,
+                Some(
+                    crate::schema::IndexKind::Sparse
+                        | crate::schema::IndexKind::MinHash
+                        | crate::schema::IndexKind::FmIndex
+                )
+            ) =>
+            {
+                for (row_idx, &is_deleted) in deleted.iter().enumerate().take(row_count) {
+                    if is_deleted == 0 && columnar::validity_bit(validity, row_idx) {
+                        return Err(MongrelError::InvalidArgument(format!(
+                            "sorted run row violates its schema: column '{}' requires bytes or NULL",
+                            column.name
+                        )));
+                    }
+                }
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -3083,11 +3366,6 @@ impl RunReader {
             return Ok(None);
         };
         let page_rows = self.find_header(SYS_ROW_ID)?.page_stats[seq].row_count as usize;
-        let page_start: usize = self.find_header(SYS_ROW_ID)?.page_stats[..seq]
-            .iter()
-            .map(|s| s.row_count as usize)
-            .sum();
-        let global_index = page_start + local_index;
         let native_at = |slf: &mut Self, cid: u16| -> Result<Option<Value>> {
             if !slf.dir.iter().any(|h| h.column_id == cid) {
                 return Ok(None);
@@ -3095,22 +3373,9 @@ impl RunReader {
             let ty = slf.resolve_type(cid);
             if !matches!(
                 ty,
-                TypeId::Bool
-                    | TypeId::Int8
-                    | TypeId::Int16
-                    | TypeId::Int32
-                    | TypeId::Int64
-                    | TypeId::UInt8
-                    | TypeId::UInt16
-                    | TypeId::UInt32
-                    | TypeId::UInt64
-                    | TypeId::Float32
-                    | TypeId::Float64
-                    | TypeId::TimestampNanos
-                    | TypeId::Date32
-                    | TypeId::Bytes
+                TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
             ) {
-                return Ok(slf.column(cid)?.get(global_index).cloned());
+                return slf.decode_non_native_in_page(ty, cid, seq, page_rows, local_index);
             }
             Ok(slf
                 .decode_page_native_cached(ty, cid, seq, page_rows)?
@@ -3137,11 +3402,6 @@ impl RunReader {
             return Ok(None);
         };
         let page_rows = self.find_header(SYS_ROW_ID)?.page_stats[seq].row_count as usize;
-        let page_start: usize = self.find_header(SYS_ROW_ID)?.page_stats[..seq]
-            .iter()
-            .map(|s| s.row_count as usize)
-            .sum();
-        let global_index = page_start + local_index;
         let native_at = |slf: &mut Self, cid: u16| -> Result<Option<Value>> {
             if !slf.dir.iter().any(|h| h.column_id == cid) {
                 return Ok(None);
@@ -3149,22 +3409,9 @@ impl RunReader {
             let ty = slf.resolve_type(cid);
             if !matches!(
                 ty,
-                TypeId::Bool
-                    | TypeId::Int8
-                    | TypeId::Int16
-                    | TypeId::Int32
-                    | TypeId::Int64
-                    | TypeId::UInt8
-                    | TypeId::UInt16
-                    | TypeId::UInt32
-                    | TypeId::UInt64
-                    | TypeId::Float32
-                    | TypeId::Float64
-                    | TypeId::TimestampNanos
-                    | TypeId::Date32
-                    | TypeId::Bytes
+                TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
             ) {
-                return Ok(slf.column(cid)?.get(global_index).cloned());
+                return slf.decode_non_native_in_page(ty, cid, seq, page_rows, local_index);
             }
             Ok(slf
                 .decode_page_native_cached(ty, cid, seq, page_rows)?
@@ -3249,6 +3496,46 @@ impl RunReader {
         }))
     }
 
+    fn decode_non_native_in_page(
+        &mut self,
+        ty: TypeId,
+        column_id: u16,
+        seq: usize,
+        page_rows: usize,
+        local_index: usize,
+    ) -> Result<Option<Value>> {
+        if let TypeId::Embedding { dim } = ty {
+            if let Some(raw) = self.raw_embedding_pages.get(&(column_id, seq)) {
+                return Ok(columnar::decode_embedding_from_raw(
+                    raw,
+                    page_rows,
+                    dim,
+                    local_index,
+                ));
+            }
+            let page = self.read_page(column_id, seq)?;
+            if let Some(raw) = columnar::decompress_plain_embedding_page(dim, &page, page_rows)? {
+                const MAX_CACHED_RAW_EMBEDDING_PAGES: usize = 8;
+                let val = columnar::decode_embedding_from_raw(&raw, page_rows, dim, local_index);
+                if self.raw_embedding_pages.len() >= MAX_CACHED_RAW_EMBEDDING_PAGES {
+                    if let Some(evict_key) = self.raw_embedding_order.pop_front() {
+                        self.raw_embedding_pages.remove(&evict_key);
+                    }
+                }
+                self.raw_embedding_order.push_back((column_id, seq));
+                self.raw_embedding_pages.insert((column_id, seq), raw);
+                return Ok(val);
+            }
+            return Ok(columnar::decode_page(ty, &page, page_rows)?
+                .into_iter()
+                .nth(local_index));
+        }
+        let page = self.read_page(column_id, seq)?;
+        Ok(columnar::decode_page(ty, &page, page_rows)?
+            .into_iter()
+            .nth(local_index))
+    }
+
     /// Build a `Row` from page `seq`'s data at `local_index`, decoding only
     /// that one page per column instead of [`Self::materialize`]'s whole-column
     /// `Vec<Value>` decode — used by [`Self::get_version`], which already knows
@@ -3259,11 +3546,6 @@ impl RunReader {
     /// never wrong, only sometimes not faster.
     fn materialize_in_page(&mut self, seq: usize, local_index: usize) -> Result<Row> {
         let page_rows = self.find_header(SYS_ROW_ID)?.page_stats[seq].row_count as usize;
-        let page_start: usize = self.find_header(SYS_ROW_ID)?.page_stats[..seq]
-            .iter()
-            .map(|s| s.row_count as usize)
-            .sum();
-        let global_index = page_start + local_index;
         let native_at = |slf: &mut Self, column_id: u16| -> Result<Option<Value>> {
             // Absent column (schema evolution: added after this run was
             // written) reads as null, matching `materialize`'s own guard.
@@ -3273,24 +3555,12 @@ impl RunReader {
             let ty = slf.resolve_type(column_id);
             if !matches!(
                 ty,
-                TypeId::Bool
-                    | TypeId::Int8
-                    | TypeId::Int16
-                    | TypeId::Int32
-                    | TypeId::Int64
-                    | TypeId::UInt8
-                    | TypeId::UInt16
-                    | TypeId::UInt32
-                    | TypeId::UInt64
-                    | TypeId::Float32
-                    | TypeId::Float64
-                    | TypeId::TimestampNanos
-                    | TypeId::Date32
-                    | TypeId::Bytes
+                TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
             ) {
-                // Not a NativeColumn-representable scalar (e.g. Embedding) —
-                // fall back to the always-correct whole-column decode.
-                return Ok(slf.column(column_id)?.get(global_index).cloned());
+                // Not a 1:1 NativeColumn scalar (e.g. Embedding, Decimal128,
+                // Uuid, Json, Enum) — decode only page `seq` (and only row
+                // `local_index` for plain Embedding pages).
+                return slf.decode_non_native_in_page(ty, column_id, seq, page_rows, local_index);
             }
             Ok(slf
                 .decode_page_native_cached(ty, column_id, seq, page_rows)?
@@ -3445,7 +3715,7 @@ impl RunReader {
             }
             best.entry(rid)
                 .and_modify(|(be, bts, bi)| {
-                    if Snapshot::version_is_newer(Epoch(e), commit_ts, Epoch(*be), *bts) {
+                    if crate::epoch::version_supersedes(Epoch(e), commit_ts, Epoch(*be), *bts) {
                         *be = e;
                         *bts = commit_ts;
                         *bi = i;
@@ -3919,7 +4189,7 @@ impl RunReader {
             }
             best.entry(rid)
                 .and_modify(|(be, bts, bi)| {
-                    if Snapshot::version_is_newer(Epoch(e), commit_ts, Epoch(*be), *bts) {
+                    if crate::epoch::version_supersedes(Epoch(e), commit_ts, Epoch(*be), *bts) {
                         *be = e;
                         *bts = commit_ts;
                         *bi = i;
@@ -4212,7 +4482,7 @@ impl RunReader {
                     .and_then(|col| decode_commit_ts_value(col.value_at(j).as_ref()));
                 if snapshot.observes_row(Epoch(e), commit_ts)
                     && (best.is_none_or(|cur| {
-                        Snapshot::version_is_newer(
+                        crate::epoch::version_supersedes(
                             Epoch(e),
                             commit_ts,
                             Epoch(epochs[cur] as u64),
@@ -4322,7 +4592,7 @@ impl RunReader {
                 if snapshot.observes_row(Epoch(e), commit_ts) {
                     let candidate = j;
                     let is_newer = best.is_none_or(|cur| {
-                        Snapshot::version_is_newer(
+                        crate::epoch::version_supersedes(
                             Epoch(e),
                             commit_ts,
                             Epoch(epochs[cur] as u64),
@@ -4508,16 +4778,71 @@ impl RunReader {
         } else {
             None
         };
-        let mut user: HashMap<u16, columnar::NativeColumn> = HashMap::new();
-        let present: Vec<u16> = self
+        enum BatchColumn {
+            Native(columnar::NativeColumn),
+            Gathered(Vec<Value>),
+        }
+        let mut user: HashMap<u16, BatchColumn> = HashMap::new();
+        let present: Vec<(u16, TypeId)> = self
             .schema
             .columns
             .iter()
-            .map(|c| c.id)
-            .filter(|id| self.dir.iter().any(|h| h.column_id == *id))
+            .filter(|c| self.dir.iter().any(|h| h.column_id == c.id))
+            .map(|c| (c.id, c.ty.clone()))
             .collect();
-        for id in present {
-            user.insert(id, self.column_native(id)?);
+        for (id, ty) in present {
+            if matches!(
+                ty,
+                TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
+            ) {
+                user.insert(id, BatchColumn::Native(self.column_native(id)?));
+            } else {
+                // Decode only the pages touched by `indices` for non-native
+                // columns (e.g. Embedding, Decimal128, Uuid, Json, Enum).
+                let page_rows: Vec<usize> = self
+                    .find_header(id)?
+                    .page_stats
+                    .iter()
+                    .map(|s| s.row_count as usize)
+                    .collect();
+                let mut page_starts = Vec::with_capacity(page_rows.len());
+                let mut offset = 0usize;
+                for &pr in &page_rows {
+                    page_starts.push(offset);
+                    offset += pr;
+                }
+                let mut decoded_pages: HashMap<usize, Vec<Value>> = HashMap::new();
+                let mut gathered = Vec::with_capacity(indices.len());
+                for &idx in indices {
+                    let seq = page_starts.partition_point(|&s| s <= idx).saturating_sub(1);
+                    if let Some(&pr) = page_rows.get(seq) {
+                        let local = idx - page_starts[seq];
+                        if let TypeId::Embedding { .. } = ty {
+                            let val = self
+                                .decode_non_native_in_page(ty.clone(), id, seq, pr, local)?
+                                .unwrap_or(Value::Null);
+                            gathered.push(val);
+                            continue;
+                        }
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            decoded_pages.entry(seq)
+                        {
+                            let page = self.read_page(id, seq)?;
+                            let vals = columnar::decode_page(ty.clone(), &page, pr)?;
+                            e.insert(vals);
+                        }
+                        let val = decoded_pages
+                            .get(&seq)
+                            .and_then(|vals| vals.get(local))
+                            .cloned()
+                            .unwrap_or(Value::Null);
+                        gathered.push(val);
+                    } else {
+                        gathered.push(Value::Null);
+                    }
+                }
+                user.insert(id, BatchColumn::Gathered(gathered));
+            }
         }
         let i64_at = |col: &columnar::NativeColumn, i: usize| -> i64 {
             match col {
@@ -4534,7 +4859,7 @@ impl RunReader {
             }
         };
         let mut rows = Vec::with_capacity(indices.len());
-        for &idx in indices {
+        for (pos, &idx) in indices.iter().enumerate() {
             let row_id = RowId(i64_at(&rid_col, idx) as u64);
             let epoch = Epoch(i64_at(&epoch_col, idx) as u64);
             let deleted = bool_at_native(&del_col, idx);
@@ -4543,8 +4868,11 @@ impl RunReader {
                 .and_then(|col| decode_commit_ts_value(col.value_at(idx).as_ref()));
             let mut columns = HashMap::with_capacity(self.schema.columns.len());
             for cdef in self.schema.columns.iter() {
-                let val = match user.get(&cdef.id) {
-                    Some(col) => col.value_at(idx).unwrap_or(Value::Null),
+                let val = match user.get_mut(&cdef.id) {
+                    Some(BatchColumn::Native(col)) => col.value_at(idx).unwrap_or(Value::Null),
+                    Some(BatchColumn::Gathered(vals)) => {
+                        std::mem::replace(&mut vals[pos], Value::Null)
+                    }
                     None => Value::Null,
                 };
                 columns.insert(cdef.id, val);

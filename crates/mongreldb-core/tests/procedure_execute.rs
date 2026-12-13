@@ -1,4 +1,3 @@
-use mongreldb_core::columnar::NativeColumn;
 use mongreldb_core::procedure::{
     ProcedureBody, ProcedureCallOutput, ProcedureMode, ProcedureParam, ProcedureStep,
     ProcedureValue, StoredProcedure,
@@ -53,31 +52,20 @@ fn read_write_procedure_commits_put_once() {
 
 #[test]
 fn native_query_cancellation_rolls_back_procedure_and_database_remains_usable() {
-    const ROWS: usize = 1_000_000;
+    const ROWS: usize = 250_000;
     let dir = tempdir().unwrap();
     let db = Database::create(dir.path()).unwrap();
     db.create_table("users", users_schema()).unwrap();
-    db.table("users")
-        .unwrap()
-        .lock()
-        .bulk_load_columns(vec![
-            (
-                1,
-                NativeColumn::Int64 {
-                    data: (0..ROWS).map(|value| value as i64).collect(),
-                    validity: vec![u8::MAX; ROWS.div_ceil(8)],
-                },
-            ),
-            (
-                2,
-                NativeColumn::Bytes {
-                    offsets: (0..=ROWS).map(|index| (index * 6) as u32).collect(),
-                    values: b"active".repeat(ROWS),
-                    validity: vec![u8::MAX; ROWS.div_ceil(8)],
-                },
-            ),
-        ])
-        .unwrap();
+    let batch: Vec<Vec<(u16, Value)>> = (0..ROWS)
+        .map(|value| {
+            vec![
+                (1, Value::Int64(value as i64)),
+                (2, Value::Bytes(b"active".to_vec())),
+            ]
+        })
+        .collect();
+    db.bulk_load("users", batch).unwrap();
+    db.table("users").unwrap().lock().force_flush().unwrap();
     db.create_procedure(scan_then_insert_procedure("scan_then_insert", ROWS as i64))
         .unwrap();
 

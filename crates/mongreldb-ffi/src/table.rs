@@ -268,11 +268,26 @@ pub unsafe fn cell_inputs_to_pairs(
     cells: &mongreldb_cell_input_array,
 ) -> Result<Vec<(u16, Value)>, ErrorCode> {
     if cells.data.is_null() {
+        if cells.len > 0 {
+            return Err(set_error_msg(
+                ErrorCode::InvalidArgument,
+                "cells.data is null",
+            ));
+        }
         return Ok(Vec::new());
     }
     let slice = std::slice::from_raw_parts(cells.data, cells.len);
     let mut out = Vec::with_capacity(slice.len());
-    for ci in slice {
+    for (idx, ci) in slice.iter().enumerate() {
+        if slice[..idx]
+            .iter()
+            .any(|prev| prev.column_id == ci.column_id)
+        {
+            return Err(set_error_msg(
+                ErrorCode::InvalidArgument,
+                format!("duplicate column id {} in row", ci.column_id),
+            ));
+        }
         let ty = schema
             .columns
             .iter()
@@ -362,7 +377,14 @@ pub unsafe extern "C" fn mongreldb_table_put_batch(
         Ok(h) => h,
         Err(e) => return set_error(&e).as_return(),
     };
-    let schema = handle.lock().schema().clone();
+    let (table_id, schema_id, schema) = {
+        let guard = handle.lock();
+        (
+            guard.table_id(),
+            guard.schema().schema_id,
+            guard.schema().clone(),
+        )
+    };
     let row_slices = std::slice::from_raw_parts(rows.data, rows.len);
     let mut batch = Vec::with_capacity(row_slices.len());
     for cells in row_slices {
@@ -372,15 +394,151 @@ pub unsafe extern "C" fn mongreldb_table_put_batch(
         };
         batch.push(cols);
     }
-    // Route through Database::transaction for proper epoch management.
+    // Route through Database::transaction bound to the exact table generation
+    // used to decode the cells.
     let table_name = table.name.clone();
+    match table.db.transaction_for_current_principal(|tx| {
+        tx.put_batch_bound(&table_name, table_id, schema_id, batch)
+    }) {
+        Ok(_) => 0,
+        Err(e) => set_error(&e).as_return(),
+    }
+}
+
+/// Force-flush a table's memtable and mutable run to a durable `.sr` sorted
+/// run and checkpoint its secondary indexes after verifying DDL maintenance
+/// authorization. Returns 0 on success.
+///
+/// # Safety
+/// `t` must be a valid table handle.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_table_flush(t: mongreldb_table_t) -> i32 {
+    clear();
+    let Some(table) = as_table(t) else {
+        return ErrorCode::InvalidArgument.as_return();
+    };
+    match table.db.flush_table(&table.name) {
+        Ok(_) => 0,
+        Err(e) => set_error(&e).as_return(),
+    }
+}
+
+/// Authorized, coordinated bulk load into a table in a single durable
+/// transaction. Preserves authorization, column permissions, CHECK/FK/UNIQUE
+/// constraints, triggers, materialized views, RLS, WITHOUT ROWID clustering,
+/// and PITR/replication/CDC logging.
+///
+/// # Safety
+/// `t` must be valid; `rows` must point to a valid row-input array.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_table_bulk_load(
+    t: mongreldb_table_t,
+    rows: *const mongreldb_row_input_array,
+) -> i32 {
+    clear();
+    let Some(table) = as_table(t) else {
+        return ErrorCode::InvalidArgument.as_return();
+    };
+    if rows.is_null() {
+        return set_error_msg(ErrorCode::InvalidArgument, "rows is null").as_return();
+    }
+    let rows = &*rows;
+    if rows.len == 0 {
+        return match table.db.bulk_load(&table.name, Vec::new()) {
+            Ok(_) => 0,
+            Err(e) => set_error(&e).as_return(),
+        };
+    }
+    if rows.data.is_null() {
+        return set_error_msg(ErrorCode::InvalidArgument, "rows.data is null").as_return();
+    }
+    let handle = match table.db.table(&table.name) {
+        Ok(h) => h,
+        Err(e) => return set_error(&e).as_return(),
+    };
+    let (table_id, schema_id, schema) = {
+        let guard = handle.lock();
+        (
+            guard.table_id(),
+            guard.schema().schema_id,
+            guard.schema().clone(),
+        )
+    };
+    let row_slices = std::slice::from_raw_parts(rows.data, rows.len);
+    let mut batch = Vec::with_capacity(row_slices.len());
+    for cells in row_slices {
+        let cols = match cell_inputs_to_pairs(&schema, cells) {
+            Ok(p) => p,
+            Err(code) => return code.as_return(),
+        };
+        batch.push(cols);
+    }
     match table
         .db
-        .transaction_for_current_principal(|tx| tx.put_batch(&table_name, batch))
+        .bulk_load_bound(&table.name, table_id, schema_id, batch)
     {
         Ok(_) => 0,
         Err(e) => set_error(&e).as_return(),
     }
+}
+
+/// Encode UTF-8 text into bincode-serialized `Vec<(u32, f32)>` matching
+/// `SparseIndex`'s column representation:
+/// - lowercase alphanumeric + underscore tokenization,
+/// - FNV-1a 32-bit hashing (modulo `vocab_mod` when `vocab_mod > 0`),
+/// - TF saturation `tf / (tf + 1.2)`,
+/// - `1.6x` boost for tokens containing digits or underscores.
+///
+/// Ownership of `*out_buf` transfers to the caller; free with
+/// [`crate::database::mongreldb_free_bytes`]. Returns 0 on success.
+///
+/// # Safety
+/// `out_buf` and `out_len` must be valid non-null pointers. When `text_len > 0`,
+/// `text` must point to `text_len` readable bytes.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_sparse_encode_text_v1(
+    text: *const u8,
+    text_len: usize,
+    vocab_mod: u32,
+    out_buf: *mut *mut u8,
+    out_len: *mut usize,
+) -> i32 {
+    clear();
+    if !out_buf.is_null() {
+        *out_buf = std::ptr::null_mut();
+    }
+    if !out_len.is_null() {
+        *out_len = 0;
+    }
+    if out_buf.is_null() || out_len.is_null() {
+        return set_error_msg(
+            ErrorCode::InvalidArgument,
+            "out_buf and out_len must not be null",
+        )
+        .as_return();
+    }
+    if text_len > 0 && text.is_null() {
+        return set_error_msg(
+            ErrorCode::InvalidArgument,
+            "text must not be null when text_len > 0",
+        )
+        .as_return();
+    }
+    let slice = if text_len == 0 {
+        &[][..]
+    } else {
+        std::slice::from_raw_parts(text, text_len)
+    };
+    let encoded = mongreldb_core::encode_sparse_text_v1(slice, vocab_mod);
+    let len = encoded.len();
+    let ptr = if len == 0 {
+        std::ptr::null_mut()
+    } else {
+        Box::into_raw(encoded.into_boxed_slice()) as *mut u8
+    };
+    *out_buf = ptr;
+    *out_len = len;
+    0
 }
 
 // ── query ─────────────────────────────────────────────────────────────────

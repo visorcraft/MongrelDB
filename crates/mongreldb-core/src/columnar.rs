@@ -593,6 +593,70 @@ pub fn decode_page(ty: TypeId, page: &[u8], n: usize) -> Result<Vec<Value>> {
     }
 }
 
+/// Decompress a plain/Zstd/LZ4 `TypeId::Embedding { dim }` page into its raw
+/// `[validity_len][validity][f32 BE payload]` buffer when no generated-embedding
+/// trailer is present. Returns `Ok(None)` if a trailer is present (callers fall
+/// back to [`decode_page`]).
+pub fn decompress_plain_embedding_page(dim: u32, page: &[u8], n: usize) -> Result<Option<Vec<u8>>> {
+    if page.is_empty() {
+        return Err(MongrelError::InvalidArgument("empty page".into()));
+    }
+    let algo = page[0];
+    let base = algo & !ALGO_LE_FLAG;
+    let body = &page[1..];
+    let ty = TypeId::Embedding { dim };
+    let raw: Vec<u8> = match base {
+        ALGO_PLAIN => body.to_vec(),
+        ALGO_ZSTD_PLAIN => zstd_decompress(body, max_decompressed_bytes(ty, n, base))?,
+        ALGO_LZ4_PLAIN => lz4_decompress(body, max_decompressed_bytes(ty, n, base))?,
+        _ => return Ok(None),
+    };
+    if raw.len() < 4 {
+        return Err(MongrelError::InvalidArgument("page truncated".into()));
+    }
+    let vlen = u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let header_end = 4usize
+        .checked_add(vlen)
+        .ok_or_else(|| MongrelError::InvalidArgument("validity length overflow".into()))?;
+    if header_end > raw.len() {
+        return Err(MongrelError::InvalidArgument(
+            "validity bitmap truncated".into(),
+        ));
+    }
+    let expected_payload = n
+        .checked_mul(dim as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| MongrelError::InvalidArgument("embedding payload size overflow".into()))?;
+    if raw.len() - header_end != expected_payload {
+        return Ok(None);
+    }
+    Ok(Some(raw))
+}
+
+/// Decode a single `TypeId::Embedding { dim }` value at `index` directly from a
+/// buffer validated by [`decompress_plain_embedding_page`], avoiding full-page
+/// `Vec<Value>` allocation.
+pub fn decode_embedding_from_raw(raw: &[u8], n: usize, dim: u32, index: usize) -> Option<Value> {
+    if index >= n || raw.len() < 4 {
+        return None;
+    }
+    let vlen = u32::from_be_bytes(raw[0..4].try_into().ok()?) as usize;
+    let validity = raw.get(4..4 + vlen)?;
+    let valid = (validity.get(index / 8).copied().unwrap_or(0) & (1 << (index % 8))) != 0;
+    if !valid {
+        return Some(Value::Null);
+    }
+    let dim_usize = dim as usize;
+    let stride = dim_usize * 4;
+    let start = 4 + vlen + index * stride;
+    let slice = raw.get(start..start + stride)?;
+    let mut vec = Vec::with_capacity(dim_usize);
+    for chunk in slice.as_chunks::<4>().0 {
+        vec.push(f32::from_bits(u32::from_be_bytes(*chunk)));
+    }
+    Some(Value::Embedding(vec))
+}
+
 /// Shared Int64 delta-decode → `Value`s (used by `decode_page` for both the
 /// zstd and LZ4 delta algos; lets the Value read path read native-written runs).
 fn decode_int64_delta_values(raw: &[u8], ty: TypeId, n: usize, le: bool) -> Result<Vec<Value>> {
@@ -1887,18 +1951,45 @@ fn split_validity(raw: &[u8]) -> Result<(Vec<u8>, &[u8])> {
 /// shared by `ALGO_ZSTD_PLAIN` (post-decompress) and `ALGO_PLAIN` (raw) pages.
 fn decode_bytes_plain_payload(raw: &[u8], n: usize, le: bool) -> Result<NativeColumn> {
     let (validity, p) = split_validity(raw)?;
-    let table = (n + 1) * 8;
+    let table = n
+        .checked_add(1)
+        .and_then(|c| c.checked_mul(8))
+        .ok_or_else(|| MongrelError::InvalidArgument("bytes offset table overflow".into()))?;
     if p.len() < table {
         return Err(MongrelError::InvalidArgument(
             "bytes offsets truncated".into(),
         ));
     }
-    let offsets_be: Vec<u64> = if le {
+    let offsets_raw: Vec<u64> = if le {
         take_u64_le(p, n + 1)?
     } else {
         take_u64_be(p, n + 1)?
     };
-    let offsets: Vec<u32> = offsets_be.into_iter().map(|o| o as u32).collect();
+    let payload_len = p.len() - table;
+    let payload_len_u64 = payload_len as u64;
+    if offsets_raw.first().copied() != Some(0) {
+        return Err(MongrelError::InvalidArgument(
+            "bytes offsets must start at 0".into(),
+        ));
+    }
+    let mut offsets = Vec::with_capacity(offsets_raw.len());
+    let mut prev = 0u32;
+    for off in offsets_raw {
+        if off > payload_len_u64 {
+            return Err(MongrelError::InvalidArgument(
+                "bytes offset exceeds payload length".into(),
+            ));
+        }
+        let off_u32 = u32::try_from(off)
+            .map_err(|_| MongrelError::InvalidArgument("bytes offset exceeds u32 range".into()))?;
+        if off_u32 < prev {
+            return Err(MongrelError::InvalidArgument(
+                "bytes offsets are not monotonic".into(),
+            ));
+        }
+        prev = off_u32;
+        offsets.push(off_u32);
+    }
     let values = p[table..].to_vec();
     Ok(NativeColumn::Bytes {
         offsets,
@@ -2564,5 +2655,38 @@ mod native_tests {
                 _ => panic!(),
             }
         }
+    }
+
+    #[test]
+    fn malformed_bytes_plain_offsets_are_rejected() {
+        let make_plain_bytes_page = |offsets: &[u64], payload: &[u8]| -> Vec<u8> {
+            let n = offsets.len() - 1;
+            let vlen = n.div_ceil(8);
+            let mut raw = Vec::new();
+            raw.push(ALGO_PLAIN);
+            raw.extend_from_slice(&(vlen as u32).to_be_bytes());
+            raw.extend(vec![0xFFu8; vlen]);
+            for &o in offsets {
+                raw.extend_from_slice(&o.to_be_bytes());
+            }
+            raw.extend_from_slice(payload);
+            raw
+        };
+
+        // Non-zero initial offset.
+        let p_nonzero = make_plain_bytes_page(&[1, 2], b"ab");
+        assert!(decode_page_native(TypeId::Bytes, &p_nonzero, 1).is_err());
+
+        // Non-monotonic offsets.
+        let p_nonmono = make_plain_bytes_page(&[0, 3, 2], b"abc");
+        assert!(decode_page_native(TypeId::Bytes, &p_nonmono, 2).is_err());
+
+        // Offset exceeding payload length.
+        let p_oob = make_plain_bytes_page(&[0, 10], b"ab");
+        assert!(decode_page_native(TypeId::Bytes, &p_oob, 1).is_err());
+
+        // Offset exceeding u32::MAX (would silently wrap under `as u32`).
+        let p_u64 = make_plain_bytes_page(&[0, (u32::MAX as u64) + 2], b"ab");
+        assert!(decode_page_native(TypeId::Bytes, &p_u64, 1).is_err());
     }
 }

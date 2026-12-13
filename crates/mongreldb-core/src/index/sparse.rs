@@ -201,6 +201,155 @@ impl Default for SparseIndex {
     }
 }
 
+const FNV1A_32_OFFSET_BASIS: u32 = 0x811c_9dc5;
+const FNV1A_32_PRIME: u32 = 0x0100_0193;
+const SPARSE_TF_SATURATION_K: f32 = 1.2;
+const SPARSE_IDENT_DIGIT_BOOST: f32 = 1.6;
+
+#[inline]
+fn fnv1a_32_bytes(bytes: &[u8]) -> u32 {
+    let mut hash = FNV1A_32_OFFSET_BASIS;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(FNV1A_32_PRIME);
+    }
+    hash
+}
+
+/// Tokenize UTF-8 (or arbitrary) `text` into sparse `(term_id, weight)` pairs:
+/// - splits on any character that is not alphanumeric or `'_'`,
+/// - lowercases tokens,
+/// - hashes each token with FNV-1a 32-bit (modulo `vocab_mod` when `vocab_mod > 0`),
+/// - applies TF saturation `tf / (tf + 1.2)` per distinct token,
+/// - applies a `1.6x` boost for tokens containing digits or `'_'`,
+/// - sums colliding buckets and sorts deterministically by `term_id`.
+pub fn sparse_terms_from_text_v1(text: &[u8], vocab_mod: u32) -> Vec<(u32, f32)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+
+    // Fast path for pure ASCII text (zero UTF-8 decoding or per-token String allocs).
+    if text.is_ascii() {
+        // Track exact lowercased tokens via (fnv1a_32_hash, token_slice) or small
+        // Vec key? Collisions between distinct tokens within a single short chunk
+        // are astronomically rare, but to keep TF counting exact even under 32-bit
+        // collisions, accumulate counts keyed by lowercased bytes using a single
+        // reusable scratch buffer + HashMap<Vec<u8>, (u32, bool)>.
+        let mut counts: HashMap<Vec<u8>, (u32, bool)> = HashMap::new();
+        let mut scratch: Vec<u8> = Vec::with_capacity(32);
+        let mut has_boost = false;
+        let flush = |counts: &mut HashMap<Vec<u8>, (u32, bool)>,
+                     scratch: &mut Vec<u8>,
+                     has_boost: &mut bool| {
+            if scratch.is_empty() {
+                return;
+            }
+            if let Some((cnt, boost)) = counts.get_mut(scratch.as_slice()) {
+                *cnt = cnt.saturating_add(1);
+                *boost |= *has_boost;
+            } else {
+                counts.insert(scratch.clone(), (1, *has_boost));
+            }
+            scratch.clear();
+            *has_boost = false;
+        };
+        for &b in text {
+            if b.is_ascii_alphanumeric() || b == b'_' {
+                if b.is_ascii_digit() || b == b'_' {
+                    has_boost = true;
+                }
+                scratch.push(b.to_ascii_lowercase());
+            } else {
+                flush(&mut counts, &mut scratch, &mut has_boost);
+            }
+        }
+        flush(&mut counts, &mut scratch, &mut has_boost);
+        let mut sorted: Vec<(Vec<u8>, (u32, bool))> = counts.into_iter().collect();
+        sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut acc: HashMap<u32, f64> = HashMap::with_capacity(sorted.len());
+        for (tok, (cnt, boost)) in sorted {
+            let mut tid = fnv1a_32_bytes(&tok);
+            if vocab_mod != 0 {
+                tid %= vocab_mod;
+            }
+            let tf = cnt as f32;
+            let mut wt = tf / (tf + SPARSE_TF_SATURATION_K);
+            if boost {
+                wt *= SPARSE_IDENT_DIGIT_BOOST;
+            }
+            *acc.entry(tid).or_insert(0.0) += f64::from(wt);
+        }
+        let mut out: Vec<(u32, f32)> = acc.into_iter().map(|(tid, w)| (tid, w as f32)).collect();
+        out.sort_unstable_by_key(|&(tid, _)| tid);
+        return out;
+    }
+
+    let s = String::from_utf8_lossy(text);
+    let mut counts: HashMap<String, (u32, bool)> = HashMap::new();
+    let mut scratch = String::with_capacity(32);
+    let mut has_boost = false;
+    let flush_str =
+        |counts: &mut HashMap<String, (u32, bool)>, scratch: &mut String, has_boost: &mut bool| {
+            if scratch.is_empty() {
+                return;
+            }
+            if let Some((cnt, boost)) = counts.get_mut(scratch.as_str()) {
+                *cnt = cnt.saturating_add(1);
+                *boost |= *has_boost;
+            } else {
+                counts.insert(scratch.clone(), (1, *has_boost));
+            }
+            scratch.clear();
+            *has_boost = false;
+        };
+    for ch in s.chars() {
+        if ch.is_alphanumeric() || ch == '_' {
+            if ch.is_numeric() || ch == '_' {
+                has_boost = true;
+            }
+            for lc in ch.to_lowercase() {
+                scratch.push(lc);
+            }
+        } else {
+            flush_str(&mut counts, &mut scratch, &mut has_boost);
+        }
+    }
+    flush_str(&mut counts, &mut scratch, &mut has_boost);
+
+    let mut sorted: Vec<(String, (u32, bool))> = counts.into_iter().collect();
+    sorted.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+    let mut acc: HashMap<u32, f64> = HashMap::with_capacity(sorted.len());
+    for (tok, (cnt, boost)) in sorted {
+        let mut tid = fnv1a_32_bytes(tok.as_bytes());
+        if vocab_mod != 0 {
+            tid %= vocab_mod;
+        }
+        let tf = cnt as f32;
+        let mut wt = tf / (tf + SPARSE_TF_SATURATION_K);
+        if boost {
+            wt *= SPARSE_IDENT_DIGIT_BOOST;
+        }
+        *acc.entry(tid).or_insert(0.0) += f64::from(wt);
+    }
+    let mut out: Vec<(u32, f32)> = acc.into_iter().map(|(tid, w)| (tid, w as f32)).collect();
+    out.sort_unstable_by_key(|&(tid, _)| tid);
+    out
+}
+
+/// Encode `text` using [`sparse_terms_from_text_v1`] directly into exact
+/// bincode 1.x bytes for `Vec<(u32, f32)>`, matching `SparseIndex`'s column
+/// format.
+pub fn encode_sparse_text_v1(text: &[u8], vocab_mod: u32) -> Vec<u8> {
+    let terms = sparse_terms_from_text_v1(text, vocab_mod);
+    let mut out = Vec::with_capacity(8 + terms.len() * 8);
+    out.extend_from_slice(&(terms.len() as u64).to_le_bytes());
+    for (tid, wt) in terms {
+        out.extend_from_slice(&tid.to_le_bytes());
+        out.extend_from_slice(&wt.to_le_bytes());
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -246,5 +395,61 @@ mod tests {
             .candidate_row_ids(&[(1, 1.0)])
             .contains(&RowId(99)));
         assert!(writer.candidate_row_ids(&[(1, 1.0)]).contains(&RowId(99)));
+    }
+
+    #[test]
+    fn sparse_encode_text_v1_matches_bincode_and_weights() {
+        let encoded = encode_sparse_text_v1(b"Hello hello foo_bar v2!", 0);
+        let decoded: Vec<(u32, f32)> = bincode::deserialize(&encoded).unwrap();
+        assert_eq!(decoded.len(), 3);
+
+        let tid_hello = fnv1a_32_bytes(b"hello");
+        let tid_foo = fnv1a_32_bytes(b"foo_bar");
+        let tid_v2 = fnv1a_32_bytes(b"v2");
+
+        let by_tid: HashMap<u32, f32> = decoded.iter().copied().collect();
+        // "hello" appears twice -> 2 / (2 + 1.2)
+        assert!((by_tid[&tid_hello] - (2.0 / 3.2)).abs() < 1e-6);
+        // "foo_bar" has '_' -> 1 / (1 + 1.2) * 1.6
+        assert!((by_tid[&tid_foo] - (1.0 / 2.2 * 1.6)).abs() < 1e-6);
+        // "v2" has digit -> 1 / (1 + 1.2) * 1.6
+        assert!((by_tid[&tid_v2] - (1.0 / 2.2 * 1.6)).abs() < 1e-6);
+
+        // Modulo bucketing bounds every term id strictly below vocab_mod.
+        let modded: Vec<(u32, f32)> =
+            bincode::deserialize(&encode_sparse_text_v1(b"alpha beta gamma_1", 128)).unwrap();
+        assert!(modded
+            .iter()
+            .all(|&(tid, wt)| tid < 128 && wt.is_finite() && wt > 0.0));
+        assert!(modded.windows(2).all(|w| w[0].0 < w[1].0));
+
+        // Empty or punctuation-only input encodes cleanly as empty Vec.
+        let empty: Vec<(u32, f32)> =
+            bincode::deserialize(&encode_sparse_text_v1(b"--- !!!", 1024)).unwrap();
+        assert!(empty.is_empty());
+
+        // Feeds directly into SparseIndex search.
+        let mut idx = SparseIndex::new();
+        idx.insert(&decoded, RowId(7));
+        let q = sparse_terms_from_text_v1(b"foo_bar", 0);
+        let hits = idx.search(&q, 1);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].0, RowId(7));
+    }
+
+    #[test]
+    fn sparse_encode_text_v1_is_deterministic_under_hash_collisions() {
+        // Force every distinct token to collide into bucket 0 (`vocab_mod = 1`)
+        // and verify output is byte-identical across repeated runs.
+        let baseline = encode_sparse_text_v1(b"a b c c d_1 e_2 f3 g h i j", 1);
+        let terms: Vec<(u32, f32)> = bincode::deserialize(&baseline).unwrap();
+        assert_eq!(terms.len(), 1);
+        assert_eq!(terms[0].0, 0);
+        for _ in 0..64 {
+            assert_eq!(
+                encode_sparse_text_v1(b"a b c c d_1 e_2 f3 g h i j", 1),
+                baseline
+            );
+        }
     }
 }

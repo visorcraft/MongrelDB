@@ -16,7 +16,7 @@ use crate::error::{
     clear, copy_c_text, mongreldb_error_details_v1, set_error, set_error_msg,
     set_error_with_details, ErrorCode,
 };
-use crate::table::{cell_inputs_to_pairs, mongreldb_cell_input_array};
+use crate::table::{cell_inputs_to_pairs, mongreldb_cell_input_array, mongreldb_row_input_array};
 use crate::value::{c_to_value, ByteSlice};
 use mongreldb_core::query::Query;
 use mongreldb_core::schema::TypeId;
@@ -32,6 +32,12 @@ enum StagedOp {
     Put {
         table: String,
         cells: Vec<(u16, Value)>,
+    },
+    PutBatch {
+        table: String,
+        table_id: u64,
+        schema_id: u64,
+        rows: Vec<Vec<(u16, Value)>>,
     },
     Upsert {
         table: String,
@@ -187,6 +193,17 @@ fn table_schema(
     Ok(g.schema().clone())
 }
 
+/// Atomically capture `(table_id, schema_id, schema)` under one table lock so
+/// staged batch writes remain bound to the exact generation decoded from FFI.
+fn table_schema_and_identity(
+    db: &CoreDatabase,
+    table: &str,
+) -> Result<(u64, u64, mongreldb_core::schema::Schema), ErrorCode> {
+    let handle = db.table(table).map_err(|e| set_error(&e))?;
+    let g = handle.lock();
+    Ok((g.table_id(), g.schema().schema_id, g.schema().clone()))
+}
+
 // ── lifecycle ─────────────────────────────────────────────────────────────
 
 /// Begin a new cross-table transaction. Returns a handle or null on error.
@@ -286,6 +303,64 @@ pub unsafe extern "C" fn mongreldb_txn_put(
         StagedOp::Put {
             table: table_name,
             cells: cols,
+        },
+    )
+}
+
+/// Stage a whole batch of rows on `table` inside an open transaction so
+/// callers can commit thousands of rows with a single WAL fsync and minimal
+/// FFI crossings. Returns 0 on success.
+///
+/// # Safety
+/// `txn` must be valid; `table` must be a NUL-terminated UTF-8 C string;
+/// `rows` must point to a valid row-input array.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_txn_put_batch(
+    txn: mongreldb_transaction_t,
+    table: *const c_char,
+    rows: *const mongreldb_row_input_array,
+) -> i32 {
+    clear();
+    let Some(t) = as_txn(txn) else {
+        return ErrorCode::InvalidArgument.as_return();
+    };
+    if let Err(code) = ensure_active(t) {
+        return code;
+    }
+    if table.is_null() {
+        return set_error_msg(ErrorCode::InvalidArgument, "table is null").as_return();
+    }
+    if rows.is_null() {
+        return set_error_msg(ErrorCode::InvalidArgument, "rows is null").as_return();
+    }
+    let rows = &*rows;
+    let table_name = cstr_to_string(table, "table name");
+    let (table_id, schema_id, schema) = match table_schema_and_identity(&t.db, &table_name) {
+        Ok(s) => s,
+        Err(code) => return code.as_return(),
+    };
+    if rows.len == 0 {
+        return 0;
+    }
+    if rows.data.is_null() {
+        return set_error_msg(ErrorCode::InvalidArgument, "rows.data is null").as_return();
+    }
+    let row_slices = std::slice::from_raw_parts(rows.data, rows.len);
+    let mut batch = Vec::with_capacity(row_slices.len());
+    for cells in row_slices {
+        let cols = match cell_inputs_to_pairs(&schema, cells) {
+            Ok(p) => p,
+            Err(code) => return code.as_return(),
+        };
+        batch.push(cols);
+    }
+    stage_op(
+        t,
+        StagedOp::PutBatch {
+            table: table_name,
+            table_id,
+            schema_id,
+            rows: batch,
         },
     )
 }
@@ -504,6 +579,14 @@ fn apply_txn(db: &CoreDatabase, stage: &[StagedOp]) -> mongreldb_core::Result<Ep
             match op {
                 StagedOp::Put { table, cells } => {
                     tx.put_returning(table, cells.clone())?;
+                }
+                StagedOp::PutBatch {
+                    table,
+                    table_id,
+                    schema_id,
+                    rows,
+                } => {
+                    tx.put_batch_bound(table, *table_id, *schema_id, rows.clone())?;
                 }
                 StagedOp::Upsert {
                     table,

@@ -525,6 +525,9 @@ int32_t mongreldb_last_error_details_v1(
     mongreldb_error_details_v1 *out_details);
 void mongreldb_free_error_string(char *ptr);
 void mongreldb_free_string(char *ptr);
+/* Free a byte buffer allocated by FFI encoders (e.g. mongreldb_sparse_encode_text_v1).
+ * Safe to call with NULL or a zero-length pointer. */
+void mongreldb_free_bytes(uint8_t *ptr, size_t len);
 
 /** Runtime build identity JSON. Free with mongreldb_free_string(). */
 char *mongreldb_build_info(void);
@@ -553,6 +556,10 @@ int32_t mongreldb_database_close(mongreldb_database_t *db);
 void mongreldb_database_free(mongreldb_database_t *db);
 int32_t mongreldb_database_compact(mongreldb_database_t *db);
 int32_t mongreldb_database_compact_table(mongreldb_database_t *db, const char *name);
+int32_t mongreldb_database_checkpoint(mongreldb_database_t *db);
+int32_t mongreldb_database_gc(mongreldb_database_t *db);
+int32_t mongreldb_database_set_history_retention_epochs(
+    mongreldb_database_t *db, uint64_t epochs);
 int32_t mongreldb_database_table_names(
     mongreldb_database_t *db,
     char ***out_names, size_t *out_count);
@@ -808,8 +815,18 @@ int32_t mongreldb_table_put(
     uint64_t *out_row_id);
 int32_t mongreldb_table_put_batch(
     mongreldb_table_t *t, const mongreldb_row_input_array *rows);
+int32_t mongreldb_table_bulk_load(
+    mongreldb_table_t *t, const mongreldb_row_input_array *rows);
+int32_t mongreldb_table_flush(mongreldb_table_t *t);
 int32_t mongreldb_table_count(mongreldb_table_t *t, uint64_t *out_count);
 int32_t mongreldb_table_delete(mongreldb_table_t *t, uint64_t row_id);
+/* Native sparse text encoder (FNV-1a 32-bit, TF saturation tf/(tf+1.2), 1.6x
+ * boost for tokens with digits/underscores). Returns bincode-encoded
+ * Vec<(u32, f32)> bytes matching SparseIndex. Free *out_buf with
+ * mongreldb_free_bytes(*out_buf, *out_len). */
+int32_t mongreldb_sparse_encode_text_v1(
+    const uint8_t *text, size_t text_len, uint32_t vocab_mod,
+    uint8_t **out_buf, size_t *out_len);
 
 /* ── Query builder ──────────────────────────────────────────────────────── */
 
@@ -863,6 +880,9 @@ int32_t mongreldb_txn_rollback(mongreldb_transaction_t *txn);
 int32_t mongreldb_txn_put(
     mongreldb_transaction_t *txn, const char *table,
     const mongreldb_cell_input_array *cells);
+int32_t mongreldb_txn_put_batch(
+    mongreldb_transaction_t *txn, const char *table,
+    const mongreldb_row_input_array *rows);
 int32_t mongreldb_txn_upsert(
     mongreldb_transaction_t *txn, const char *table,
     const mongreldb_cell_input_array *cells,

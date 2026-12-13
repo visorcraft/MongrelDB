@@ -29,13 +29,32 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub const IDX_MAGIC: [u8; 8] = *b"MONGRIDX";
+/// Compressed body header tag for v7+ checkpoints:
+/// `b"ZST1" || uncompressed_len (u64 LE) || zstd_level_1(bincode(GlobalIdxBody))`.
+const BODY_CODEC_ZSTD: [u8; 4] = *b"ZST1";
+/// Uncompressed body header tag for v7+ checkpoints whose legitimate payload
+/// either does not shrink under Zstd or exceeds the bounded Zstd expansion
+/// policy (`b"RAW1" || raw_len (u64 LE) || bincode(GlobalIdxBody)`).
+const BODY_CODEC_RAW: [u8; 4] = *b"RAW1";
+const ZSTD_LEVEL: i32 = 1;
+/// Maximum Zstd decompression window log (2^25 = 32 MiB) so malformed frames
+/// cannot force unbounded decoder window allocations.
+const MAX_ZSTD_WINDOW_LOG: u32 = 25;
+/// Zip-bomb protection bounds for bounded Zstd decompression. Legitimate large
+/// checkpoints (e.g. 1M-row MinHash/ANN) can reach ~1 GiB uncompressed while
+/// keeping a modest compression ratio, whereas a crafted zip-bomb expands small
+/// inputs by orders of magnitude.
+const MAX_ZSTD_EXPANSION_RATIO: u64 = 64;
+const MIN_ZSTD_BUDGET_BYTES: u64 = 16 * 1024 * 1024;
+const HARD_ZSTD_CAP_BYTES: u64 = 8 * 1024 * 1024 * 1024;
 /// Checkpoint format version.
 ///
-/// `6` — persists the complete ANN option bag and validates it against each
-/// backend payload. Prior derived caches are discarded and rebuilt from
-/// authoritative schema + sorted runs. Format numbers are private cache
-/// integers, never product/wire/catalog compatibility promises.
-pub const IDX_VERSION: u16 = 6;
+/// `7` — Zstd-compressed `GlobalIdxBody`, bulk byte payload decoding, and
+/// query-ready persisted FM-index snapshots (BWT, wavelet tree, compact SA
+/// samples, and document offsets). Prior derived caches are discarded and
+/// rebuilt from authoritative schema + sorted runs. Format numbers are private
+/// cache integers, never product/wire/catalog compatibility promises.
+pub const IDX_VERSION: u16 = 7;
 pub const IDX_DIR: &str = "_idx";
 pub const IDX_FILENAME: &str = "global.idx";
 const MAX_INDEX_RECORDS: usize = 65_536;
@@ -91,7 +110,10 @@ struct GlobalIdxBody {
 struct Record {
     kind: u8,
     column_id: u16,
-    #[serde(deserialize_with = "deserialize_payload")]
+    #[serde(
+        serialize_with = "serialize_payload",
+        deserialize_with = "deserialize_payload"
+    )]
     payload: Vec<u8>,
 }
 
@@ -130,6 +152,13 @@ where
     deserializer.deserialize_seq(Visitor)
 }
 
+fn serialize_payload<S>(payload: &[u8], serializer: S) -> std::result::Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    serializer.serialize_bytes(payload)
+}
+
 fn deserialize_payload<'de, D>(deserializer: D) -> std::result::Result<Vec<u8>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -143,14 +172,24 @@ where
             formatter.write_str("a bounded global-index payload")
         }
 
+        fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> std::result::Result<Self::Value, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_bytes<E>(self, v: &[u8]) -> std::result::Result<Self::Value, E> {
+            Ok(v.to_vec())
+        }
+
+        fn visit_byte_buf<E>(self, v: Vec<u8>) -> std::result::Result<Self::Value, E> {
+            Ok(v)
+        }
+
         fn visit_seq<A>(self, mut sequence: A) -> std::result::Result<Self::Value, A::Error>
         where
             A: serde::de::SeqAccess<'de>,
         {
-            // A legitimate payload can far exceed any fixed byte cap (the 1M-row
-            // qualification writes minhash payloads > 500 MiB), so there is no
-            // fixed payload limit: the preallocation is capped and the input's
-            // end enforces the true length (bincode errors on EOF).
+            // Fallback for non-byte-slice deserializers: preallocation is capped
+            // and the input's end enforces the true length (bincode errors on EOF).
             let capacity = sequence.size_hint().unwrap_or(0);
             let mut payload = Vec::with_capacity(capacity.min(MAX_PAYLOAD_PREALLOC_BYTES));
             while let Some(byte) = sequence.next_element()? {
@@ -160,7 +199,80 @@ where
         }
     }
 
-    deserializer.deserialize_seq(Visitor)
+    deserializer.deserialize_bytes(Visitor)
+}
+
+#[inline]
+fn zstd_max_allowed(compressed_len: usize) -> u64 {
+    (compressed_len as u64)
+        .saturating_mul(MAX_ZSTD_EXPANSION_RATIO)
+        .clamp(MIN_ZSTD_BUDGET_BYTES, HARD_ZSTD_CAP_BYTES)
+}
+
+fn compress_body(body_bytes: &[u8]) -> Result<Vec<u8>> {
+    let raw_len = body_bytes.len() as u64;
+    if raw_len > HARD_ZSTD_CAP_BYTES {
+        return Err(MongrelError::ResourceLimitExceeded {
+            resource: "global index checkpoint bytes",
+            requested: body_bytes.len(),
+            limit: HARD_ZSTD_CAP_BYTES as usize,
+        });
+    }
+    let compressed = zstd::bulk::compress(body_bytes, ZSTD_LEVEL)?;
+    // Share the exact reader acceptance policy: only emit ZST1 when the
+    // compressed form actually shrinks the body AND stays within the reader's
+    // bounded expansion budget. Otherwise emit a bounded RAW1 frame so valid
+    // highly compressible or incompressible checkpoints always round-trip.
+    if compressed.len() < body_bytes.len() && raw_len <= zstd_max_allowed(compressed.len()) {
+        let mut framed = Vec::with_capacity(4 + 8 + compressed.len());
+        framed.extend_from_slice(&BODY_CODEC_ZSTD);
+        framed.extend_from_slice(&raw_len.to_le_bytes());
+        framed.extend_from_slice(&compressed);
+        return Ok(framed);
+    }
+    let mut framed = Vec::with_capacity(4 + 8 + body_bytes.len());
+    framed.extend_from_slice(&BODY_CODEC_RAW);
+    framed.extend_from_slice(&raw_len.to_le_bytes());
+    framed.extend_from_slice(body_bytes);
+    Ok(framed)
+}
+
+/// Bounded decoding for v7 checkpoint bodies (`ZST1` or `RAW1`). Returns `None`
+/// on older uncompressed formats, corrupt frames, mismatched lengths, or
+/// zip-bomb expansion attempts so callers fall back cleanly to rebuilding from
+/// authoritative runs.
+fn decompress_body(section: &[u8]) -> Option<Vec<u8>> {
+    if section.len() < 12 {
+        return None;
+    }
+    let codec = &section[..4];
+    let expected_len = u64::from_le_bytes(section[4..12].try_into().ok()?);
+    let payload = &section[12..];
+    if codec == BODY_CODEC_RAW {
+        if expected_len > HARD_ZSTD_CAP_BYTES || payload.len() as u64 != expected_len {
+            return None;
+        }
+        return Some(payload.to_vec());
+    }
+    if codec != BODY_CODEC_ZSTD {
+        return None;
+    }
+    let max_allowed = zstd_max_allowed(payload.len());
+    if expected_len > max_allowed {
+        return None;
+    }
+    let expected_usize = usize::try_from(expected_len).ok()?;
+    let mut decoder = zstd::stream::read::Decoder::new(payload).ok()?;
+    decoder.window_log_max(MAX_ZSTD_WINDOW_LOG).ok()?;
+    let mut out = Vec::with_capacity(expected_usize.min(MAX_PAYLOAD_PREALLOC_BYTES));
+    decoder
+        .take(expected_len.saturating_add(1))
+        .read_to_end(&mut out)
+        .ok()?;
+    if out.len() as u64 != expected_len {
+        return None;
+    }
+    Some(out)
 }
 
 /// Path of the checkpoint file under `dir`.
@@ -248,11 +360,11 @@ pub(crate) fn write_atomic_root(
     }
     for (&cid, fm) in snap.fm {
         if fm.doc_count() > 0 {
-            let docs = fm.docs();
+            let fm_snap = fm.snapshot();
             records.push(Record {
                 kind: K_FM,
                 column_id: cid,
-                payload: bincode::serialize(&docs)?,
+                payload: bincode::serialize(&fm_snap)?,
             });
         }
     }
@@ -291,11 +403,12 @@ pub(crate) fn write_atomic_root(
         records,
     };
     let body_bytes = bincode::serialize(&body)?;
+    let framed_body = compress_body(&body_bytes)?;
 
-    // MAGIC || body || MAGIC || checksum
-    let mut out = Vec::with_capacity(8 + body_bytes.len() + 8 + 32);
+    // MAGIC || ZST1(body) || MAGIC || checksum
+    let mut out = Vec::with_capacity(8 + framed_body.len() + 8 + 32);
     out.extend_from_slice(&IDX_MAGIC);
-    out.extend_from_slice(&body_bytes);
+    out.extend_from_slice(&framed_body);
     out.extend_from_slice(&IDX_MAGIC);
     let hash: [u8; 32] = Sha256::digest(&out).into();
     out.extend_from_slice(&hash);
@@ -399,7 +512,10 @@ fn read_file(
         return Ok(None);
     }
 
-    let body: GlobalIdxBody = match decode_bounded(&bytes[8..footer_start]) {
+    let Some(body_bytes) = decompress_body(&bytes[8..footer_start]) else {
+        return Ok(None);
+    };
+    let body: GlobalIdxBody = match decode_bounded(&body_bytes) {
         Some(body) => body,
         None => return Ok(None),
     };
@@ -440,10 +556,14 @@ fn read_file(
                 bitmap.insert(rec.column_id, index);
             }
             K_FM => {
-                let Some(docs) = decode_bounded::<Vec<(Vec<u8>, RowId)>>(&rec.payload) else {
+                let Some(fm_snap) = decode_bounded::<crate::index::FmIndexSnapshot>(&rec.payload)
+                else {
                     return Ok(None);
                 };
-                fm.insert(rec.column_id, crate::index::FmIndex::from_docs(docs));
+                let Some(index) = crate::index::FmIndex::from_snapshot(fm_snap) else {
+                    return Ok(None);
+                };
+                fm.insert(rec.column_id, index);
             }
             K_ANN => {
                 let Ok(idx) =
@@ -454,10 +574,8 @@ fn read_file(
                 // Restore only when quantization, dimension, and ANN options
                 // match the authoritative schema. Mismatch → discard the whole
                 // derived checkpoint; table open rebuilds from rows.
-                let expected_dim = schema
-                    .columns
-                    .iter()
-                    .find(|c| c.id == rec.column_id)
+                let col_def = schema.columns.iter().find(|c| c.id == rec.column_id);
+                let expected_dim = col_def
                     .and_then(|c| match c.ty {
                         crate::schema::TypeId::Embedding { dim } => Some(dim as usize),
                         _ => None,
@@ -471,6 +589,42 @@ fn read_file(
                     .unwrap_or_default();
                 if !idx.matches_schema(expected_dim, &options) {
                     return Ok(None);
+                }
+                if let Some(source) = col_def.and_then(|c| c.embedding_source.as_ref()) {
+                    match source {
+                        crate::embedding::EmbeddingSource::GeneratedColumnSpec { spec } => {
+                            let Some(identity) = idx.semantic_identity() else {
+                                if !idx.is_empty() {
+                                    return Ok(None);
+                                }
+                                ann.insert(rec.column_id, idx);
+                                continue;
+                            };
+                            if identity.provider_id != spec.provider_id
+                                || identity.model_id != spec.model_id
+                                || identity.model_version != spec.model_version
+                                || identity.dimension as usize != expected_dim
+                            {
+                                return Ok(None);
+                            }
+                        }
+                        crate::embedding::EmbeddingSource::ConfiguredModel {
+                            provider_id,
+                            model_id,
+                            model_version,
+                        } => {
+                            if let Some(identity) = idx.semantic_identity() {
+                                if identity.provider_id != *provider_id
+                                    || identity.model_id != *model_id
+                                    || identity.model_version != *model_version
+                                    || identity.dimension as usize != expected_dim
+                                {
+                                    return Ok(None);
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
                 }
                 ann.insert(rec.column_id, idx);
             }
@@ -575,7 +729,10 @@ pub fn plaintext_record_sizes(dir: &Path) -> Result<Vec<IndexRecordSize>> {
         });
     }
     let footer_start = bytes.len() - 40;
-    let body: GlobalIdxBody = bincode::deserialize(&bytes[8..footer_start])?;
+    let body_bytes = decompress_body(&bytes[8..footer_start]).ok_or_else(|| {
+        MongrelError::InvalidArgument("global index body is corrupt or unsupported version".into())
+    })?;
+    let body: GlobalIdxBody = bincode::deserialize(&body_bytes)?;
     Ok(body
         .records
         .into_iter()
@@ -668,8 +825,10 @@ mod tests {
 
     fn write_body(dir: &Path, body: &GlobalIdxBody) {
         std::fs::create_dir_all(dir.join(IDX_DIR)).unwrap();
+        let body_bytes = bincode::serialize(body).unwrap();
+        let framed_body = compress_body(&body_bytes).unwrap();
         let mut bytes = IDX_MAGIC.to_vec();
-        bytes.extend(bincode::serialize(body).unwrap());
+        bytes.extend(framed_body);
         bytes.extend(IDX_MAGIC);
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
         bytes.extend(hash);
@@ -861,7 +1020,8 @@ mod tests {
             .join(table_id.to_string());
         let bytes = std::fs::read(path(&table_dir)).unwrap();
         let footer_start = bytes.len() - 40;
-        let mut body: GlobalIdxBody = bincode::deserialize(&bytes[8..footer_start]).unwrap();
+        let body_bytes = decompress_body(&bytes[8..footer_start]).unwrap();
+        let mut body: GlobalIdxBody = bincode::deserialize(&body_bytes).unwrap();
         body.format_version = IDX_VERSION - 1;
         write_body(&table_dir, &body);
 
@@ -1082,6 +1242,7 @@ mod tests {
             .collect();
         let payload = bincode::serialize(&entries).unwrap();
         assert!(payload.len() as u64 > 64 * 1024 * 1024);
+        let raw_len = payload.len() as u64;
         let body = GlobalIdxBody {
             format_version: IDX_VERSION,
             table_id: 7,
@@ -1094,7 +1255,10 @@ mod tests {
         };
         write_body(dir.path(), &body);
         let file_len = std::fs::metadata(path(dir.path())).unwrap().len();
-        assert!(file_len > 64 * 1024 * 1024);
+        assert!(
+            file_len < raw_len,
+            "v7 zstd checkpoint should compress below raw payload ({file_len} vs {raw_len})"
+        );
 
         let loaded = read(dir.path(), 7, &indexed_schema(), None)
             .unwrap()
@@ -1127,14 +1291,16 @@ mod tests {
                 payload: vec![1, 2, 3],
             }],
         };
-        let mut bytes = IDX_MAGIC.to_vec();
-        bytes.extend(bincode::serialize(&body).unwrap());
+        let mut body_bytes = bincode::serialize(&body).unwrap();
         // bincode (fixint) layout up to the first record's payload length:
         // format_version u16 | table_id u64 | epoch_built u64 | records len
         // u64 | kind u8 | column_id u16 | payload len u64  =>  2+8+8+8+1+2 = 29.
         let payload_len_offset = 2 + 8 + 8 + 8 + 1 + 2;
-        bytes[payload_len_offset..payload_len_offset + 8]
+        body_bytes[payload_len_offset..payload_len_offset + 8]
             .copy_from_slice(&(1u64 << 40).to_le_bytes());
+        let framed = compress_body(&body_bytes).unwrap();
+        let mut bytes = IDX_MAGIC.to_vec();
+        bytes.extend(framed);
         bytes.extend(IDX_MAGIC);
         let hash: [u8; 32] = Sha256::digest(&bytes).into();
         bytes.extend(hash);
@@ -1146,5 +1312,83 @@ mod tests {
         assert!(read(dir.path(), 1, &indexed_schema(), None)
             .unwrap()
             .is_none());
+    }
+
+    #[test]
+    fn zip_bomb_and_overclaimed_uncompressed_len_fail_closed() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(IDX_DIR)).unwrap();
+
+        // 1. Over-claimed uncompressed_len header (1 TiB) must fail immediately.
+        let small = zstd::bulk::compress(b"tiny", ZSTD_LEVEL).unwrap();
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&BODY_CODEC_ZSTD);
+        framed.extend_from_slice(&(1u64 << 40).to_le_bytes());
+        framed.extend_from_slice(&small);
+        let mut bytes = IDX_MAGIC.to_vec();
+        bytes.extend(&framed);
+        bytes.extend(IDX_MAGIC);
+        let hash: [u8; 32] = Sha256::digest(&bytes).into();
+        bytes.extend(hash);
+        std::fs::write(path(dir.path()), &bytes).unwrap();
+        assert!(read(dir.path(), 1, &indexed_schema(), None)
+            .unwrap()
+            .is_none());
+
+        // 2. Genuine high-ratio Zstd bomb (32 MiB of zeros compressing to a few KiB).
+        let zeros = vec![0u8; 32 * 1024 * 1024];
+        let bomb = zstd::bulk::compress(&zeros, ZSTD_LEVEL).unwrap();
+        assert!(bomb.len() < 16 * 1024);
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&BODY_CODEC_ZSTD);
+        framed.extend_from_slice(&(zeros.len() as u64).to_le_bytes());
+        framed.extend_from_slice(&bomb);
+        let mut bytes = IDX_MAGIC.to_vec();
+        bytes.extend(&framed);
+        bytes.extend(IDX_MAGIC);
+        let hash: [u8; 32] = Sha256::digest(&bytes).into();
+        bytes.extend(hash);
+        std::fs::write(path(dir.path()), &bytes).unwrap();
+        assert!(read(dir.path(), 1, &indexed_schema(), None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn legacy_v6_uncompressed_checkpoint_returns_none() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join(IDX_DIR)).unwrap();
+        let body = GlobalIdxBody {
+            format_version: 6,
+            table_id: 1,
+            epoch_built: 1,
+            records: vec![],
+        };
+        let mut bytes = IDX_MAGIC.to_vec();
+        bytes.extend(bincode::serialize(&body).unwrap());
+        bytes.extend(IDX_MAGIC);
+        let hash: [u8; 32] = Sha256::digest(&bytes).into();
+        bytes.extend(hash);
+        std::fs::write(path(dir.path()), &bytes).unwrap();
+        assert!(read(dir.path(), 1, &Schema::default(), None)
+            .unwrap()
+            .is_none());
+    }
+
+    #[test]
+    fn highly_compressible_body_roundtrips_via_raw_codec() {
+        // 18 MiB of zeros compresses >1000x under Zstd, exceeding the 64x
+        // bounded Zstd expansion policy; the writer shares the policy and
+        // falls back to bounded RAW1 so valid data round-trips cleanly.
+        let raw_body = vec![0u8; 18 * 1024 * 1024];
+        let framed = compress_body(&raw_body).unwrap();
+        assert_eq!(&framed[..4], &BODY_CODEC_RAW);
+        let decoded = decompress_body(&framed).expect("RAW1 frame must round-trip");
+        assert_eq!(decoded.len(), raw_body.len());
+
+        // Corrupt RAW1 declared length mismatch fails closed.
+        let mut bad_raw = framed[..64].to_vec();
+        bad_raw[4..12].copy_from_slice(&(1000u64).to_le_bytes());
+        assert!(decompress_body(&bad_raw).is_none());
     }
 }

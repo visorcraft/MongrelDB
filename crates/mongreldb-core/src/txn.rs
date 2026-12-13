@@ -329,6 +329,9 @@ pub(crate) struct TxnCommitContext {
     pub state: Option<TxnStateHandle>,
     /// Optional idempotency parameters (S1B-005).
     pub idempotency: Option<IdempotencyRequest>,
+    /// Expected `(table_id -> schema_id)` bindings recorded by `*_bound`
+    /// staging calls and revalidated under both the schema barrier and commit lock.
+    pub bound_schemas: HashMap<u64, u64>,
 }
 
 impl TxnCommitContext {
@@ -343,6 +346,7 @@ impl TxnCommitContext {
             predicate_set: PredicateSet::default(),
             state: None,
             idempotency: None,
+            bound_schemas: HashMap::new(),
         }
     }
 }
@@ -364,6 +368,7 @@ pub struct Transaction<'db> {
     predicate_set: PredicateSet,
     state: TxnStateHandle,
     staging: Vec<(u64 /*table_id*/, Staged)>,
+    bound_schemas: HashMap<u64 /*table_id*/, u64 /*schema_id*/>,
     external_states: Vec<(String, Vec<u8>)>,
     materialized_view_updates: Vec<crate::catalog::MaterializedViewEntry>,
     principal: Option<crate::auth::Principal>,
@@ -400,6 +405,7 @@ impl<'db> Transaction<'db> {
             predicate_set: PredicateSet::default(),
             state: TxnStateHandle::new(),
             staging: Vec::new(),
+            bound_schemas: HashMap::new(),
             external_states: Vec::new(),
             materialized_view_updates: Vec::new(),
             principal: None,
@@ -530,6 +536,7 @@ impl<'db> Transaction<'db> {
     }
 
     pub fn put(&mut self, table: &str, mut cells: Vec<(u16, Value)>) -> Result<Option<i64>> {
+        crate::schema::validate_no_duplicate_columns(&cells)?;
         self.require_columns(table, crate::auth::ColumnOperation::Insert, &cells)?;
         let id = self.db.table_id(table)?;
         self.lock_auto_inc_barrier(id, &cells)?;
@@ -623,6 +630,7 @@ impl<'db> Transaction<'db> {
         table: &str,
         mut cells: Vec<(u16, Value)>,
     ) -> Result<PutResult> {
+        crate::schema::validate_no_duplicate_columns(&cells)?;
         self.require_columns(table, crate::auth::ColumnOperation::Insert, &cells)?;
         let id = self.db.table_id(table)?;
         self.lock_auto_inc_barrier(id, &cells)?;
@@ -649,6 +657,7 @@ impl<'db> Transaction<'db> {
         expected_schema_id: u64,
         mut cells: Vec<(u16, Value)>,
     ) -> Result<PutResult> {
+        crate::schema::validate_no_duplicate_columns(&cells)?;
         self.require_columns(table, crate::auth::ColumnOperation::Insert, &cells)?;
         self.lock_auto_inc_barrier(expected_table_id, &cells)?;
         let handle = self.bound_table(table, expected_table_id, expected_schema_id)?;
@@ -674,6 +683,9 @@ impl<'db> Transaction<'db> {
         table: &str,
         rows: Vec<Vec<(u16, Value)>>,
     ) -> Result<Vec<Option<i64>>> {
+        for cells in &rows {
+            crate::schema::validate_no_duplicate_columns(cells)?;
+        }
         if !rows.is_empty() {
             let mut columns = rows
                 .iter()
@@ -700,6 +712,49 @@ impl<'db> Transaction<'db> {
             t.apply_defaults(&mut cells)?;
             assigned.push(a);
             self.staging.push((id, Staged::Put(cells)));
+        }
+        drop(t);
+        Ok(assigned)
+    }
+
+    /// Stage a batch of puts only if `table` still names the exact catalog
+    /// resource `(expected_table_id, expected_schema_id)` checked by the caller.
+    #[doc(hidden)]
+    pub fn put_batch_bound(
+        &mut self,
+        table: &str,
+        expected_table_id: u64,
+        expected_schema_id: u64,
+        rows: Vec<Vec<(u16, Value)>>,
+    ) -> Result<Vec<Option<i64>>> {
+        for cells in &rows {
+            crate::schema::validate_no_duplicate_columns(cells)?;
+        }
+        if !rows.is_empty() {
+            let mut columns = rows
+                .iter()
+                .flat_map(|cells| cells.iter().map(|(column, _)| *column))
+                .collect::<Vec<_>>();
+            columns.sort_unstable();
+            columns.dedup();
+            self.db.require_columns_for(
+                table,
+                crate::auth::ColumnOperation::Insert,
+                &columns,
+                self.principal.as_ref(),
+            )?;
+        }
+        for cells in &rows {
+            self.lock_auto_inc_barrier(expected_table_id, cells)?;
+        }
+        let handle = self.bound_table(table, expected_table_id, expected_schema_id)?;
+        let mut t = handle.lock();
+        let mut assigned = Vec::with_capacity(rows.len());
+        for mut cells in rows {
+            let a = t.fill_auto_inc(&mut cells)?;
+            t.apply_defaults(&mut cells)?;
+            assigned.push(a);
+            self.staging.push((expected_table_id, Staged::Put(cells)));
         }
         drop(t);
         Ok(assigned)
@@ -827,6 +882,9 @@ impl<'db> Transaction<'db> {
         table: &str,
         updates: Vec<(RowId, Vec<(u16, Value)>)>,
     ) -> Result<Vec<OwnedRow>> {
+        for (_, cells) in &updates {
+            crate::schema::validate_no_duplicate_columns(cells)?;
+        }
         if !updates.is_empty() {
             let mut columns = updates
                 .iter()
@@ -876,6 +934,10 @@ impl<'db> Transaction<'db> {
         mut insert_cells: Vec<(u16, Value)>,
         action: UpsertAction,
     ) -> Result<UpsertResult> {
+        crate::schema::validate_no_duplicate_columns(&insert_cells)?;
+        if let UpsertAction::DoUpdate(ref update_cells) = action {
+            crate::schema::validate_no_duplicate_columns(update_cells)?;
+        }
         // Upsert may insert or update. Check Insert up front (the common
         // path); the DoUpdate branch additionally checks Update before
         // mutating an existing row.
@@ -944,6 +1006,10 @@ impl<'db> Transaction<'db> {
         mut insert_cells: Vec<(u16, Value)>,
         action: UpsertAction,
     ) -> Result<UpsertResult> {
+        crate::schema::validate_no_duplicate_columns(&insert_cells)?;
+        if let UpsertAction::DoUpdate(ref update_cells) = action {
+            crate::schema::validate_no_duplicate_columns(update_cells)?;
+        }
         self.require_columns(table, crate::auth::ColumnOperation::Insert, &insert_cells)?;
         self.lock_auto_inc_barrier(expected_table_id, &insert_cells)?;
         let handle = self.bound_table(table, expected_table_id, expected_schema_id)?;
@@ -1049,7 +1115,7 @@ impl<'db> Transaction<'db> {
     }
 
     fn bound_table(
-        &self,
+        &mut self,
         table: &str,
         expected_table_id: u64,
         expected_schema_id: u64,
@@ -1059,6 +1125,16 @@ impl<'db> Transaction<'db> {
             return Err(MongrelError::Conflict(format!(
                 "table {table:?} changed after request authorization"
             )));
+        }
+        if let Some(&prior_schema_id) = self.bound_schemas.get(&expected_table_id) {
+            if prior_schema_id != expected_schema_id {
+                return Err(MongrelError::Conflict(format!(
+                    "table {table:?} schema generation changed within transaction"
+                )));
+            }
+        } else {
+            self.bound_schemas
+                .insert(expected_table_id, expected_schema_id);
         }
         self.db.table_by_id(expected_table_id)
     }
@@ -1187,6 +1263,7 @@ impl<'db> Transaction<'db> {
             predicate_set: std::mem::take(&mut self.predicate_set),
             state: Some(self.state.clone()),
             idempotency,
+            bound_schemas: std::mem::take(&mut self.bound_schemas),
         };
         let staging = std::mem::take(&mut self.staging);
         let external_states = std::mem::take(&mut self.external_states);

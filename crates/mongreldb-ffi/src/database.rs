@@ -378,6 +378,60 @@ pub unsafe extern "C" fn mongreldb_database_compact_table(
     }
 }
 
+/// Strict flush, compaction, index checkpoint, retired-run reclamation, and
+/// shared WAL reset. Returns 0 on success.
+///
+/// # Safety
+/// `db` must be a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_database_checkpoint(db: mongreldb_database_t) -> i32 {
+    clear();
+    let Some(h) = as_db(db) else {
+        return ErrorCode::InvalidArgument.as_return();
+    };
+    match h.db.checkpoint() {
+        Ok(()) => 0,
+        Err(e) => set_error(&e).as_return(),
+    }
+}
+
+/// Retention-aware garbage collection (reclaims eligible dropped tables,
+/// retired sorted runs, and inactive WAL segments). Returns 0 on success.
+///
+/// # Safety
+/// `db` must be a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_database_gc(db: mongreldb_database_t) -> i32 {
+    clear();
+    let Some(h) = as_db(db) else {
+        return ErrorCode::InvalidArgument.as_return();
+    };
+    match h.db.gc() {
+        Ok(_) => 0,
+        Err(e) => set_error(&e).as_return(),
+    }
+}
+
+/// Configure rolling MVCC history retention in commit epochs (`0` disables
+/// extra historical retention beyond live snapshots). Returns 0 on success.
+///
+/// # Safety
+/// `db` must be a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_database_set_history_retention_epochs(
+    db: mongreldb_database_t,
+    epochs: u64,
+) -> i32 {
+    clear();
+    let Some(h) = as_db(db) else {
+        return ErrorCode::InvalidArgument.as_return();
+    };
+    match h.db.set_history_retention_epochs(epochs) {
+        Ok(()) => 0,
+        Err(e) => set_error(&e).as_return(),
+    }
+}
+
 /// List all live table names. The names are returned as a single NUL-terminated
 /// UTF-8 string with one name per line (newline-separated), written into
 /// `out_str` (a `*const c_char` owned by the FFI layer), and the byte length
@@ -536,4 +590,21 @@ pub unsafe extern "C" fn mongreldb_free_string(ptr: *mut c_char) {
     // we simply reclaim via CString::from_raw. Callers that fetched the last
     // error string should use mongreldb_free_error_string instead.
     drop(CString::from_raw(ptr));
+}
+
+/// Free a byte buffer allocated by an FFI encoder (e.g.
+/// [`crate::table::mongreldb_sparse_encode_text_v1`]). Safe to call with null
+/// or a zero-length pointer.
+///
+/// # Safety
+/// `ptr` must be null or a pointer previously returned by an FFI function that
+/// documents freeing via `mongreldb_free_bytes`, with the exact `len` returned
+/// at allocation time, and must not be freed twice.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_free_bytes(ptr: *mut u8, len: usize) {
+    if ptr.is_null() || len == 0 {
+        return;
+    }
+    let slice = std::slice::from_raw_parts_mut(ptr, len);
+    drop(Box::from_raw(slice as *mut [u8]));
 }
