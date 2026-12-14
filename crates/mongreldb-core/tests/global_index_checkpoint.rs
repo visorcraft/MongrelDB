@@ -430,3 +430,914 @@ fn bulk_load_columns_builds_indexes_and_checkpoints() {
     let q = Query::pk(enc_i64(2));
     assert_eq!(db.query(&q).unwrap().len(), 1);
 }
+
+fn v8_test_schema() -> Schema {
+    Schema {
+        schema_id: 7,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "tag".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 3,
+                name: "text".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 4,
+                name: "sparse".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+        ],
+        indexes: vec![
+            IndexDef {
+                name: "tag_bm".into(),
+                column_id: 2,
+                kind: IndexKind::Bitmap,
+                predicate: None,
+                options: Default::default(),
+            },
+            IndexDef {
+                name: "text_fm".into(),
+                column_id: 3,
+                kind: IndexKind::FmIndex,
+                predicate: None,
+                options: Default::default(),
+            },
+            IndexDef {
+                name: "sparse_idx".into(),
+                column_id: 4,
+                kind: IndexKind::Sparse,
+                predicate: None,
+                options: Default::default(),
+            },
+        ],
+        colocation: vec![],
+        constraints: Default::default(),
+        clustered: false,
+    }
+}
+
+fn encode_sparse_pairs(pairs: &[(u32, f32)]) -> Value {
+    Value::Bytes(bincode::serialize(pairs).unwrap())
+}
+
+#[test]
+fn v8_open_is_lazy_zero_sparse_blocks_zero_fm_validation_and_docs_only_fm() {
+    use mongreldb_core::global_idx::{self, IDX_MAGIC_V8};
+    use mongreldb_core::query::{Fusion, NamedRetriever, Retriever, SearchRequest};
+    use mongreldb_core::{Database, OpenProfile, QueryTrace};
+
+    let dir = tempdir().unwrap();
+    let table_id = {
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", v8_test_schema()).unwrap();
+        let rows: Vec<Vec<(u16, Value)>> = (0..300i64)
+            .map(|i| {
+                // Row 0 uses all 256 byte values to exercise DocsOnly binary FM segment.
+                let text = if i == 0 {
+                    let mut all_bytes: Vec<u8> = (0u8..=255).rev().collect();
+                    all_bytes.extend_from_slice(b"binary_sentinel_needle");
+                    all_bytes
+                } else {
+                    format!("document {i} alpha_token_{} omega_payload", i % 17).into_bytes()
+                };
+                let pairs = vec![
+                    ((i % 23) as u32 + 1, 1.5),
+                    (1000 + (i % 7) as u32, 2.0),
+                    (9999, if i == 42 { 10.0 } else { 0.1 }),
+                ];
+                vec![
+                    (1, Value::Int64(i)),
+                    (2, Value::Bytes(format!("tag_{}", i % 5).into_bytes())),
+                    (3, Value::Bytes(text)),
+                    (4, encode_sparse_pairs(&pairs)),
+                ]
+            })
+            .collect();
+        db.bulk_load("docs", rows).unwrap();
+        db.checkpoint().unwrap();
+        db.table("docs").unwrap().lock().table_id()
+    };
+
+    let idx_path = dir
+        .path()
+        .join("tables")
+        .join(table_id.to_string())
+        .join("_idx")
+        .join("global.idx");
+    let raw = std::fs::read(&idx_path).unwrap();
+    assert_eq!(
+        &raw[..8],
+        &IDX_MAGIC_V8,
+        "fresh checkpoint must be written in v8 format"
+    );
+
+    // Cold open must read ZERO sparse posting blocks and perform ZERO FM
+    // inverse-LF validation or SA-IS rebuilds.
+    let (db_res, open_profile) = OpenProfile::capture(|| Database::open(dir.path()));
+    let db = db_res.unwrap();
+    assert_eq!(open_profile.sparse_posting_blocks_read, 0);
+    assert_eq!(open_profile.fm_inverse_lf_validation_ns, 0);
+    assert_eq!(open_profile.fm_build_inner_calls, 0);
+    assert_eq!(open_profile.index_rebuild_from_runs_ns, 0);
+    assert_eq!(open_profile.checkpoint_rejection_reason, None);
+
+    // First sparse query reads posting blocks lazily; second hits the block cache.
+    let req = SearchRequest {
+        must: Vec::new(),
+        retrievers: vec![NamedRetriever {
+            name: "sparse".into(),
+            weight: 1.0,
+            retriever: Retriever::Sparse {
+                column_id: 4,
+                query: vec![(9999, 1.0)],
+                k: 5,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: None,
+        projection: Some(vec![1]),
+        limit: 5,
+    };
+    let (first_res, first_trace) =
+        QueryTrace::capture(|| db.search_for_current_principal("docs", &req).unwrap());
+    assert_eq!(first_res.len(), 5);
+    assert_eq!(first_res[0].cells[0], (1, Value::Int64(42)));
+    assert!(
+        first_trace.sparse_posting_blocks_read > 0,
+        "first sparse search should lazily read posting blocks"
+    );
+    assert!(first_trace.single_retriever_fast_path);
+
+    let (second_res, second_trace) =
+        QueryTrace::capture(|| db.search_for_current_principal("docs", &req).unwrap());
+    assert_eq!(second_res[0].cells, first_res[0].cells);
+    assert_eq!(
+        second_trace.sparse_posting_blocks_read, 0,
+        "repeated sparse search should serve posting blocks from cache"
+    );
+
+    // FM substring queries work lazily on both text docs and DocsOnly 256-byte doc.
+    let fm_q = Query::new().and(Condition::FmContains {
+        column_id: 3,
+        pattern: b"binary_sentinel_needle".to_vec(),
+    });
+    let fm_rows = db.query_for_current_principal("docs", &fm_q, None).unwrap();
+    assert_eq!(fm_rows.len(), 1);
+    assert_eq!(fm_rows[0].columns.get(&1), Some(&Value::Int64(0)));
+
+    let fm_q2 = Query::new().and(Condition::FmContains {
+        column_id: 3,
+        pattern: b"alpha_token_5".to_vec(),
+    });
+    let fm_rows2 = db
+        .query_for_current_principal("docs", &fm_q2, None)
+        .unwrap();
+    assert!(!fm_rows2.is_empty());
+
+    // Offline integrity check passes cleanly.
+    assert!(
+        db.check().is_empty(),
+        "check() on valid v8 checkpoint must pass"
+    );
+    let _ = global_idx::IDX_VERSION;
+}
+
+#[test]
+fn v7_checkpoint_opens_without_rewrite_and_upgrades_to_v8_on_checkpoint() {
+    use mongreldb_core::encryption::Kek;
+    use mongreldb_core::global_idx::{self, IndexSnapshot, IDX_MAGIC, IDX_MAGIC_V8};
+    use mongreldb_core::query::{Fusion, NamedRetriever, Retriever, SearchRequest};
+    use mongreldb_core::{Database, OpenProfile};
+
+    for encrypted in [false, true] {
+        let dir = tempdir().unwrap();
+        let passphrase = "v7-upgrade-test-passphrase";
+        let (table_id, table_schema, table_dir, idx_dek) = {
+            let db = if encrypted {
+                Database::create_encrypted(dir.path(), passphrase).unwrap()
+            } else {
+                Database::create(dir.path()).unwrap()
+            };
+            db.create_table("docs", v8_test_schema()).unwrap();
+            let rows: Vec<Vec<(u16, Value)>> = (0..64i64)
+                .map(|i| {
+                    vec![
+                        (1, Value::Int64(i)),
+                        (2, Value::Bytes(format!("tag_{}", i % 4).into_bytes())),
+                        (
+                            3,
+                            Value::Bytes(format!("legacy v7 doc {i} needle_{i}").into_bytes()),
+                        ),
+                        (4, encode_sparse_pairs(&[(77, (i + 1) as f32)])),
+                    ]
+                })
+                .collect();
+            db.bulk_load("docs", rows).unwrap();
+            db.checkpoint().unwrap();
+            let (tid, tschema) = {
+                let h = db.table("docs").unwrap();
+                let g = h.lock();
+                (g.table_id(), g.schema().clone())
+            };
+            let tdir = dir.path().join("tables").join(tid.to_string());
+            let idx_dek = if encrypted {
+                let salt_bytes = std::fs::read(dir.path().join("_meta").join("keys")).unwrap();
+                let salt: [u8; 16] = salt_bytes.try_into().unwrap();
+                let kek = Kek::derive(passphrase, &salt).unwrap();
+                Some(*kek.derive_idx_key())
+            } else {
+                None
+            };
+            (tid, tschema, tdir, idx_dek)
+        };
+
+        // Load the v8 checkpoint and rewrite it on disk as an authentic legacy v7
+        // checkpoint at the EXACT same `epoch_built` (so flushed_epoch == global_idx_epoch).
+        let loaded = global_idx::read(&table_dir, table_id, &table_schema, idx_dek.as_ref())
+            .unwrap()
+            .expect("valid v8 checkpoint");
+        global_idx::write_atomic_v7_for_test(
+            &table_dir,
+            table_id,
+            loaded.epoch_built,
+            IndexSnapshot {
+                hot: &loaded.hot,
+                bitmap: &loaded.bitmap,
+                ann: &loaded.ann,
+                fm: &loaded.fm,
+                sparse: &loaded.sparse,
+                minhash: &loaded.minhash,
+                learned_range: &loaded.learned_range,
+            },
+            idx_dek.as_ref(),
+        )
+        .unwrap();
+
+        let idx_path = global_idx::path(&table_dir);
+        let v7_bytes = std::fs::read(&idx_path).unwrap();
+        if encrypted {
+            assert_ne!(&v7_bytes[..8], &IDX_MAGIC_V8);
+        } else {
+            assert_eq!(&v7_bytes[..8], &IDX_MAGIC);
+        }
+
+        // Open v7 database: must load cleanly WITHOUT rewriting `_idx/global.idx`.
+        let (db_res, prof_v7) = OpenProfile::capture(|| {
+            if encrypted {
+                Database::open_encrypted(dir.path(), passphrase)
+            } else {
+                Database::open(dir.path())
+            }
+        });
+        let db = db_res.unwrap();
+        assert_eq!(prof_v7.index_rebuild_from_runs_ns, 0);
+        assert_eq!(
+            std::fs::read(&idx_path).unwrap(),
+            v7_bytes,
+            "ordinary open must NOT rewrite legacy v7 checkpoint"
+        );
+
+        let req = SearchRequest {
+            must: Vec::new(),
+            retrievers: vec![NamedRetriever {
+                name: "sparse".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: 4,
+                    query: vec![(77, 1.0)],
+                    k: 3,
+                },
+            }],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: None,
+            projection: Some(vec![1]),
+            limit: 3,
+        };
+        let res = db.search_for_current_principal("docs", &req).unwrap();
+        assert_eq!(res[0].cells[0], (1, Value::Int64(63)));
+        let fm_hits = db
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::FmContains {
+                    column_id: 3,
+                    pattern: b"needle_19".to_vec(),
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(fm_hits.len(), 1);
+        assert!(db.check().is_empty());
+
+        // Authorized checkpoint with ZERO new writes must still upgrade v7 -> v8
+        // via `checkpoint_format_needs_upgrade`.
+        db.checkpoint().unwrap();
+        drop(db);
+
+        let v8_bytes = std::fs::read(&idx_path).unwrap();
+        assert_eq!(
+            &v8_bytes[..8],
+            &IDX_MAGIC_V8,
+            "checkpoint must upgrade legacy v7 (encrypted={encrypted}) to v8"
+        );
+
+        // Reopen upgraded v8 checkpoint lazily and verify exact results.
+        let (db2_res, prof_v8) = OpenProfile::capture(|| {
+            if encrypted {
+                Database::open_encrypted(dir.path(), passphrase)
+            } else {
+                Database::open(dir.path())
+            }
+        });
+        let db2 = db2_res.unwrap();
+        assert_eq!(prof_v8.sparse_posting_blocks_read, 0);
+        assert_eq!(prof_v8.fm_inverse_lf_validation_ns, 0);
+        assert_eq!(prof_v8.index_rebuild_from_runs_ns, 0);
+        let res2 = db2.search_for_current_principal("docs", &req).unwrap();
+        assert_eq!(res2[0].cells[0], (1, Value::Int64(63)));
+        assert!(db2.check().is_empty());
+    }
+}
+
+#[test]
+fn late_corruption_in_lazy_sections_fails_queries_and_database_check() {
+    use mongreldb_core::encryption::Kek;
+    use mongreldb_core::global_idx;
+    use mongreldb_core::query::{Fusion, NamedRetriever, Retriever, SearchRequest};
+    use mongreldb_core::Database;
+
+    for encrypted in [false, true] {
+        let dir = tempdir().unwrap();
+        let passphrase = "late-corruption-passphrase";
+        let (table_dir, idx_dek) = {
+            let db = if encrypted {
+                Database::create_encrypted(dir.path(), passphrase).unwrap()
+            } else {
+                Database::create(dir.path()).unwrap()
+            };
+            db.create_table("docs", v8_test_schema()).unwrap();
+            let rows: Vec<Vec<(u16, Value)>> = (0..120i64)
+                .map(|i| {
+                    vec![
+                        (1, Value::Int64(i)),
+                        (2, Value::Bytes(b"tag".to_vec())),
+                        (3, Value::Bytes(format!("lazy_fm_row_{i}").into_bytes())),
+                        (4, encode_sparse_pairs(&[(55, 1.0), (88, 2.0)])),
+                    ]
+                })
+                .collect();
+            db.bulk_load("docs", rows).unwrap();
+            db.checkpoint().unwrap();
+            let tid = db.table("docs").unwrap().lock().table_id();
+            let tdir = dir.path().join("tables").join(tid.to_string());
+            let idx_dek = if encrypted {
+                let salt_bytes = std::fs::read(dir.path().join("_meta").join("keys")).unwrap();
+                let salt: [u8; 16] = salt_bytes.try_into().unwrap();
+                let kek = Kek::derive(passphrase, &salt).unwrap();
+                Some(*kek.derive_idx_key())
+            } else {
+                None
+            };
+            (tdir, idx_dek)
+        };
+
+        // Flip a byte inside BOTH lazy Sparse postings (kind=9, role=2) and
+        // lazy FM segment data (kind=4, role=4) while keeping header & directory intact.
+        let offsets = global_idx::inspect_v8_section_offsets(&table_dir, idx_dek.as_ref()).unwrap();
+        let lazy_offsets: Vec<usize> = offsets
+            .into_iter()
+            .filter_map(|(kind, role, off)| {
+                ((kind == 9 && role == 2) || (kind == 4 && role == 4)).then_some(off as usize)
+            })
+            .collect();
+        assert!(lazy_offsets.len() >= 2);
+        let idx_path = global_idx::path(&table_dir);
+        let mut bytes = std::fs::read(&idx_path).unwrap();
+        for off in lazy_offsets {
+            bytes[off] ^= 0xFF;
+        }
+        std::fs::write(&idx_path, &bytes).unwrap();
+
+        // Lazy open succeeds (directory & header untouched), but BOTH sparse
+        // search AND FM query MUST return Err (never silent empty results),
+        // AND `Database::check()` MUST flag an error!
+        let db = if encrypted {
+            Database::open_encrypted(dir.path(), passphrase).unwrap()
+        } else {
+            Database::open(dir.path()).unwrap()
+        };
+        let req = SearchRequest {
+            must: Vec::new(),
+            retrievers: vec![NamedRetriever {
+                name: "sparse".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: 4,
+                    query: vec![(55, 1.0)],
+                    k: 5,
+                },
+            }],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: None,
+            projection: Some(vec![1]),
+            limit: 5,
+        };
+        assert!(
+            db.search_for_current_principal("docs", &req).is_err(),
+            "corrupt lazy sparse block (encrypted={encrypted}) must propagate Err"
+        );
+        let fm_q = Query::new().and(Condition::FmContains {
+            column_id: 3,
+            pattern: b"lazy_fm_row_10".to_vec(),
+        });
+        assert!(
+            db.query_for_current_principal("docs", &fm_q, None).is_err(),
+            "corrupt lazy FM segment (encrypted={encrypted}) must propagate Err"
+        );
+        let issues = db.check();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.severity == "error" && i.description.contains("global index checkpoint")),
+            "Database::check() (encrypted={encrypted}) must detect corrupt lazy sections, got: {issues:?}"
+        );
+    }
+}
+
+#[test]
+fn concurrent_checkpoint_replacement_keeps_lazy_reads_intact() {
+    use mongreldb_core::query::{Fusion, NamedRetriever, Retriever, SearchRequest};
+    use mongreldb_core::{Database, OpenProfile};
+    use std::sync::{Arc, Barrier};
+
+    let dir = tempdir().unwrap();
+    {
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", v8_test_schema()).unwrap();
+        // 1,200 rows x 7 distinct tokens = 8,400 postings (> 3x the 2,730-posting
+        // default sparse block size), placing token 10 strictly in block 0 while
+        // token 70 starts at posting 7,200 (strictly in blocks 2..3 — completely
+        // disjoint from block 0).
+        let rows: Vec<Vec<(u16, Value)>> = (0..1200i64)
+            .map(|i| {
+                let w = (i + 1) as f32;
+                vec![
+                    (1, Value::Int64(i)),
+                    (2, Value::Bytes(b"gen1".to_vec())),
+                    (
+                        3,
+                        Value::Bytes(format!("gen1_doc_{i:04}_alpha").into_bytes()),
+                    ),
+                    (
+                        4,
+                        encode_sparse_pairs(&[
+                            (10, w),
+                            (20, 1.0),
+                            (30, 1.0),
+                            (40, 1.0),
+                            (50, 1.0),
+                            (60, 1.0),
+                            (70, w),
+                        ]),
+                    ),
+                ]
+            })
+            .collect();
+        db.bulk_load("docs", rows).unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    // Reopen lazily (v8 PersistedSparse + PersistedFmSegment completely unloaded).
+    let (db_raw, open_profile) = OpenProfile::capture(|| Database::open(dir.path()).unwrap());
+    assert_eq!(
+        open_profile.sparse_posting_blocks_read, 0,
+        "lazy v8 reopen must read 0 sparse posting blocks"
+    );
+    assert_eq!(
+        open_profile.fm_build_inner_calls, 0,
+        "lazy v8 reopen must perform 0 eager FM builds"
+    );
+    assert_eq!(
+        open_profile.fm_inverse_lf_validation_ns, 0,
+        "lazy v8 reopen must perform 0 eager FM inverse-LF validations"
+    );
+    let db = Arc::new(db_raw);
+    let handle = db.table("docs").unwrap();
+    // Pin an actual old immutable read generation holding the unloaded persisted
+    // SparseIndex + FmIndex backed by the old `_idx/global.idx` inode.
+    let (old_gen, old_snap) = handle.read_generation_with_context(None).unwrap();
+
+    // Coordinate concurrent lazy reads on the old generation WITH a concurrent
+    // bulk_load + checkpoint replacing `_idx/global.idx` atomically on disk!
+    let start_barrier = Arc::new(Barrier::new(3));
+
+    // Thread 1: concurrent lazy sparse read of token 10 ONLY (strictly block 0)
+    // on old_gen while replacement happens. Blocks 2..3 (token 70) remain untouched.
+    let old_gen_sparse = old_gen.clone();
+    let b_start_1 = start_barrier.clone();
+    let t_sparse = std::thread::spawn(move || {
+        b_start_1.wait();
+        let req = SearchRequest {
+            must: Vec::new(),
+            retrievers: vec![NamedRetriever {
+                name: "sparse".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: 4,
+                    query: vec![(10, 1.0)],
+                    k: 10,
+                },
+            }],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: None,
+            projection: Some(vec![1]),
+            limit: 10,
+        };
+        let (hits, pre_profile) = OpenProfile::capture(|| {
+            old_gen_sparse
+                .search_at_with_candidate_authorization_on_generation(&req, old_snap, None, None)
+                .expect("old generation lazy sparse read must survive replacement")
+        });
+        assert_eq!(
+            pre_profile.sparse_posting_blocks_read, 1,
+            "token 10 must load only block 0 (leaving higher blocks untouched)"
+        );
+        assert_eq!(hits.len(), 10);
+        assert_eq!(hits[0].cells[0], (1, Value::Int64(1199)));
+    });
+
+    // Thread 2: writer adds gen2 rows and checkpoints (replaces `_idx/global.idx`).
+    let db_writer = db.clone();
+    let b_start_2 = start_barrier.clone();
+    let t_writer = std::thread::spawn(move || {
+        b_start_2.wait();
+        let rows2: Vec<Vec<(u16, Value)>> = (1200..1500i64)
+            .map(|i| {
+                vec![
+                    (1, Value::Int64(i)),
+                    (2, Value::Bytes(b"gen2".to_vec())),
+                    (
+                        3,
+                        Value::Bytes(format!("gen2_doc_{i:04}_beta").into_bytes()),
+                    ),
+                    (4, encode_sparse_pairs(&[(10, 1.0), (500, (i + 1) as f32)])),
+                ]
+            })
+            .collect();
+        db_writer.bulk_load("docs", rows2).unwrap();
+        db_writer.checkpoint().unwrap();
+    });
+
+    // Main thread joins start + waits for both worker threads (propagating any panic
+    // cleanly without deadlock), then forces previously UNTOUCHED sparse blocks
+    // (token 70, blocks 2..3) and an UNTOUCHED FM segment to load through the pinned
+    // old generation (unlinked inode!) AND verifies the new generation independently.
+    start_barrier.wait();
+    t_sparse.join().unwrap();
+    t_writer.join().unwrap();
+
+    // Token 70 lives in blocks 2..3, completely unread before replacement!
+    let (old_untouched_sparse, old_post_profile) = OpenProfile::capture(|| {
+        old_gen
+            .search_at_with_candidate_authorization_on_generation(
+                &SearchRequest {
+                    must: Vec::new(),
+                    retrievers: vec![NamedRetriever {
+                        name: "sparse".into(),
+                        weight: 1.0,
+                        retriever: Retriever::Sparse {
+                            column_id: 4,
+                            query: vec![(70, 1.0)],
+                            k: 10,
+                        },
+                    }],
+                    fusion: Fusion::ReciprocalRank { constant: 60 },
+                    rerank: None,
+                    projection: Some(vec![1]),
+                    limit: 10,
+                },
+                old_snap,
+                None,
+                None,
+            )
+            .expect("untouched sparse blocks must load cleanly from old pinned generation")
+    });
+    assert!(
+        old_post_profile.sparse_posting_blocks_read >= 1,
+        "post-replacement query on token 70 must load fresh unread sparse block(s) from the old replaced file, got {}",
+        old_post_profile.sparse_posting_blocks_read
+    );
+    assert_eq!(old_untouched_sparse.len(), 10);
+    assert_eq!(old_untouched_sparse[0].cells[0], (1, Value::Int64(1199)));
+    assert!(old_untouched_sparse.iter().all(|h| match h.cells[0].1 {
+        Value::Int64(v) => v < 1200,
+        _ => false,
+    }));
+
+    // Untouched FM segment on the OLD pinned generation must validate & serve
+    // directly from the old replaced inode (never seeing gen2 rows).
+    let mut old_fm_reader = (**old_gen).clone();
+    let (old_untouched_fm, old_fm_profile) = OpenProfile::capture(|| {
+        old_fm_reader
+            .query_at_with_allowed(
+                &Query::new().and(Condition::FmContains {
+                    column_id: 3,
+                    pattern: b"gen1_doc_0042_alpha".to_vec(),
+                }),
+                old_snap,
+                None,
+            )
+            .expect("untouched FM segment must load cleanly from old pinned generation")
+    });
+    assert!(
+        old_fm_profile.global_idx_read_ns > 0
+            && (old_fm_profile.fm_inverse_lf_validation_ns > 0
+                || old_fm_profile.fm_build_inner_calls > 0),
+        "post-replacement FM query on old generation must lazily read and validate/build the untouched persisted FM segment, got {old_fm_profile}"
+    );
+    assert_eq!(old_untouched_fm.len(), 1);
+    assert_eq!(old_untouched_fm[0].columns.get(&1), Some(&Value::Int64(42)));
+    let old_sees_gen2 = old_fm_reader
+        .query_at_with_allowed(
+            &Query::new().and(Condition::FmContains {
+                column_id: 3,
+                pattern: b"gen2_doc_".to_vec(),
+            }),
+            old_snap,
+            None,
+        )
+        .unwrap();
+    assert!(old_sees_gen2.is_empty());
+    drop(old_fm_reader);
+    drop(old_gen);
+
+    // New generation sees BOTH gen1 and gen2 accurately.
+    let new_sparse = db
+        .search_for_current_principal(
+            "docs",
+            &SearchRequest {
+                must: Vec::new(),
+                retrievers: vec![NamedRetriever {
+                    name: "sparse".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Sparse {
+                        column_id: 4,
+                        query: vec![(70, 1.0), (500, 1.0)],
+                        k: 5,
+                    },
+                }],
+                fusion: Fusion::ReciprocalRank { constant: 60 },
+                rerank: None,
+                projection: Some(vec![1]),
+                limit: 5,
+            },
+        )
+        .unwrap();
+    assert_eq!(new_sparse.len(), 5);
+    assert_eq!(new_sparse[0].cells[0], (1, Value::Int64(1499)));
+
+    let fm_new = db
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(Condition::FmContains {
+                column_id: 3,
+                pattern: b"gen2_doc_1342_beta".to_vec(),
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(fm_new.len(), 1);
+    assert!(db.check().is_empty());
+
+    // Reopening from the newly published v8 checkpoint lazily loads fresh
+    // unread blocks from the replacement file as well.
+    drop(db);
+    let (reopened, reopen_prof) = OpenProfile::capture(|| Database::open(dir.path()).unwrap());
+    assert_eq!(reopen_prof.sparse_posting_blocks_read, 0);
+    let (reopen_hits, reopen_query_prof) = OpenProfile::capture(|| {
+        reopened
+            .search_for_current_principal(
+                "docs",
+                &SearchRequest {
+                    must: Vec::new(),
+                    retrievers: vec![NamedRetriever {
+                        name: "sparse".into(),
+                        weight: 1.0,
+                        retriever: Retriever::Sparse {
+                            column_id: 4,
+                            query: vec![(70, 1.0), (500, 1.0)],
+                            k: 5,
+                        },
+                    }],
+                    fusion: Fusion::ReciprocalRank { constant: 60 },
+                    rerank: None,
+                    projection: Some(vec![1]),
+                    limit: 5,
+                },
+            )
+            .unwrap()
+    });
+    assert!(reopen_query_prof.sparse_posting_blocks_read >= 1);
+    assert_eq!(reopen_hits[0].cells[0], (1, Value::Int64(1499)));
+    assert!(reopened.check().is_empty());
+}
+
+#[test]
+fn open_profile_records_v8_decompression_time() {
+    use mongreldb_core::{Database, OpenProfile};
+
+    let dir = tempdir().unwrap();
+    {
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", v8_test_schema()).unwrap();
+        // Enough rows that eager sections (HOT + Bitmap) exceed the Zstd
+        // compression threshold and are stored with CODEC_ZSTD in v8.
+        let rows: Vec<Vec<(u16, Value)>> = (0..500i64)
+            .map(|i| {
+                vec![
+                    (1, Value::Int64(i)),
+                    (2, Value::Bytes(format!("cat_{}", i % 10).into_bytes())),
+                    (3, Value::Bytes(format!("body_doc_{i:04}").into_bytes())),
+                    (4, encode_sparse_pairs(&[(10, 1.0)])),
+                ]
+            })
+            .collect();
+        db.bulk_load("docs", rows).unwrap();
+        db.checkpoint().unwrap();
+    }
+
+    let (reopened, profile) = OpenProfile::capture(|| Database::open(dir.path()).unwrap());
+    assert!(
+        profile.global_idx_decompress_ns > 0,
+        "v8 open with Zstd-compressed eager sections must record global_idx_decompress_ns > 0, got {profile}"
+    );
+    assert_eq!(reopened.table("docs").unwrap().lock().count(), 500);
+}
+
+#[test]
+fn check_reports_missing_mismatched_and_stale_endorsed_checkpoints_distinctly() {
+    use mongreldb_core::Database;
+
+    let make_db = |dir: &std::path::Path| -> u64 {
+        let db = Database::create(dir).unwrap();
+        let tid = db.create_table("docs", v8_test_schema()).unwrap();
+        db.bulk_load(
+            "docs",
+            vec![vec![
+                (1, Value::Int64(1)),
+                (2, Value::Bytes(b"cat".to_vec())),
+                (3, Value::Bytes(b"hello world".to_vec())),
+                (4, encode_sparse_pairs(&[(10, 1.0)])),
+            ]],
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        tid
+    };
+
+    // 1. Missing endorsed checkpoint file -> warning (reopenable via rebuild).
+    {
+        let dir = tempdir().unwrap();
+        let tid = make_db(dir.path());
+        let idx_path = dir
+            .path()
+            .join("tables")
+            .join(tid.to_string())
+            .join("_idx")
+            .join("global.idx");
+        std::fs::remove_file(&idx_path).unwrap();
+
+        let db = Database::open(dir.path()).unwrap();
+        let issues = db.check();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.severity == "warning" && i.description.contains("missing")),
+            "expected warning for missing endorsed checkpoint, got {issues:?}"
+        );
+    }
+
+    // 2. Epoch mismatch between manifest endorsement and on-disk checkpoint -> warning.
+    {
+        let dir = tempdir().unwrap();
+        let tid = make_db(dir.path());
+        let table_dir = dir.path().join("tables").join(tid.to_string());
+        let idx_path = table_dir.join("_idx").join("global.idx");
+        // Snapshot epoch 1 checkpoint bytes, advance table to a newer checkpoint,
+        // then swap the older valid checkpoint file back onto disk.
+        let older_idx_bytes = std::fs::read(&idx_path).unwrap();
+        {
+            let db = Database::open(dir.path()).unwrap();
+            db.bulk_load(
+                "docs",
+                vec![vec![
+                    (1, Value::Int64(2)),
+                    (2, Value::Bytes(b"cat2".to_vec())),
+                    (3, Value::Bytes(b"second doc".to_vec())),
+                    (4, encode_sparse_pairs(&[(20, 1.0)])),
+                ]],
+            )
+            .unwrap();
+            db.checkpoint().unwrap();
+        }
+        std::fs::write(&idx_path, older_idx_bytes).unwrap();
+
+        let db = Database::open(dir.path()).unwrap();
+        let issues = db.check();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.severity == "warning" && i.description.contains("epoch")),
+            "expected warning for epoch mismatch between manifest and checkpoint, got {issues:?}"
+        );
+    }
+
+    // 3. Corrupt on-disk checkpoint -> error.
+    {
+        let dir = tempdir().unwrap();
+        let tid = make_db(dir.path());
+        let idx_path = dir
+            .path()
+            .join("tables")
+            .join(tid.to_string())
+            .join("_idx")
+            .join("global.idx");
+        let mut bytes = std::fs::read(&idx_path).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xFF;
+        std::fs::write(&idx_path, bytes).unwrap();
+
+        let db = Database::open(dir.path()).unwrap();
+        let issues = db.check();
+        assert!(
+            issues.iter().any(|i| i.severity == "error"
+                && i.description.contains("global index checkpoint")),
+            "expected error for corrupted on-disk checkpoint, got {issues:?}"
+        );
+    }
+
+    // 4. Endorsed checkpoint stale relative to a newer published run -> warning.
+    //    Simulate a crash between persisting a newly flushed run at epoch E2 in
+    //    MANIFEST and refreshing `_idx/global.idx` (still endorsed at epoch E1).
+    {
+        let dir = tempdir().unwrap();
+        let tid = make_db(dir.path());
+        let table_dir = dir.path().join("tables").join(tid.to_string());
+        let idx_path = table_dir.join("_idx").join("global.idx");
+        let older_manifest = mongreldb_core::manifest::read(&table_dir, None).unwrap();
+        let older_idx_bytes = std::fs::read(&idx_path).unwrap();
+        {
+            let db = Database::open(dir.path()).unwrap();
+            db.bulk_load(
+                "docs",
+                vec![vec![
+                    (1, Value::Int64(99)),
+                    (2, Value::Bytes(b"cat_stale".to_vec())),
+                    (3, Value::Bytes(b"newer run doc".to_vec())),
+                    (4, encode_sparse_pairs(&[(30, 1.0)])),
+                ]],
+            )
+            .unwrap();
+            db.flush_table("docs").unwrap();
+        }
+        // Roll back `global_idx_epoch` + `_idx/global.idx` to the prior endorsed
+        // epoch while keeping the newer epoch-2 run published in MANIFEST.
+        let mut m = mongreldb_core::manifest::read(&table_dir, None).unwrap();
+        assert!(
+            m.runs.iter().map(|r| r.epoch_created).max().unwrap_or(0)
+                > older_manifest.global_idx_epoch
+        );
+        m.global_idx_epoch = older_manifest.global_idx_epoch;
+        mongreldb_core::manifest::write_atomic(&table_dir, &mut m, None).unwrap();
+        std::fs::write(&idx_path, older_idx_bytes).unwrap();
+
+        let db = Database::open(dir.path()).unwrap();
+        let issues = db.check();
+        assert!(
+            issues
+                .iter()
+                .any(|i| i.severity == "warning" && i.description.contains("stale")),
+            "expected warning for stale endorsed checkpoint vs runs, got {issues:?}"
+        );
+    }
+}

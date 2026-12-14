@@ -470,6 +470,86 @@ mod key {
         cipher.decrypt_page(&nonce, &bytes[12..])
     }
 
+    /// Derive fresh per-checkpoint AEAD + directory-MAC subkeys for v8 global
+    /// index checkpoints from the index DEK and the checkpoint's unique 128-bit
+    /// identity + `(table_id, schema_id, epoch_built)` binding.
+    pub fn derive_v8_idx_keys(
+        idx_dek: &[u8; DEK_LEN],
+        checkpoint_id: &[u8; 16],
+        table_id: u64,
+        schema_id: u64,
+        epoch_built: u64,
+    ) -> (Zeroizing<[u8; DEK_LEN]>, Zeroizing<[u8; DEK_LEN]>) {
+        let hk = hkdf::Hkdf::<sha2::Sha256>::from_prk(&idx_dek[..])
+            .expect("idx_dek is 32 bytes >= HashLen");
+        let mut info = Vec::with_capacity(64);
+        info.extend_from_slice(b"mongreldb/idx-v8/aead/");
+        info.extend_from_slice(checkpoint_id);
+        info.extend_from_slice(&table_id.to_le_bytes());
+        info.extend_from_slice(&schema_id.to_le_bytes());
+        info.extend_from_slice(&epoch_built.to_le_bytes());
+        let mut aead_key = Zeroizing::new([0u8; DEK_LEN]);
+        hk.expand(&info, aead_key.as_mut())
+            .expect("32-byte output <= 255*HashLen");
+
+        let mut mac_info = Vec::with_capacity(64);
+        mac_info.extend_from_slice(b"mongreldb/idx-v8/dmac/");
+        mac_info.extend_from_slice(checkpoint_id);
+        mac_info.extend_from_slice(&table_id.to_le_bytes());
+        mac_info.extend_from_slice(&schema_id.to_le_bytes());
+        mac_info.extend_from_slice(&epoch_built.to_le_bytes());
+        let mut mac_key = Zeroizing::new([0u8; DEK_LEN]);
+        hk.expand(&mac_info, mac_key.as_mut())
+            .expect("32-byte output <= 255*HashLen");
+        (aead_key, mac_key)
+    }
+
+    /// Encrypt one v8 global-index section or directory with AES-256-GCM + AAD.
+    pub fn encrypt_section_with_aad(
+        key: &[u8; DEK_LEN],
+        nonce: &[u8; 12],
+        plaintext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>> {
+        let cipher = crate::encryption::AesCipher::new(&key[..])?;
+        cipher.encrypt_page_with_aad(nonce, plaintext, aad)
+    }
+
+    /// Decrypt and authenticate one v8 global-index section or directory with
+    /// AES-256-GCM + AAD.
+    pub fn decrypt_section_with_aad(
+        key: &[u8; DEK_LEN],
+        nonce: &[u8; 12],
+        ciphertext: &[u8],
+        aad: &[u8],
+    ) -> Result<Vec<u8>> {
+        if ciphertext.len() < 16 {
+            return Err(MongrelError::Decryption(
+                "section ciphertext too short".into(),
+            ));
+        }
+        let cipher = crate::encryption::AesCipher::new(&key[..])?;
+        cipher.decrypt_page_with_aad(nonce, ciphertext, aad)
+    }
+
+    /// Authenticate a v8 checkpoint's cleartext fixed header and encrypted
+    /// directory bytes with HMAC-SHA256 under the checkpoint's derived MAC key.
+    pub fn v8_directory_mac(
+        mac_key: &[u8; DEK_LEN],
+        header: &[u8],
+        directory_bytes: &[u8],
+    ) -> [u8; 32] {
+        use hmac::{KeyInit, Mac};
+        let mut mac = <hmac::Hmac<sha2::Sha256> as KeyInit>::new_from_slice(mac_key)
+            .expect("HMAC accepts any key size");
+        mac.update(b"mongreldb/idx-v8-footer-mac/v1");
+        mac.update(&(header.len() as u64).to_le_bytes());
+        mac.update(header);
+        mac.update(&(directory_bytes.len() as u64).to_le_bytes());
+        mac.update(directory_bytes);
+        mac.finalize().into_bytes().into()
+    }
+
     /// HMAC-SHA256 over a run's metadata (`header ‖ dir ‖ descriptor`, each
     /// length-prefixed) under a KEK-derived key. Binds the *cleartext* run
     /// header, column directory, and encryption descriptor to the key, so an
@@ -643,10 +723,11 @@ mod key {
 }
 
 pub use key::{
-    build_page_nonce, build_run_cipher, decrypt_blob, encrypt_blob, generate_dek, hmac_token,
-    ope_token_f64, ope_token_i64, random_nonce_prefix, random_salt, run_metadata_mac,
-    setup_run_encryption, ColumnKeyDescriptor, EncryptionDescriptor, Kek, ALGO_AES_GCM, SALT_LEN,
-    SCHEME_HMAC_EQ, SCHEME_OPE_RANGE,
+    build_page_nonce, build_run_cipher, decrypt_blob, decrypt_section_with_aad, derive_v8_idx_keys,
+    encrypt_blob, encrypt_section_with_aad, generate_dek, hmac_token, ope_token_f64, ope_token_i64,
+    random_nonce_prefix, random_salt, run_metadata_mac, setup_run_encryption, v8_directory_mac,
+    ColumnKeyDescriptor, EncryptionDescriptor, Kek, ALGO_AES_GCM, SALT_LEN, SCHEME_HMAC_EQ,
+    SCHEME_OPE_RANGE,
 };
 
 /// Per-run encryption material assembled at write/read time: the page cipher

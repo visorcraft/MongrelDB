@@ -20,8 +20,36 @@ use bincode::Options as _;
 use serde::{Deserialize, Serialize};
 use std::io::Read;
 
-const MAX_PAGE_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+pub(crate) const MAX_PAGE_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+/// Maximum encoded (pre-encryption) page size including the 1-byte algorithm
+/// prefix so that adding the 16-byte AES-256-GCM tag still fits within
+/// `sorted_run::MAX_RUN_PAGE_BYTES` (`64 MiB + 32`).
+pub(crate) const MAX_ENCODED_PAGE_BYTES: usize = 64 * 1024 * 1024 + 16;
 const GENERATED_EMBEDDING_TRAILER_MAGIC: &[u8; 4] = b"GEM1";
+
+#[inline]
+fn ensure_raw_page_fits(raw_len: usize) -> Result<()> {
+    if raw_len > MAX_PAGE_DECOMPRESSED_BYTES {
+        return Err(MongrelError::ResourceLimitExceeded {
+            resource: "column page bytes",
+            requested: raw_len,
+            limit: MAX_PAGE_DECOMPRESSED_BYTES,
+        });
+    }
+    Ok(())
+}
+
+#[inline]
+fn ensure_encoded_page_fits(encoded_len: usize) -> Result<()> {
+    if encoded_len > MAX_ENCODED_PAGE_BYTES {
+        return Err(MongrelError::ResourceLimitExceeded {
+            resource: "encoded column page bytes",
+            requested: encoded_len,
+            limit: MAX_ENCODED_PAGE_BYTES,
+        });
+    }
+    Ok(())
+}
 
 /// Encode a column's values into a single page.
 pub fn encode_column(ty: TypeId, values: &[Value]) -> Result<Vec<u8>> {
@@ -393,13 +421,27 @@ fn type_mismatch(ty: TypeId, v: &Value) -> MongrelError {
 // ============================ compressed pages ============================
 
 /// Page-algorithm prefix byte stored at the start of every on-disk page.
-const ALGO_PLAIN: u8 = 0; // uncompressed Plain (back-compat / tests)
-const ALGO_ZSTD_PLAIN: u8 = 1; // Plain-encode then zstd
-const ALGO_ZSTD_DICT: u8 = 2; // dictionary-encode then zstd (low-cardinality Bytes)
-const ALGO_ZSTD_DELTA: u8 = 3; // Int64 delta-encode then zstd (sorted/sequential ints)
-const ALGO_LZ4_PLAIN: u8 = 4; // Plain-encode then LZ4 (hot runs; Phase 15.3)
-const ALGO_LZ4_DICT: u8 = 5; // dictionary-encode then LZ4 (low-cardinality Bytes)
-const ALGO_LZ4_DELTA: u8 = 6; // Int64 delta-encode then LZ4 (sorted/sequential ints)
+pub(crate) const ALGO_PLAIN: u8 = 0; // uncompressed Plain (back-compat / tests)
+pub(crate) const ALGO_ZSTD_PLAIN: u8 = 1; // Plain-encode then zstd
+pub(crate) const ALGO_ZSTD_DICT: u8 = 2; // dictionary-encode then zstd (low-cardinality Bytes)
+pub(crate) const ALGO_ZSTD_DELTA: u8 = 3; // Int64 delta-encode then zstd (sorted/sequential ints)
+pub(crate) const ALGO_LZ4_PLAIN: u8 = 4; // Plain-encode then LZ4 (hot runs; Phase 15.3)
+pub(crate) const ALGO_LZ4_DICT: u8 = 5; // dictionary-encode then LZ4 (low-cardinality Bytes)
+pub(crate) const ALGO_LZ4_DELTA: u8 = 6; // Int64 delta-encode then LZ4 (sorted/sequential ints)
+
+/// Inclusive Zstd compression level bounds validated at public API boundaries.
+pub const MIN_ZSTD_LEVEL: i32 = 1;
+pub const MAX_ZSTD_LEVEL: i32 = 22;
+
+/// Validate an explicit Zstd compression level (`1..=22`).
+pub fn validate_zstd_level(level: i32) -> Result<i32> {
+    if !(MIN_ZSTD_LEVEL..=MAX_ZSTD_LEVEL).contains(&level) {
+        return Err(MongrelError::InvalidArgument(format!(
+            "zstd compression level {level} out of supported range {MIN_ZSTD_LEVEL}..={MAX_ZSTD_LEVEL}"
+        )));
+    }
+    Ok(level)
+}
 
 /// Flag bit OR'd into the algo byte when the fixed-width (Int64/Float64 /
 /// Bytes-offset) payload is little-endian (Phase 15.7). Little-endian is the
@@ -435,6 +477,7 @@ pub enum Compress {
     Lz4,
 }
 
+#[cfg(test)]
 fn zstd_compress(data: &[u8]) -> Result<Vec<u8>> {
     zstd_compress_level(data, 3)
 }
@@ -444,15 +487,11 @@ fn zstd_compress(data: &[u8]) -> Result<Vec<u8>> {
 /// to level 3. `level < 0` is the sentinel for "no compression" (raw `Plain`
 /// pages) used by [`Table::bulk_load_fast`].
 fn zstd_compress_level(data: &[u8], level: i32) -> Result<Vec<u8>> {
-    if data.len() > MAX_PAGE_DECOMPRESSED_BYTES {
-        return Err(MongrelError::ResourceLimitExceeded {
-            resource: "column page bytes",
-            requested: data.len(),
-            limit: MAX_PAGE_DECOMPRESSED_BYTES,
-        });
-    }
-    zstd::encode_all(data, level)
-        .map_err(|e| MongrelError::InvalidArgument(format!("zstd compress: {e}")))
+    ensure_raw_page_fits(data.len())?;
+    let compressed = zstd::encode_all(data, level)
+        .map_err(|e| MongrelError::InvalidArgument(format!("zstd compress: {e}")))?;
+    ensure_encoded_page_fits(1usize.saturating_add(compressed.len()))?;
+    Ok(compressed)
 }
 
 /// LZ4 block compression (Phase 15.3). `lz4_flex` stores only the compressed
@@ -462,6 +501,31 @@ fn zstd_compress_level(data: &[u8], level: i32) -> Result<Vec<u8>> {
 /// corrupt-page error.
 fn lz4_compress(data: &[u8]) -> Vec<u8> {
     lz4_flex::block::compress_prepend_size(data)
+}
+
+fn lz4_compress_checked(data: &[u8]) -> Result<Vec<u8>> {
+    ensure_raw_page_fits(data.len())?;
+    let compressed = lz4_compress(data);
+    ensure_encoded_page_fits(1usize.saturating_add(compressed.len()))?;
+    Ok(compressed)
+}
+
+fn encode_int64_delta_values(ty: &TypeId, values: &[Value]) -> Result<Vec<u8>> {
+    let validity = validity_bitmap(values);
+    let mut payload = Vec::with_capacity(4 + validity.len() + values.len() * 8);
+    payload.extend_from_slice(&(validity.len() as u32).to_be_bytes());
+    payload.extend_from_slice(&validity);
+    let mut prev = 0i64;
+    for v in values {
+        let cur = match v {
+            Value::Null => 0i64,
+            Value::Int64(x) => *x,
+            other => return Err(type_mismatch(ty.clone(), other)),
+        };
+        payload.extend_from_slice(&cur.wrapping_sub(prev).to_be_bytes());
+        prev = cur;
+    }
+    Ok(payload)
 }
 
 /// Ceiling on a decompressed page payload, derived from the logical page shape
@@ -530,28 +594,69 @@ fn zstd_decompress(data: &[u8], max_bytes: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Encode a column page for the chosen [`Encoding`]. The page is self-describing
-/// (a 1-byte algo prefix), so the reader needs no side metadata to decode it.
+/// Encode a column page for the chosen [`Encoding`] and [`Compress`] policy.
+/// The page is self-describing (a 1-byte algo prefix), so readers decode pages
+/// written under any mix of Plain, LZ4, and Zstd levels without side metadata.
+pub fn encode_page_with_compression(
+    ty: TypeId,
+    values: &[Value],
+    encoding: Encoding,
+    compression: Compress,
+) -> Result<Vec<u8>> {
+    if let Compress::Zstd(level) = compression {
+        validate_zstd_level(level)?;
+    }
+    if matches!(compression, Compress::Plain) || matches!(encoding, Encoding::Plain) {
+        let enc = encode_column(ty, values)?;
+        ensure_raw_page_fits(enc.len())?;
+        let mut out = Vec::with_capacity(1 + enc.len());
+        out.push(ALGO_PLAIN);
+        out.extend_from_slice(&enc);
+        ensure_encoded_page_fits(out.len())?;
+        return Ok(out);
+    }
+    if matches!(encoding, Encoding::Dictionary) && matches!(ty, TypeId::Bytes | TypeId::Enum { .. })
+    {
+        let dict = dict_encode_bytes(values);
+        let (algo, compressed) = match compression {
+            Compress::Lz4 => (ALGO_LZ4_DICT, lz4_compress_checked(&dict)?),
+            Compress::Zstd(level) => (ALGO_ZSTD_DICT, zstd_compress_level(&dict, level)?),
+            Compress::Plain => unreachable!(),
+        };
+        let mut out = Vec::with_capacity(1 + compressed.len());
+        out.push(algo);
+        out.extend_from_slice(&compressed);
+        return Ok(out);
+    }
+    if matches!(encoding, Encoding::Delta) && matches!(ty, TypeId::Int64 | TypeId::TimestampNanos) {
+        let payload = encode_int64_delta_values(&ty, values)?;
+        let (algo, compressed) = match compression {
+            Compress::Lz4 => (ALGO_LZ4_DELTA, lz4_compress_checked(&payload)?),
+            Compress::Zstd(level) => (ALGO_ZSTD_DELTA, zstd_compress_level(&payload, level)?),
+            Compress::Plain => unreachable!(),
+        };
+        let mut out = Vec::with_capacity(1 + compressed.len());
+        out.push(algo);
+        out.extend_from_slice(&compressed);
+        return Ok(out);
+    }
+    let enc = encode_column(ty, values)?;
+    let (algo, compressed) = match compression {
+        Compress::Lz4 => (ALGO_LZ4_PLAIN, lz4_compress_checked(&enc)?),
+        Compress::Zstd(level) => (ALGO_ZSTD_PLAIN, zstd_compress_level(&enc, level)?),
+        Compress::Plain => unreachable!(),
+    };
+    let mut out = Vec::with_capacity(1 + compressed.len());
+    out.push(algo);
+    out.extend_from_slice(&compressed);
+    Ok(out)
+}
+
+/// Encode a column page for the chosen [`Encoding`] using the default Zstd(3)
+/// compression policy. The page is self-describing (a 1-byte algo prefix), so
+/// the reader needs no side metadata to decode it.
 pub fn encode_page(ty: TypeId, values: &[Value], encoding: Encoding) -> Result<Vec<u8>> {
-    Ok(match encoding {
-        Encoding::Plain => {
-            let mut out = vec![ALGO_PLAIN];
-            out.extend(encode_column(ty, values)?);
-            out
-        }
-        Encoding::Dictionary if matches!(ty, TypeId::Bytes | TypeId::Enum { .. }) => {
-            let dict = dict_encode_bytes(values);
-            let mut out = vec![ALGO_ZSTD_DICT];
-            out.extend(zstd_compress(&dict)?);
-            out
-        }
-        _ => {
-            let mut out = vec![ALGO_ZSTD_PLAIN];
-            let enc = encode_column(ty, values)?;
-            out.extend(zstd_compress(&enc)?);
-            out
-        }
-    })
+    encode_page_with_compression(ty, values, encoding, Compress::Zstd(3))
 }
 
 /// Decode a self-describing page back into `n` values.
@@ -1657,6 +1762,9 @@ pub fn encode_page_native(
     compress: Compress,
     le: bool,
 ) -> Result<Vec<u8>> {
+    if let Compress::Zstd(level) = compress {
+        validate_zstd_level(level)?;
+    }
     let raw = matches!(compress, Compress::Plain) || matches!(encoding, Encoding::Plain);
     Ok(match (ty.clone(), col) {
         (TypeId::Int64 | TypeId::TimestampNanos, NativeColumn::Int64 { data, validity }) => {
@@ -1683,7 +1791,7 @@ pub fn encode_page_native(
                     } else {
                         append_i64_be(p, data);
                     }
-                })
+                })?
             }
         }
         (
@@ -1699,14 +1807,14 @@ pub fn encode_page_native(
             } else {
                 append_u64_be(p, bits);
             }
-        }),
+        })?,
         (
             TypeId::Bool,
             NativeColumn::Bool {
                 data: bdata,
                 validity,
             },
-        ) => native_plain_page(validity, compress, raw, le, |p| p.extend_from_slice(bdata)),
+        ) => native_plain_page(validity, compress, raw, le, |p| p.extend_from_slice(bdata))?,
         (
             TypeId::Bytes,
             NativeColumn::Bytes {
@@ -1727,7 +1835,7 @@ pub fn encode_page_native(
                         append_u64_be(p, &offs);
                     }
                     p.extend_from_slice(values);
-                })
+                })?
             }
         }
         _ => {
@@ -1742,7 +1850,8 @@ pub fn encode_page_native(
 /// (Phase 15.7) OR's the [`ALGO_LE_FLAG`] into the algo byte so the delta
 /// carrier is decoded as little-endian.
 fn compress_delta_payload(payload: &[u8], compress: Compress, le: bool) -> Result<Vec<u8>> {
-    Ok(match compress {
+    ensure_raw_page_fits(payload.len())?;
+    let out = match compress {
         Compress::Plain => {
             let mut out = vec![algo_with_le(ALGO_PLAIN, le)];
             out.extend_from_slice(payload);
@@ -1755,10 +1864,12 @@ fn compress_delta_payload(payload: &[u8], compress: Compress, le: bool) -> Resul
         }
         Compress::Lz4 => {
             let mut out = vec![algo_with_le(ALGO_LZ4_DELTA, le)];
-            out.extend(lz4_compress(payload));
+            out.extend(lz4_compress_checked(payload)?);
             out
         }
-    })
+    };
+    ensure_encoded_page_fits(out.len())?;
+    Ok(out)
 }
 
 /// Compress a dictionary-encoded Bytes payload under the chosen algorithm. `le`
@@ -1766,7 +1877,8 @@ fn compress_delta_payload(payload: &[u8], compress: Compress, le: bool) -> Resul
 /// dict indices/table are byte-order-agnostic u32s; the flag stays clear so a
 /// reader never tries an LE int path on them).
 fn compress_dict_payload(payload: &[u8], compress: Compress, _le: bool) -> Result<Vec<u8>> {
-    Ok(match compress {
+    ensure_raw_page_fits(payload.len())?;
+    let out = match compress {
         Compress::Plain => {
             let mut out = vec![ALGO_PLAIN];
             out.extend_from_slice(payload);
@@ -1779,10 +1891,12 @@ fn compress_dict_payload(payload: &[u8], compress: Compress, _le: bool) -> Resul
         }
         Compress::Lz4 => {
             let mut out = vec![ALGO_LZ4_DICT];
-            out.extend(lz4_compress(payload));
+            out.extend(lz4_compress_checked(payload)?);
             out
         }
-    })
+    };
+    ensure_encoded_page_fits(out.len())?;
+    Ok(out)
 }
 
 /// Build a plain (non-delta, non-dict) page payload, then compress it under the
@@ -1795,12 +1909,13 @@ fn native_plain_page(
     raw: bool,
     le: bool,
     fill_payload: impl FnOnce(&mut Vec<u8>),
-) -> Vec<u8> {
+) -> Result<Vec<u8>> {
     let mut payload = Vec::new();
     payload.extend_from_slice(&(validity.len() as u32).to_be_bytes());
     payload.extend_from_slice(validity);
     fill_payload(&mut payload);
-    if raw {
+    ensure_raw_page_fits(payload.len())?;
+    let out = if raw {
         let mut out = vec![algo_with_le(ALGO_PLAIN, le)];
         out.extend(payload);
         out
@@ -1808,12 +1923,12 @@ fn native_plain_page(
         match compress {
             Compress::Zstd(level) => {
                 let mut out = vec![algo_with_le(ALGO_ZSTD_PLAIN, le)];
-                out.extend(zstd_compress_level(&payload, level).expect("zstd compress"));
+                out.extend(zstd_compress_level(&payload, level)?);
                 out
             }
             Compress::Lz4 => {
                 let mut out = vec![algo_with_le(ALGO_LZ4_PLAIN, le)];
-                out.extend(lz4_compress(&payload));
+                out.extend(lz4_compress_checked(&payload)?);
                 out
             }
             Compress::Plain => {
@@ -1822,7 +1937,9 @@ fn native_plain_page(
                 out
             }
         }
-    }
+    };
+    ensure_encoded_page_fits(out.len())?;
+    Ok(out)
 }
 
 /// Decode an algo-prefixed page straight to a typed column (no `Value`). The
@@ -2688,5 +2805,183 @@ mod native_tests {
         // Offset exceeding u32::MAX (would silently wrap under `as u32`).
         let p_u64 = make_plain_bytes_page(&[0, (u32::MAX as u64) + 2], b"ab");
         assert!(decode_page_native(TypeId::Bytes, &p_u64, 1).is_err());
+    }
+
+    #[test]
+    fn encode_page_with_compression_emits_expected_algo_prefixes() {
+        let low_card_bytes = vec![
+            Value::Bytes(b"alpha".to_vec()),
+            Value::Bytes(b"alpha".to_vec()),
+            Value::Null,
+            Value::Bytes(b"beta".to_vec()),
+            Value::Bytes(b"alpha".to_vec()),
+        ];
+        let ints = vec![
+            Value::Int64(10),
+            Value::Int64(20),
+            Value::Null,
+            Value::Int64(35),
+        ];
+        let embs = vec![
+            Value::Embedding(vec![1.0, 0.5, -0.25, 0.0]),
+            Value::Null,
+            Value::Embedding(vec![0.0, 1.0, 2.0, -1.0]),
+        ];
+
+        // Plain MUST bypass dictionary & delta and always emit ALGO_PLAIN (0).
+        let p_dict_plain = encode_page_with_compression(
+            TypeId::Bytes,
+            &low_card_bytes,
+            Encoding::Dictionary,
+            Compress::Plain,
+        )
+        .unwrap();
+        assert_eq!(p_dict_plain[0], ALGO_PLAIN);
+        assert_eq!(
+            decode_page(TypeId::Bytes, &p_dict_plain, low_card_bytes.len()).unwrap(),
+            low_card_bytes
+        );
+
+        let p_delta_plain =
+            encode_page_with_compression(TypeId::Int64, &ints, Encoding::Delta, Compress::Plain)
+                .unwrap();
+        assert_eq!(p_delta_plain[0], ALGO_PLAIN);
+        assert_eq!(
+            decode_page(TypeId::Int64, &p_delta_plain, ints.len()).unwrap(),
+            ints
+        );
+
+        // LZ4 emits prefixes 4 (plain), 5 (dict), 6 (delta).
+        let lz4_plain = encode_page_with_compression(
+            TypeId::Embedding { dim: 4 },
+            &embs,
+            Encoding::Zstd,
+            Compress::Lz4,
+        )
+        .unwrap();
+        assert_eq!(lz4_plain[0], ALGO_LZ4_PLAIN);
+        assert_eq!(
+            decode_page(TypeId::Embedding { dim: 4 }, &lz4_plain, embs.len()).unwrap(),
+            embs
+        );
+
+        let lz4_dict = encode_page_with_compression(
+            TypeId::Bytes,
+            &low_card_bytes,
+            Encoding::Dictionary,
+            Compress::Lz4,
+        )
+        .unwrap();
+        assert_eq!(lz4_dict[0], ALGO_LZ4_DICT);
+        assert_eq!(
+            decode_page(TypeId::Bytes, &lz4_dict, low_card_bytes.len()).unwrap(),
+            low_card_bytes
+        );
+
+        let lz4_delta =
+            encode_page_with_compression(TypeId::Int64, &ints, Encoding::Delta, Compress::Lz4)
+                .unwrap();
+        assert_eq!(lz4_delta[0], ALGO_LZ4_DELTA);
+        assert_eq!(
+            decode_page(TypeId::Int64, &lz4_delta, ints.len()).unwrap(),
+            ints
+        );
+
+        // Zstd(1) and Zstd(3) emit prefixes 1 (plain), 2 (dict), 3 (delta).
+        for level in [1, 3] {
+            let z_plain = encode_page_with_compression(
+                TypeId::Int64,
+                &ints,
+                Encoding::Zstd,
+                Compress::Zstd(level),
+            )
+            .unwrap();
+            assert_eq!(z_plain[0], ALGO_ZSTD_PLAIN);
+            assert_eq!(
+                decode_page(TypeId::Int64, &z_plain, ints.len()).unwrap(),
+                ints
+            );
+
+            let z_dict = encode_page_with_compression(
+                TypeId::Bytes,
+                &low_card_bytes,
+                Encoding::Dictionary,
+                Compress::Zstd(level),
+            )
+            .unwrap();
+            assert_eq!(z_dict[0], ALGO_ZSTD_DICT);
+            assert_eq!(
+                decode_page(TypeId::Bytes, &z_dict, low_card_bytes.len()).unwrap(),
+                low_card_bytes
+            );
+
+            let z_delta = encode_page_with_compression(
+                TypeId::Int64,
+                &ints,
+                Encoding::Delta,
+                Compress::Zstd(level),
+            )
+            .unwrap();
+            assert_eq!(z_delta[0], ALGO_ZSTD_DELTA);
+            assert_eq!(
+                decode_page(TypeId::Int64, &z_delta, ints.len()).unwrap(),
+                ints
+            );
+        }
+
+        // Invalid Zstd levels are rejected cleanly.
+        for bad in [-1, 0, 23, 100] {
+            assert!(encode_page_with_compression(
+                TypeId::Int64,
+                &ints,
+                Encoding::Zstd,
+                Compress::Zstd(bad),
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn oversized_page_rejected_without_panic_across_all_codecs() {
+        // Single Bytes value exceeding the 64 MiB page cap must fail cleanly
+        // (never panic or emit an oversized page) across Plain, LZ4, and Zstd
+        // in both value and native encoders.
+        let huge = vec![Value::Bytes(vec![
+            0xABu8;
+            MAX_PAGE_DECOMPRESSED_BYTES + 1024
+        ])];
+        for (enc, comp) in [
+            (Encoding::Plain, Compress::Plain),
+            (Encoding::Zstd, Compress::Plain),
+            (Encoding::Zstd, Compress::Lz4),
+            (Encoding::Zstd, Compress::Zstd(1)),
+            (Encoding::Dictionary, Compress::Lz4),
+            (Encoding::Dictionary, Compress::Zstd(1)),
+        ] {
+            let err = encode_page_with_compression(TypeId::Bytes, &huge, enc, comp)
+                .expect_err("oversized value page must be rejected");
+            assert!(
+                matches!(err, MongrelError::ResourceLimitExceeded { .. }),
+                "expected ResourceLimitExceeded for ({enc:?}, {comp:?}), got {err:?}"
+            );
+        }
+
+        let native_huge = NativeColumn::Bytes {
+            validity: vec![0x01],
+            offsets: vec![0, (MAX_PAGE_DECOMPRESSED_BYTES + 1024) as u32],
+            values: vec![0xCDu8; MAX_PAGE_DECOMPRESSED_BYTES + 1024],
+        };
+        for (enc, comp) in [
+            (Encoding::Plain, Compress::Plain),
+            (Encoding::Zstd, Compress::Lz4),
+            (Encoding::Zstd, Compress::Zstd(1)),
+        ] {
+            let err = encode_page_native(TypeId::Bytes, &native_huge, enc, comp, true)
+                .expect_err("oversized native page must be rejected");
+            assert!(
+                matches!(err, MongrelError::ResourceLimitExceeded { .. }),
+                "expected ResourceLimitExceeded for native ({enc:?}, {comp:?}), got {err:?}"
+            );
+        }
     }
 }

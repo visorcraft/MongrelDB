@@ -44,6 +44,101 @@ pub const RUN_FORMAT_VERSION: u16 = 1;
 pub const RUN_HEADER_VERSION: u16 = 2;
 pub const RUN_HEADER_PAD: usize = 256;
 const MAX_RUN_PAGE_BYTES: u64 = 64 * 1024 * 1024 + 32;
+/// Soft raw-page target used to split large runs across shared row boundaries
+/// so every column stays comfortably below `MAX_RUN_PAGE_BYTES` under Plain,
+/// LZ4, and Zstd compression (including algo prefix and AES-GCM tag overhead).
+const TARGET_PAGE_RAW_BYTES: usize = 32 * 1024 * 1024;
+
+/// Enforce the reader's on-disk and encoded page limits before publishing any
+/// sorted run (shared across both mmap and in-memory writers).
+fn validate_page_size_for_write(
+    column_id: u16,
+    page_seq: usize,
+    encoded_len: usize,
+    on_disk_length: usize,
+) -> Result<()> {
+    if encoded_len == 0 || on_disk_length == 0 {
+        return Err(MongrelError::InvalidArgument(format!(
+            "column {column_id:#x} page {page_seq} is empty"
+        )));
+    }
+    if encoded_len as u64 > MAX_RUN_PAGE_BYTES
+        || on_disk_length as u64 > MAX_RUN_PAGE_BYTES
+        || u32::try_from(encoded_len).is_err()
+        || u32::try_from(on_disk_length).is_err()
+    {
+        return Err(MongrelError::ResourceLimitExceeded {
+            resource: "sorted run page bytes",
+            requested: on_disk_length.max(encoded_len),
+            limit: MAX_RUN_PAGE_BYTES as usize,
+        });
+    }
+    Ok(())
+}
+
+/// Immutable filesystem + header identity for a checksum-verified sorted run.
+///
+/// Consulting a table's `verified_runs` cache requires the opened file to match
+/// the requested `run_id`, header `content_hash`, size, modification time, and
+/// (on Unix) `(dev, ino, ctime)`. Any file swap or modification forces full
+/// SHA-256 reverification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct VerifiedRunIdentity {
+    pub(crate) run_id: u128,
+    pub(crate) content_hash: [u8; 32],
+    pub(crate) len: u64,
+    pub(crate) modified_secs: i64,
+    pub(crate) modified_nanos: u32,
+    #[cfg(unix)]
+    pub(crate) dev: u64,
+    #[cfg(unix)]
+    pub(crate) ino: u64,
+    #[cfg(unix)]
+    pub(crate) ctime_secs: i64,
+    #[cfg(unix)]
+    pub(crate) ctime_nanos: i64,
+}
+
+impl VerifiedRunIdentity {
+    pub(crate) fn from_file(header: &RunHeader, file: &File) -> Result<Self> {
+        let meta = file.metadata()?;
+        let (modified_secs, modified_nanos) = match meta.modified() {
+            Ok(ts) => match ts.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+                Err(e) => {
+                    let d = e.duration();
+                    (-(d.as_secs() as i64), d.subsec_nanos())
+                }
+            },
+            Err(_) => (0, 0),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Ok(Self {
+                run_id: header.run_id,
+                content_hash: header.content_hash,
+                len: meta.len(),
+                modified_secs,
+                modified_nanos,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_secs: meta.ctime(),
+                ctime_nanos: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                run_id: header.run_id,
+                content_hash: header.content_hash,
+                len: meta.len(),
+                modified_secs,
+                modified_nanos,
+            })
+        }
+    }
+}
 
 /// Reserved `(column_id, page_seq)` nonce coordinates for the encrypted
 /// page-stats envelope (see [`RunHeader::encrypted_stats_offset`]). Pages per
@@ -160,10 +255,15 @@ pub(crate) struct VersionedColumnValue {
 /// [`VersionedColumnValue`]: survives the run boundary without losing
 /// `commit_ts`, so cross-run folds can apply
 /// [`VersionStamp::is_newer_than`].
+/// Physical location and version metadata for a snapshot-visible row inside
+/// one sorted run, allowing later column gathers to read directly by
+/// `(page_seq, local_index)` without re-running MVCC page resolution.
 #[derive(Debug, Clone, Copy)]
-pub(crate) struct VersionVisibility {
+pub(crate) struct ResolvedRunVersion {
     pub stamp: VersionStamp,
     pub deleted: bool,
+    pub page_seq: usize,
+    pub local_index: usize,
 }
 
 /// Internal page-pruned probe result: `(epoch, commit_ts, page_seq,
@@ -360,7 +460,9 @@ fn write_run_with_file(
             file.set_len(0)?;
             file.seek(SeekFrom::Start(0))?;
             let (bytes, header) = encode_run_vec(spec, enc, index_trailer)?;
+            crate::catalog::inject_hook("run.write.before")?;
             file.write_all(&bytes)?;
+            crate::catalog::inject_hook("run.sync.before")?;
             file.sync_all()?;
             Ok(header)
         }
@@ -401,9 +503,10 @@ fn write_run_mmap(
     enc: Option<&RunEncryption>,
     index_trailer: Option<&[u8]>,
 ) -> Result<RunHeader> {
+    let plan = plan_run(spec, enc, index_trailer)?;
     let file = OpenOptions::new().create_new(true).write(true).open(path)?;
-    let result = write_run_mmap_file(&file, spec, enc, index_trailer);
-    if result.as_ref().is_err_and(is_mmap_unavailable) {
+    let result = write_run_mmap_file_with_plan(&file, spec, enc, index_trailer, &plan);
+    if result.is_err() {
         drop(file);
         let _ = std::fs::remove_file(path);
     }
@@ -417,6 +520,17 @@ fn write_run_mmap_file(
     index_trailer: Option<&[u8]>,
 ) -> Result<RunHeader> {
     let plan = plan_run(spec, enc, index_trailer)?;
+    write_run_mmap_file_with_plan(file, spec, enc, index_trailer, &plan)
+}
+
+fn write_run_mmap_file_with_plan(
+    file: &File,
+    spec: &RunSpec,
+    enc: Option<&RunEncryption>,
+    index_trailer: Option<&[u8]>,
+    plan: &RunPlan,
+) -> Result<RunHeader> {
+    crate::catalog::inject_hook("run.write.before")?;
     file.set_len(plan.total as u64)?;
     let mut mmap = match unsafe { memmap2::MmapMut::map_mut(file) } {
         Ok(m) => m,
@@ -426,8 +540,9 @@ fn write_run_mmap_file(
             )));
         }
     };
-    let header = place_run(spec, enc, index_trailer, &plan, &mut mmap[..])?;
+    let header = place_run(spec, enc, index_trailer, plan, &mut mmap[..])?;
     mmap.flush()?;
+    crate::catalog::inject_hook("run.sync.before")?;
     file.sync_all()?;
     Ok(header)
 }
@@ -485,6 +600,7 @@ fn plan_run(
                 )));
             }
             let odl = on_disk_len(page.len(), encrypted);
+            validate_page_size_for_write(col.column_id, ps, page.len(), odl)?;
             jobs.push((ci, ps, cursor, odl));
             let mut stat = col.page_stats.get(ps).cloned().unwrap_or(PageStat {
                 first_row_id: 0,
@@ -738,9 +854,20 @@ fn write_run_vec(
     index_trailer: Option<&[u8]>,
 ) -> Result<RunHeader> {
     let (buf, header) = encode_run_vec(spec, enc, index_trailer)?;
+    crate::catalog::inject_hook("run.write.before")?;
+    let path = path.as_ref();
     let mut file = OpenOptions::new().create_new(true).write(true).open(path)?;
-    file.write_all(&buf)?;
-    file.sync_all()?;
+    let write_res: Result<()> = (|| {
+        file.write_all(&buf)?;
+        crate::catalog::inject_hook("run.sync.before")?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(err);
+    }
     Ok(header)
 }
 
@@ -773,6 +900,7 @@ fn encode_run_vec(
                 )?,
                 None => page.clone(),
             };
+            validate_page_size_for_write(col.column_id, page_seq, page.len(), on_disk.len())?;
             let offset = buf.len() as u64;
             buf.write_all(&on_disk)?;
             content_hasher.update(&on_disk);
@@ -1131,17 +1259,41 @@ fn read_header_from_file(file: &mut File) -> Result<RunHeader> {
             got: footer[..8].try_into().unwrap(),
         });
     }
+    let t_sha = crate::trace::OpenProfile::capturing().then(std::time::Instant::now);
+    // Single-pass dual SHA-256: compute both the full-file footer digest
+    // `[0..footer_offset]` and the content digest `[RUN_HEADER_PAD..column_dir_offset]`
+    // in one sequential scan without re-reading the file.
     let mut hasher = Sha256::new();
+    let mut content = Sha256::new();
     file.seek(SeekFrom::Start(0))?;
+    let content_start = RUN_HEADER_PAD as u64;
+    let content_end = header.column_dir_offset;
+    let mut pos = 0u64;
     let mut remaining = header.footer_offset;
     let mut buffer = [0u8; 64 * 1024];
     while remaining != 0 {
         let length = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
-        file.read_exact(&mut buffer[..length])?;
-        hasher.update(&buffer[..length]);
+        let chunk = &mut buffer[..length];
+        file.read_exact(chunk)?;
+        hasher.update(&*chunk);
+        let chunk_end = pos + length as u64;
+        if chunk_end > content_start && pos < content_end {
+            let lo = usize::try_from(content_start.saturating_sub(pos)).unwrap();
+            let hi = usize::try_from(content_end.min(chunk_end) - pos).unwrap();
+            content.update(&chunk[lo..hi]);
+        }
+        pos = chunk_end;
         remaining -= length as u64;
     }
     let computed: [u8; 32] = hasher.finalize().into();
+    let content_hash: [u8; 32] = content.finalize().into();
+    if let Some(t) = t_sha {
+        crate::trace::OpenProfile::record(|p| {
+            p.run_checksum_ns = p
+                .run_checksum_ns
+                .saturating_add(t.elapsed().as_nanos() as u64);
+        });
+    }
     let stored: [u8; 32] = footer[16..].try_into().unwrap();
     if computed != stored {
         return Err(MongrelError::ChecksumMismatch {
@@ -1150,16 +1302,6 @@ fn read_header_from_file(file: &mut File) -> Result<RunHeader> {
             context: "sorted run footer".into(),
         });
     }
-    file.seek(SeekFrom::Start(RUN_HEADER_PAD as u64))?;
-    let mut remaining = header.column_dir_offset - RUN_HEADER_PAD as u64;
-    let mut content = Sha256::new();
-    while remaining != 0 {
-        let length = usize::try_from(remaining.min(buffer.len() as u64)).unwrap();
-        file.read_exact(&mut buffer[..length])?;
-        content.update(&buffer[..length]);
-        remaining -= length as u64;
-    }
-    let content_hash: [u8; 32] = content.finalize().into();
     if content_hash != header.content_hash {
         return Err(MongrelError::ChecksumMismatch {
             expected: u64::from_be_bytes(header.content_hash[..8].try_into().unwrap()),
@@ -1437,6 +1579,12 @@ impl<'a> RunWriter<'a> {
         self
     }
 
+    /// Set the explicit per-page compression policy for this run.
+    pub fn with_compression(mut self, compression: columnar::Compress) -> Self {
+        self.compress = compression;
+        self
+    }
+
     /// Mark this run as "clean" (one version per RowId, no tombstones, ascending
     /// row_ids). Only set when the caller constructs the system columns so by
     /// construction (typed bulk load of fresh, contiguous row_ids; compaction
@@ -1505,7 +1653,7 @@ impl<'a> RunWriter<'a> {
             NativeColumn::Int64 { data, .. } => data.as_slice(),
             _ => &[],
         };
-        let bounds = page_bounds(row_ids);
+        let bounds = page_bounds_for_native(row_ids, user_columns);
         let compress = self.compress;
         let le = self.le;
         let plain = matches!(compress, columnar::Compress::Plain);
@@ -1648,6 +1796,7 @@ impl<'a> RunWriter<'a> {
         file: Option<File>,
         rows: &[Row],
     ) -> Result<RunHeader> {
+        crate::catalog::inject_hook("run.encode.before")?;
         let n = rows.len();
         // System columns.
         let mut row_ids = Vec::with_capacity(n);
@@ -1667,11 +1816,12 @@ impl<'a> RunWriter<'a> {
         let learned_trailer = build_learned_trailer(&row_ids);
         let (min_rid, max_rid) = row_id_bounds(rows);
         let row_id_i64: Vec<i64> = rows.iter().map(|r| r.row_id.0 as i64).collect();
-        let bounds = page_bounds(&row_id_i64);
+        let bounds = page_bounds_for_rows(rows, &row_id_i64, self.schema, has_commit_ts);
 
+        let compress = self.compress;
         let mut columns: Vec<ColumnPayload> =
             Vec::with_capacity(3 + usize::from(has_commit_ts) + self.schema.columns.len());
-        let (pages, stats, enc) = value_column_pages(TypeId::Int64, &row_ids, &bounds)?;
+        let (pages, stats, enc) = value_column_pages(TypeId::Int64, &row_ids, &bounds, compress)?;
         columns.push(ColumnPayload {
             column_id: SYS_ROW_ID,
             type_id_tag: type_tag(&TypeId::Int64),
@@ -1679,7 +1829,7 @@ impl<'a> RunWriter<'a> {
             pages,
             page_stats: stats,
         });
-        let (pages, stats, enc) = value_column_pages(TypeId::Int64, &epochs, &bounds)?;
+        let (pages, stats, enc) = value_column_pages(TypeId::Int64, &epochs, &bounds, compress)?;
         columns.push(ColumnPayload {
             column_id: SYS_EPOCH,
             type_id_tag: type_tag(&TypeId::Int64),
@@ -1687,7 +1837,7 @@ impl<'a> RunWriter<'a> {
             pages,
             page_stats: stats,
         });
-        let (pages, stats, enc) = value_column_pages(TypeId::Bool, &deleted, &bounds)?;
+        let (pages, stats, enc) = value_column_pages(TypeId::Bool, &deleted, &bounds, compress)?;
         columns.push(ColumnPayload {
             column_id: SYS_DELETED,
             type_id_tag: type_tag(&TypeId::Bool),
@@ -1696,7 +1846,8 @@ impl<'a> RunWriter<'a> {
             page_stats: stats,
         });
         if has_commit_ts {
-            let (pages, stats, enc) = value_column_pages(TypeId::Bytes, &commit_ts_vals, &bounds)?;
+            let (pages, stats, enc) =
+                value_column_pages(TypeId::Bytes, &commit_ts_vals, &bounds, compress)?;
             columns.push(ColumnPayload {
                 column_id: SYS_COMMIT_TS,
                 type_id_tag: type_tag(&TypeId::Bytes),
@@ -1711,7 +1862,8 @@ impl<'a> RunWriter<'a> {
                 .iter()
                 .map(|r| r.columns.get(&cdef.id).cloned().unwrap_or(Value::Null))
                 .collect();
-            let (pages, stats, encoding) = value_column_pages(cdef.ty.clone(), &vals, &bounds)?;
+            let (pages, stats, encoding) =
+                value_column_pages(cdef.ty.clone(), &vals, &bounds, compress)?;
             columns.push(ColumnPayload {
                 column_id: cdef.id,
                 type_id_tag: type_tag(&cdef.ty),
@@ -1789,20 +1941,123 @@ pub(crate) fn be_f64(b: Option<&[u8]>) -> Option<f64> {
 /// keep per-page overhead negligible. ~16 pages per 1M-row column.
 const PAGE_ROWS: usize = 65_536;
 
-/// `(start, end, first_row_id, last_row_id)` for each page, derived from the
-/// actual row-id column so flush paths with non-contiguous ids stay correct.
-fn page_bounds(row_ids: &[i64]) -> Vec<(usize, usize, u64, u64)> {
+fn estimate_value_page_bytes(value: &Value) -> usize {
+    match value {
+        Value::Null => 8,
+        Value::Bool(_) => 1,
+        Value::Int64(_) | Value::Float64(_) => 8,
+        Value::Decimal(_) | Value::Uuid(_) => 16,
+        Value::Interval { .. } => 20,
+        Value::Bytes(b) | Value::Json(b) => b.len().saturating_add(8),
+        Value::Embedding(v) => v.len().saturating_mul(4),
+        Value::GeneratedEmbedding(g) => g.vector.len().saturating_mul(4).saturating_add(256),
+    }
+}
+
+/// Shared byte-aware page boundaries across all columns in `RunWriter`.
+/// Splits before either `PAGE_ROWS` or `TARGET_PAGE_RAW_BYTES` is exceeded for
+/// any column so Plain/LZ4/Zstd pages stay well below `MAX_RUN_PAGE_BYTES`.
+fn page_bounds_for_rows(
+    rows: &[Row],
+    row_ids: &[i64],
+    schema: &Schema,
+    has_commit_ts: bool,
+) -> Vec<(usize, usize, u64, u64)> {
     let n = row_ids.len();
     if n == 0 {
         return vec![(0, 0, 0, 0)];
     }
+    const BASE_OVERHEAD: usize = 4 + PAGE_ROWS.div_ceil(8) + 16;
+    let mut col_bytes = vec![BASE_OVERHEAD; schema.columns.len() + usize::from(has_commit_ts)];
     let mut out = Vec::new();
-    let mut start = 0;
-    while start < n {
-        let end = (start + PAGE_ROWS).min(n);
-        out.push((start, end, row_ids[start] as u64, row_ids[end - 1] as u64));
-        start = end;
+    let mut start = 0usize;
+    for (i, row) in rows.iter().enumerate() {
+        let mut would_exceed = i - start >= PAGE_ROWS;
+        if !would_exceed && i > start {
+            for (idx, cdef) in schema.columns.iter().enumerate() {
+                let add = row
+                    .columns
+                    .get(&cdef.id)
+                    .map_or(8, estimate_value_page_bytes);
+                if col_bytes[idx].saturating_add(add) > TARGET_PAGE_RAW_BYTES {
+                    would_exceed = true;
+                    break;
+                }
+            }
+            if !would_exceed && has_commit_ts {
+                let ts_slot = schema.columns.len();
+                if col_bytes[ts_slot].saturating_add(32) > TARGET_PAGE_RAW_BYTES {
+                    would_exceed = true;
+                }
+            }
+        }
+        if would_exceed {
+            out.push((start, i, row_ids[start] as u64, row_ids[i - 1] as u64));
+            start = i;
+            col_bytes.fill(BASE_OVERHEAD);
+        }
+        for (idx, cdef) in schema.columns.iter().enumerate() {
+            let add = row
+                .columns
+                .get(&cdef.id)
+                .map_or(8, estimate_value_page_bytes);
+            col_bytes[idx] = col_bytes[idx].saturating_add(add);
+        }
+        if has_commit_ts {
+            let ts_slot = schema.columns.len();
+            col_bytes[ts_slot] = col_bytes[ts_slot].saturating_add(32);
+        }
     }
+    out.push((start, n, row_ids[start] as u64, row_ids[n - 1] as u64));
+    out
+}
+
+/// Shared byte-aware page boundaries across all columns in `NativeRunWriter`.
+fn page_bounds_for_native(
+    row_ids: &[i64],
+    user_columns: &[(u16, columnar::NativeColumn)],
+) -> Vec<(usize, usize, u64, u64)> {
+    let n = row_ids.len();
+    if n == 0 {
+        return vec![(0, 0, 0, 0)];
+    }
+    const BASE_OVERHEAD: usize = 4 + PAGE_ROWS.div_ceil(8) + 16;
+    let mut col_bytes = vec![BASE_OVERHEAD; user_columns.len()];
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let row_bytes = |col: &columnar::NativeColumn, i: usize| -> usize {
+        match col {
+            columnar::NativeColumn::Int64 { .. } | columnar::NativeColumn::Float64 { .. } => 8,
+            columnar::NativeColumn::Bool { .. } => 1,
+            columnar::NativeColumn::Bytes { offsets, .. } => {
+                let len = offsets
+                    .get(i + 1)
+                    .and_then(|end| end.checked_sub(offsets[i]))
+                    .unwrap_or(0) as usize;
+                len.saturating_add(8)
+            }
+        }
+    };
+    for i in 0..n {
+        let mut would_exceed = i - start >= PAGE_ROWS;
+        if !would_exceed && i > start {
+            for (idx, (_, col)) in user_columns.iter().enumerate() {
+                if col_bytes[idx].saturating_add(row_bytes(col, i)) > TARGET_PAGE_RAW_BYTES {
+                    would_exceed = true;
+                    break;
+                }
+            }
+        }
+        if would_exceed {
+            out.push((start, i, row_ids[start] as u64, row_ids[i - 1] as u64));
+            start = i;
+            col_bytes.fill(BASE_OVERHEAD);
+        }
+        for (idx, (_, col)) in user_columns.iter().enumerate() {
+            col_bytes[idx] = col_bytes[idx].saturating_add(row_bytes(col, i));
+        }
+    }
+    out.push((start, n, row_ids[start] as u64, row_ids[n - 1] as u64));
     out
 }
 
@@ -1840,18 +2095,28 @@ fn native_column_pages(
     Ok((pages, stats))
 }
 
-/// Split a `Value` column into per-page encoded bytes + stats (flush path).
+/// Split a `Value` column into per-page encoded bytes + stats (flush/compaction path).
 fn value_column_pages(
     ty: TypeId,
     vals: &[Value],
     bounds: &[(usize, usize, u64, u64)],
+    compression: columnar::Compress,
 ) -> Result<(Vec<Vec<u8>>, Vec<PageStat>, Encoding)> {
-    let encoding = choose_encoding(&ty, vals);
+    let encoding = if matches!(compression, columnar::Compress::Plain) {
+        Encoding::Plain
+    } else {
+        choose_encoding(&ty, vals)
+    };
     let mut pages = Vec::with_capacity(bounds.len());
     let mut stats = Vec::with_capacity(bounds.len());
     for &(s, e, frid, lrid) in bounds {
         let chunk = &vals[s..e];
-        pages.push(columnar::encode_page(ty.clone(), chunk, encoding)?);
+        pages.push(columnar::encode_page_with_compression(
+            ty.clone(),
+            chunk,
+            encoding,
+            compression,
+        )?);
         let native = columnar::values_to_native(ty.clone(), chunk);
         stats.push(columnar::page_stat_for(ty.clone(), &native, frid, lrid));
     }
@@ -2226,11 +2491,18 @@ impl RunVisibleVersionCursor {
 
 impl RunReader {
     pub fn open(path: impl AsRef<Path>, schema: Schema, kek: Option<Arc<Kek>>) -> Result<Self> {
-        Self::open_with_cache(path, schema, kek, None, None, 0, None)
+        Self::open_with_cache(path, schema, kek, None, None, 0, None, None)
     }
 
     pub(crate) fn open_file(file: File, schema: Schema, kek: Option<Arc<Kek>>) -> Result<Self> {
-        Self::open_file_with_cache(file, schema, kek, None, None, 0, None, None)
+        Self::open_file_with_cache(file, schema, kek, None, None, 0, None, None, None)
+    }
+
+    /// Capture the immutable filesystem + header identity for this already-
+    /// verified run reader so subsequent opens in the same process can skip
+    /// re-hashing only when the exact underlying file is unchanged.
+    pub(crate) fn verified_identity(&self) -> Result<VerifiedRunIdentity> {
+        VerifiedRunIdentity::from_file(&self.header, &self.file)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2241,7 +2513,10 @@ impl RunReader {
         page_cache: Option<Arc<crate::cache::Sharded<crate::cache::PageCache>>>,
         decoded_cache: Option<Arc<crate::cache::Sharded<crate::cache::DecodedPageCache>>>,
         table_id: u64,
-        verified_runs: Option<&parking_lot::Mutex<std::collections::HashSet<u128>>>,
+        verified_runs: Option<
+            &parking_lot::Mutex<std::collections::HashMap<u128, VerifiedRunIdentity>>,
+        >,
+        expected_run_id: Option<u128>,
     ) -> Result<Self> {
         let path = path.as_ref().to_path_buf();
         let file = crate::durable_file::open_regular_nofollow(&path)?;
@@ -2253,6 +2528,7 @@ impl RunReader {
             decoded_cache,
             table_id,
             verified_runs,
+            expected_run_id,
             Some(path),
         )
     }
@@ -2265,21 +2541,54 @@ impl RunReader {
         page_cache: Option<Arc<crate::cache::Sharded<crate::cache::PageCache>>>,
         decoded_cache: Option<Arc<crate::cache::Sharded<crate::cache::DecodedPageCache>>>,
         table_id: u64,
-        verified_runs: Option<&parking_lot::Mutex<std::collections::HashSet<u128>>>,
+        verified_runs: Option<
+            &parking_lot::Mutex<std::collections::HashMap<u128, VerifiedRunIdentity>>,
+        >,
+        expected_run_id: Option<u128>,
         path: Option<PathBuf>,
     ) -> Result<Self> {
         let header = match verified_runs {
             Some(cache) => {
-                let header = read_header_fast_from_file(&mut file)?;
-                if cache.lock().contains(&header.run_id) {
-                    header
+                let fast_header = read_header_fast_from_file(&mut file)?;
+                if let Some(expected) = expected_run_id {
+                    if fast_header.run_id != expected {
+                        return Err(MongrelError::InvalidArgument(format!(
+                            "sorted run header run_id {} does not match expected {expected}",
+                            fast_header.run_id
+                        )));
+                    }
+                }
+                let current_id = VerifiedRunIdentity::from_file(&fast_header, &file)?;
+                let cache_hit = cache.lock().get(&fast_header.run_id).copied() == Some(current_id);
+                if cache_hit {
+                    fast_header
                 } else {
                     let verified = read_header_from_file(&mut file)?;
-                    cache.lock().insert(verified.run_id);
+                    if let Some(expected) = expected_run_id {
+                        if verified.run_id != expected {
+                            return Err(MongrelError::InvalidArgument(format!(
+                                "sorted run header run_id {} does not match expected {expected}",
+                                verified.run_id
+                            )));
+                        }
+                    }
+                    let verified_id = VerifiedRunIdentity::from_file(&verified, &file)?;
+                    cache.lock().insert(verified.run_id, verified_id);
                     verified
                 }
             }
-            None => read_header_from_file(&mut file)?,
+            None => {
+                let verified = read_header_from_file(&mut file)?;
+                if let Some(expected) = expected_run_id {
+                    if verified.run_id != expected {
+                        return Err(MongrelError::InvalidArgument(format!(
+                            "sorted run header run_id {} does not match expected {expected}",
+                            verified.run_id
+                        )));
+                    }
+                }
+                verified
+            }
         };
         let mut dir = read_column_dir_from_file(&mut file, &header)?;
         validate_column_directory_layout(&header, &dir)?;
@@ -2355,7 +2664,43 @@ impl RunReader {
         &self.header
     }
 
+    /// Return `(column_id, page_seq, algo_prefix_byte)` for every page in this
+    /// run after decrypting (when encrypted). Used by tests and diagnostics to
+    /// verify the emitted on-disk compression prefix bytes.
+    #[doc(hidden)]
+    pub fn page_algo_prefixes(&mut self) -> Result<Vec<(u16, usize, u8)>> {
+        let specs: Vec<(u16, usize)> = self
+            .dir
+            .iter()
+            .map(|ch| (ch.column_id, ch.page_count as usize))
+            .collect();
+        let mut out = Vec::new();
+        for (column_id, page_count) in specs {
+            for seq in 0..page_count {
+                let page = self.read_page(column_id, seq)?;
+                let prefix = *page
+                    .first()
+                    .ok_or_else(|| MongrelError::InvalidArgument("empty page".into()))?;
+                out.push((column_id, seq, prefix));
+            }
+        }
+        Ok(out)
+    }
+
     pub(crate) fn validate_all_pages(&mut self) -> Result<()> {
+        let t = crate::trace::OpenProfile::capturing().then(std::time::Instant::now);
+        let result = self.validate_all_pages_inner();
+        if let Some(t) = t {
+            crate::trace::OpenProfile::record(|p| {
+                p.run_page_validation_ns = p
+                    .run_page_validation_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            });
+        }
+        result
+    }
+
+    fn validate_all_pages_inner(&mut self) -> Result<()> {
         let mut columns = std::collections::HashSet::with_capacity(self.dir.len());
         let row_header = self.find_header(SYS_ROW_ID)?.clone();
         let expected_rows = row_header
@@ -3186,6 +3531,42 @@ impl RunReader {
         }
     }
 
+    /// Projection-aware counterpart of [`Self::get_version_at`] that decodes
+    /// only the requested user `columns` (or all schema columns when `None`).
+    pub(crate) fn get_version_columns_at(
+        &mut self,
+        row_id: RowId,
+        snapshot: Snapshot,
+        columns: Option<&[u16]>,
+    ) -> Result<Option<(Epoch, Row)>> {
+        match self.find_version_page_at(row_id, snapshot)? {
+            None => Ok(None),
+            Some((epoch, _commit_ts, seq, local_index)) => Ok(Some((
+                Epoch(epoch),
+                self.materialize_columns_in_page(seq, local_index, columns)?,
+            ))),
+        }
+    }
+
+    /// Projection-aware counterpart of [`Self::get_version_stamp_at`].
+    pub(crate) fn get_version_stamp_columns_at(
+        &mut self,
+        row_id: RowId,
+        snapshot: Snapshot,
+        columns: Option<&[u16]>,
+    ) -> Result<Option<(VersionStamp, Row)>> {
+        match self.find_version_page_at(row_id, snapshot)? {
+            None => Ok(None),
+            Some((epoch, commit_ts, seq, local_index)) => Ok(Some((
+                VersionStamp {
+                    epoch: Epoch(epoch),
+                    commit_ts,
+                },
+                self.materialize_columns_in_page(seq, local_index, columns)?,
+            ))),
+        }
+    }
+
     /// Full-Snapshot variant of [`Self::get_version_at`] that preserves
     /// `commit_ts` in the return so cross-run folds can compare candidates
     /// under HLC authority (REM-001). Visibility has already been applied by
@@ -3463,37 +3844,129 @@ impl RunReader {
         Ok(Some((Epoch(epoch), deleted)))
     }
 
-    /// Metadata-preserving counterpart of [`Self::get_version_visibility_at`]
-    /// (REM-001). Returns `commit_ts` so cross-run folds can compare
-    /// candidates by full version stamp rather than epoch alone.
-    pub(crate) fn get_version_visibility_full_at(
+    /// Resolve a row's snapshot-visible version stamp, tombstone flag, and
+    /// physical `(page_seq, local_index)` inside this run so subsequent column
+    /// gathers (TTL, RLS, rerank, projection) read directly without re-finding
+    /// the version page.
+    pub(crate) fn resolve_visible_position_at(
         &mut self,
         row_id: RowId,
         snapshot: Snapshot,
-    ) -> Result<Option<VersionVisibility>> {
-        let Some((epoch, commit_ts, seq, local_index)) =
+    ) -> Result<Option<ResolvedRunVersion>> {
+        let Some((epoch, commit_ts, page_seq, local_index)) =
             self.find_version_page_at(row_id, snapshot)?
         else {
             return Ok(None);
         };
-        let page_rows = self.find_header(SYS_ROW_ID)?.page_stats[seq].row_count as usize;
+        let page_rows = self.find_header(SYS_ROW_ID)?.page_stats[page_seq].row_count as usize;
         let deleted_col = self.decode_page_native_cached(
             self.resolve_type(SYS_DELETED),
             SYS_DELETED,
-            seq,
+            page_seq,
             page_rows,
         )?;
         let deleted = match deleted_col.as_ref() {
             columnar::NativeColumn::Bool { data, .. } => data[local_index] != 0,
             _ => return Err(MongrelError::InvalidArgument("sys deleted not bool".into())),
         };
-        Ok(Some(VersionVisibility {
+        Ok(Some(ResolvedRunVersion {
             stamp: VersionStamp {
                 epoch: Epoch(epoch),
                 commit_ts,
             },
             deleted,
+            page_seq,
+            local_index,
         }))
+    }
+
+    /// Read a single column value at an already-resolved `(page_seq, local_index)`.
+    /// Returns `Ok(None)` if `column_id` is absent from this run (schema evolution).
+    pub(crate) fn value_at_page_position(
+        &mut self,
+        column_id: u16,
+        page_seq: usize,
+        local_index: usize,
+    ) -> Result<Option<Value>> {
+        if !self.dir.iter().any(|h| h.column_id == column_id) {
+            return Ok(None);
+        }
+        let page_rows = self.find_header(SYS_ROW_ID)?.page_stats[page_seq].row_count as usize;
+        let ty = self.resolve_type(column_id);
+        if !matches!(
+            ty,
+            TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
+        ) {
+            return self.decode_non_native_in_page(ty, column_id, page_seq, page_rows, local_index);
+        }
+        Ok(self
+            .decode_page_native_cached(ty, column_id, page_seq, page_rows)?
+            .value_at(local_index))
+    }
+
+    /// Gather values for `local_indices` within a single `(column_id, page_seq)`
+    /// decoding the page at most once. Returns `None` entries when `column_id` is
+    /// absent from this run (schema evolution).
+    pub(crate) fn gather_page_positions(
+        &mut self,
+        column_id: u16,
+        page_seq: usize,
+        local_indices: &[usize],
+    ) -> Result<Vec<Option<Value>>> {
+        if local_indices.is_empty() {
+            return Ok(Vec::new());
+        }
+        if !self.dir.iter().any(|h| h.column_id == column_id) {
+            return Ok(vec![None; local_indices.len()]);
+        }
+        let page_rows = self.find_header(SYS_ROW_ID)?.page_stats[page_seq].row_count as usize;
+        let ty = self.resolve_type(column_id);
+        if matches!(
+            ty,
+            TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
+        ) {
+            let native = self.decode_page_native_cached(ty, column_id, page_seq, page_rows)?;
+            let mut out = Vec::with_capacity(local_indices.len());
+            for &idx in local_indices {
+                out.push(native.value_at(idx));
+            }
+            return Ok(out);
+        }
+        if let TypeId::Embedding { dim } = ty {
+            if let Some(raw) = self.raw_embedding_pages.get(&(column_id, page_seq)) {
+                return Ok(local_indices
+                    .iter()
+                    .map(|&idx| columnar::decode_embedding_from_raw(raw, page_rows, dim, idx))
+                    .collect());
+            }
+            let page = self.read_page(column_id, page_seq)?;
+            if let Some(raw) = columnar::decompress_plain_embedding_page(dim, &page, page_rows)? {
+                const MAX_CACHED_RAW_EMBEDDING_PAGES: usize = 8;
+                let out: Vec<Option<Value>> = local_indices
+                    .iter()
+                    .map(|&idx| columnar::decode_embedding_from_raw(&raw, page_rows, dim, idx))
+                    .collect();
+                if self.raw_embedding_pages.len() >= MAX_CACHED_RAW_EMBEDDING_PAGES {
+                    if let Some(evict_key) = self.raw_embedding_order.pop_front() {
+                        self.raw_embedding_pages.remove(&evict_key);
+                    }
+                }
+                self.raw_embedding_order.push_back((column_id, page_seq));
+                self.raw_embedding_pages.insert((column_id, page_seq), raw);
+                return Ok(out);
+            }
+            let decoded = columnar::decode_page(ty, &page, page_rows)?;
+            return Ok(local_indices
+                .iter()
+                .map(|&idx| decoded.get(idx).cloned())
+                .collect());
+        }
+        let page = self.read_page(column_id, page_seq)?;
+        let decoded = columnar::decode_page(ty, &page, page_rows)?;
+        Ok(local_indices
+            .iter()
+            .map(|&idx| decoded.get(idx).cloned())
+            .collect())
     }
 
     fn decode_non_native_in_page(
@@ -3545,6 +4018,15 @@ impl RunReader {
     /// back to the whole-column path for that column specifically, so this is
     /// never wrong, only sometimes not faster.
     fn materialize_in_page(&mut self, seq: usize, local_index: usize) -> Result<Row> {
+        self.materialize_columns_in_page(seq, local_index, None)
+    }
+
+    fn materialize_columns_in_page(
+        &mut self,
+        seq: usize,
+        local_index: usize,
+        selected_columns: Option<&[u16]>,
+    ) -> Result<Row> {
         let page_rows = self.find_header(SYS_ROW_ID)?.page_stats[seq].row_count as usize;
         let native_at = |slf: &mut Self, column_id: u16| -> Result<Option<Value>> {
             // Absent column (schema evolution: added after this run was
@@ -3580,8 +4062,15 @@ impl RunReader {
         } else {
             None
         };
-        let col_ids: Vec<u16> = self.schema.columns.iter().map(|c| c.id).collect();
-        let mut columns = HashMap::new();
+        let col_ids: Vec<u16> = match selected_columns {
+            Some(cols) => cols
+                .iter()
+                .copied()
+                .filter(|id| self.schema.columns.iter().any(|c| c.id == *id))
+                .collect(),
+            None => self.schema.columns.iter().map(|c| c.id).collect(),
+        };
+        let mut columns = HashMap::with_capacity(col_ids.len());
         for id in col_ids {
             columns.insert(id, native_at(self, id)?.unwrap_or(Value::Null));
         }
@@ -4765,7 +5254,11 @@ impl RunReader {
     /// a single slot. Exact semantics retained: schema-evolved columns absent
     /// from this run read `Value::Null`; deleted rows are still returned (the
     /// caller filters them).
-    pub(crate) fn materialize_batch(&mut self, indices: &[usize]) -> Result<Vec<Row>> {
+    pub(crate) fn materialize_batch_columns(
+        &mut self,
+        indices: &[usize],
+        selected_columns: Option<&[u16]>,
+    ) -> Result<Vec<Row>> {
         if indices.is_empty() {
             return Ok(Vec::new());
         }
@@ -4782,13 +5275,18 @@ impl RunReader {
             Native(columnar::NativeColumn),
             Gathered(Vec<Value>),
         }
-        let mut user: HashMap<u16, BatchColumn> = HashMap::new();
-        let present: Vec<(u16, TypeId)> = self
+        let target_cols: Vec<(u16, TypeId)> = self
             .schema
             .columns
             .iter()
-            .filter(|c| self.dir.iter().any(|h| h.column_id == c.id))
+            .filter(|c| selected_columns.is_none_or(|cols| cols.contains(&c.id)))
             .map(|c| (c.id, c.ty.clone()))
+            .collect();
+        let mut user: HashMap<u16, BatchColumn> = HashMap::with_capacity(target_cols.len());
+        let present: Vec<(u16, TypeId)> = target_cols
+            .iter()
+            .filter(|(id, _)| self.dir.iter().any(|h| h.column_id == *id))
+            .cloned()
             .collect();
         for (id, ty) in present {
             if matches!(
@@ -4866,16 +5364,16 @@ impl RunReader {
             let commit_ts = commit_ts_col
                 .as_ref()
                 .and_then(|col| decode_commit_ts_value(col.value_at(idx).as_ref()));
-            let mut columns = HashMap::with_capacity(self.schema.columns.len());
-            for cdef in self.schema.columns.iter() {
-                let val = match user.get_mut(&cdef.id) {
+            let mut columns = HashMap::with_capacity(target_cols.len());
+            for (cid, _) in &target_cols {
+                let val = match user.get_mut(cid) {
                     Some(BatchColumn::Native(col)) => col.value_at(idx).unwrap_or(Value::Null),
                     Some(BatchColumn::Gathered(vals)) => {
                         std::mem::replace(&mut vals[pos], Value::Null)
                     }
                     None => Value::Null,
                 };
-                columns.insert(cdef.id, val);
+                columns.insert(*cid, val);
             }
             rows.push(Row {
                 row_id,
@@ -5262,8 +5760,9 @@ mod tests {
             .write_native(&path, &[(1, id_col), (2, name_col)], n, 1)
             .unwrap();
 
-        let mut reader = RunReader::open_with_cache(&path, schema(), None, None, None, 0, None)
-            .expect("open reader");
+        let mut reader =
+            RunReader::open_with_cache(&path, schema(), None, None, None, 0, None, None)
+                .expect("open reader");
         assert!(reader.has_mmap(), "test env must support read-only mmap");
         assert_eq!(reader.row_count(), header.row_count as usize);
 
@@ -5317,5 +5816,321 @@ mod tests {
         // same table different run/col/page also differ (sanity)
         assert_ne!(page_cache_key(1, 5, 2, 3), page_cache_key(1, 6, 2, 3));
         assert_ne!(page_cache_key(1, 5, 2, 3), page_cache_key(1, 5, 2, 4));
+    }
+
+    #[test]
+    fn row_writer_propagates_compression_to_system_and_user_columns() {
+        use crate::columnar::{
+            Compress, ALGO_LZ4_DICT, ALGO_LZ4_PLAIN, ALGO_PLAIN, ALGO_ZSTD_DICT, ALGO_ZSTD_PLAIN,
+        };
+        use crate::encryption::Kek;
+        use mongreldb_types::hlc::HlcTimestamp;
+
+        let dir = tempdir().unwrap();
+        let sc = Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "tag".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 3,
+                    name: "payload".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![],
+            colocation: vec![],
+            constraints: Default::default(),
+            clustered: false,
+        };
+        // Mix low-cardinality ("tag" -> dictionary) and unique ("payload" -> plain) bytes,
+        // plus HLC commit_ts to exercise SYS_COMMIT_TS propagation as well.
+        let rows: Vec<Row> = (0..16u64)
+            .map(|i| {
+                let mut cols = std::collections::HashMap::new();
+                cols.insert(1, Value::Int64(i as i64));
+                cols.insert(
+                    2,
+                    if i % 5 == 0 {
+                        Value::Null
+                    } else {
+                        Value::Bytes(if i % 2 == 0 {
+                            b"even".to_vec()
+                        } else {
+                            b"odd".to_vec()
+                        })
+                    },
+                );
+                cols.insert(
+                    3,
+                    Value::Bytes(format!("unique_payload_{i:04}").into_bytes()),
+                );
+                Row {
+                    row_id: RowId(i + 1),
+                    committed_epoch: Epoch(3),
+                    columns: cols,
+                    deleted: false,
+                    commit_ts: Some(HlcTimestamp {
+                        physical_micros: 1000 + i,
+                        logical: 0,
+                        node_tiebreaker: 1,
+                    }),
+                }
+            })
+            .collect();
+
+        let kek = std::sync::Arc::new(Kek::derive("test-pass", &[7u8; 16]).unwrap());
+
+        for encrypted in [false, true] {
+            for (idx, comp) in [
+                Compress::Plain,
+                Compress::Lz4,
+                Compress::Zstd(1),
+                Compress::Zstd(3),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let path = dir.path().join(format!("run_enc{encrypted}_{idx}.sr"));
+                let mut writer =
+                    RunWriter::new(&sc, (idx + 1) as u128, Epoch(3), 0).with_compression(comp);
+                if encrypted {
+                    writer = writer.with_encryption(kek.as_ref(), vec![]);
+                }
+                writer.write(&path, &rows).unwrap();
+
+                // Verify encrypted runs never expose plaintext payload bytes on disk,
+                // even when compression is Compress::Plain!
+                if encrypted {
+                    let raw_disk = std::fs::read(&path).unwrap();
+                    assert!(
+                        !raw_disk
+                            .windows(b"unique_payload_0007".len())
+                            .any(|w| w == b"unique_payload_0007"),
+                        "encrypted Plain run leaked plaintext payload bytes"
+                    );
+                }
+
+                let mut reader = RunReader::open(
+                    &path,
+                    sc.clone(),
+                    if encrypted { Some(kek.clone()) } else { None },
+                )
+                .unwrap();
+                reader.validate_all_pages().unwrap();
+                let prefixes = reader.page_algo_prefixes().unwrap();
+                assert!(prefixes.len() >= 7); // 4 sys cols (incl SYS_COMMIT_TS) + 3 user cols
+                for (cid, _seq, prefix) in &prefixes {
+                    match comp {
+                        Compress::Plain => assert_eq!(
+                            *prefix, ALGO_PLAIN,
+                            "Plain must emit prefix 0 for col {cid}"
+                        ),
+                        Compress::Lz4 => assert!(
+                            matches!(*prefix, ALGO_LZ4_PLAIN | ALGO_LZ4_DICT),
+                            "Lz4 must emit prefix 4/5 for col {cid}, got {prefix}"
+                        ),
+                        Compress::Zstd(_) => assert!(
+                            matches!(*prefix, ALGO_ZSTD_PLAIN | ALGO_ZSTD_DICT),
+                            "Zstd must emit prefix 1/2 for col {cid}, got {prefix}"
+                        ),
+                    }
+                }
+                // Specifically verify low-cardinality Bytes col 2 uses dict under LZ4/Zstd and plain under Plain.
+                let col2_prefix = prefixes.iter().find(|(cid, _, _)| *cid == 2).unwrap().2;
+                match comp {
+                    Compress::Plain => assert_eq!(col2_prefix, ALGO_PLAIN),
+                    Compress::Lz4 => assert_eq!(col2_prefix, ALGO_LZ4_DICT),
+                    Compress::Zstd(_) => assert_eq!(col2_prefix, ALGO_ZSTD_DICT),
+                }
+                assert_eq!(reader.all_rows().unwrap().len(), rows.len());
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_page_rejected_by_both_mmap_and_vec_writers_encrypted_and_plaintext() {
+        let dir = tempdir().unwrap();
+        let kek = Kek::derive("oversize-test-pass", &[9u8; 16]).unwrap();
+
+        // Exactly at MAX_RUN_PAGE_BYTES: plaintext fits, encrypted (+16 GCM tag) exceeds!
+        let boundary_page = vec![0u8; MAX_RUN_PAGE_BYTES as usize];
+        let cols_boundary = vec![ColumnPayload {
+            column_id: SYS_ROW_ID,
+            type_id_tag: type_tag(&TypeId::Int64),
+            encoding: Encoding::Plain,
+            pages: vec![boundary_page],
+            page_stats: Vec::new(),
+        }];
+        let spec_boundary = RunSpec {
+            run_id: 101,
+            schema_id: 0,
+            epoch_created: 1,
+            level: 0,
+            flags: 0,
+            sort_key_column_id: SYS_ROW_ID,
+            row_count: 1,
+            min_row_id: 1,
+            max_row_id: 1,
+            columns: &cols_boundary,
+        };
+        let enc_path = dir.path().join("enc_boundary.sr");
+        let enc = crate::encryption::setup_run_encryption(&kek, &[]).unwrap();
+        let err_mmap = write_run_mmap(&enc_path, &spec_boundary, Some(&enc), None).expect_err(
+            "encrypted boundary page exceeding MAX_RUN_PAGE_BYTES must fail in mmap writer",
+        );
+        assert!(matches!(
+            err_mmap,
+            MongrelError::ResourceLimitExceeded { .. }
+        ));
+        assert!(
+            !enc_path.exists(),
+            "rejected mmap run must not leave a file on disk"
+        );
+        let err_vec = encode_run_vec(&spec_boundary, Some(enc), None).expect_err(
+            "encrypted boundary page exceeding MAX_RUN_PAGE_BYTES must fail in vec writer",
+        );
+        assert!(matches!(
+            err_vec,
+            MongrelError::ResourceLimitExceeded { .. }
+        ));
+
+        // 1 byte over MAX_RUN_PAGE_BYTES fails in BOTH plaintext mmap and vec writers.
+        let over_page = vec![0u8; MAX_RUN_PAGE_BYTES as usize + 1];
+        let cols_over = vec![ColumnPayload {
+            column_id: SYS_ROW_ID,
+            type_id_tag: type_tag(&TypeId::Int64),
+            encoding: Encoding::Plain,
+            pages: vec![over_page],
+            page_stats: Vec::new(),
+        }];
+        let spec_over = RunSpec {
+            run_id: 102,
+            schema_id: 0,
+            epoch_created: 1,
+            level: 0,
+            flags: 0,
+            sort_key_column_id: SYS_ROW_ID,
+            row_count: 1,
+            min_row_id: 1,
+            max_row_id: 1,
+            columns: &cols_over,
+        };
+        let plain_path = dir.path().join("plain_over.sr");
+        let err_plain_mmap = write_run_mmap(&plain_path, &spec_over, None, None)
+            .expect_err("plaintext oversized page must fail in mmap writer");
+        assert!(matches!(
+            err_plain_mmap,
+            MongrelError::ResourceLimitExceeded { .. }
+        ));
+        assert!(!plain_path.exists());
+        let err_plain_vec = encode_run_vec(&spec_over, None, None)
+            .expect_err("plaintext oversized page must fail in vec writer");
+        assert!(matches!(
+            err_plain_vec,
+            MongrelError::ResourceLimitExceeded { .. }
+        ));
+    }
+
+    #[test]
+    fn verified_run_cache_rejects_swapped_file_and_forged_run_id() {
+        let dir = tempdir().unwrap();
+        let sc = schema();
+        let path_a = dir.path().join("r-1.sr");
+        let path_b = dir.path().join("r-2.sr");
+
+        let rows_a = vec![Row::new(RowId(1), Epoch(1))
+            .with_column(1, Value::Int64(10))
+            .with_column(2, Value::Bytes(b"alpha".to_vec()))];
+        let rows_b = vec![Row::new(RowId(1), Epoch(1))
+            .with_column(1, Value::Int64(20))
+            .with_column(2, Value::Bytes(b"beta".to_vec()))];
+        RunWriter::new(&sc, 1, Epoch(1), 0)
+            .write(&path_a, &rows_a)
+            .unwrap();
+        RunWriter::new(&sc, 2, Epoch(1), 0)
+            .write(&path_b, &rows_b)
+            .unwrap();
+
+        let verified = parking_lot::Mutex::new(HashMap::new());
+        // 1. Open run 1 cleanly -> populates VerifiedRunIdentity cache.
+        let r1 = RunReader::open_with_cache(
+            &path_a,
+            sc.clone(),
+            None,
+            None,
+            None,
+            0,
+            Some(&verified),
+            Some(1),
+        )
+        .unwrap();
+        let id1 = r1.verified_identity().unwrap();
+        assert_eq!(id1.run_id, 1);
+        assert_eq!(verified.lock().get(&1), Some(&id1));
+        drop(r1);
+
+        // 2. Opening file with run_id=2 when expected_run_id=Some(1) must fail.
+        let forged_err = RunReader::open_with_cache(
+            &path_b,
+            sc.clone(),
+            None,
+            None,
+            None,
+            0,
+            Some(&verified),
+            Some(1),
+        )
+        .err()
+        .expect("forged run_id header must be rejected");
+        assert!(
+            forged_err.to_string().contains("run_id")
+                && forged_err.to_string().contains("does not match expected"),
+            "unexpected error: {forged_err}"
+        );
+
+        // 3. Corrupt a payload byte in place on r-1.sr WITHOUT changing run_id:
+        //    even though run_id 1 is in `verified`, the file metadata/inode/mtime
+        //    changed so the cache MUST NOT trust it and must catch the bad SHA-256!
+        let mut raw = std::fs::read(&path_a).unwrap();
+        let mid = RUN_HEADER_PAD + 2;
+        raw[mid] ^= 0xFF;
+        let swapped = dir.path().join("r-1.swapped");
+        std::fs::write(&swapped, &raw).unwrap();
+        std::fs::rename(&swapped, &path_a).unwrap();
+
+        let corrupt_err = RunReader::open_with_cache(
+            &path_a,
+            sc.clone(),
+            None,
+            None,
+            None,
+            0,
+            Some(&verified),
+            Some(1),
+        )
+        .err()
+        .expect("swapped/corrupted run file must force full SHA-256 reverification");
+        assert!(
+            matches!(corrupt_err, MongrelError::ChecksumMismatch { .. }),
+            "expected ChecksumMismatch on swapped run file, got {corrupt_err:?}"
+        );
     }
 }

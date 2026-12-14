@@ -3318,6 +3318,7 @@ impl Database {
 
         // CATALOG is only a checkpoint. Authentication must use the
         // authoritative catalog after committed WAL DDL/security replay.
+        let t_wal_read = crate::trace::OpenProfile::capturing().then(std::time::Instant::now);
         let wal_dek = crate::encryption::wal_dek_for(kek.as_deref());
         let recovery_records = crate::wal::SharedWal::replay_durable_with_dek_limited(
             lock.durable_root.as_deref().ok_or_else(|| {
@@ -3337,6 +3338,13 @@ impl Database {
             None,
             &recovery_records,
         )?;
+        if let Some(t) = t_wal_read {
+            crate::trace::OpenProfile::record(|p| {
+                p.open_wal_read_ns = p
+                    .open_wal_read_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            });
+        }
         Self::finish_open(
             root,
             cat,
@@ -3899,6 +3907,7 @@ impl Database {
         let (history_epochs, history_start) =
             read_history_retention(&durable_root, Epoch(cat.db_epoch))?;
         let mut preloaded_indexes = HashMap::<u64, Option<crate::global_idx::LoadedIndexes>>::new();
+        let mut preverified_runs: PreverifiedRunsMap = HashMap::new();
         let open_generation = if existing {
             let checkpoint = recovery_checkpoint.as_ref().ok_or_else(|| {
                 MongrelError::Other("existing open has no catalog recovery checkpoint".into())
@@ -3929,7 +3938,7 @@ impl Database {
                 })
                 .map(|entry| entry.table_id)
                 .collect::<HashSet<_>>();
-            preloaded_indexes = validate_shared_wal_recovery_plan(
+            let (loaded_indexes, verified_runs) = validate_shared_wal_recovery_plan(
                 &durable_root,
                 &cat,
                 &recovered_table_ids,
@@ -3938,6 +3947,8 @@ impl Database {
                 kek.clone(),
                 &recovery_records,
             )?;
+            preloaded_indexes = loaded_indexes;
+            preverified_runs = verified_runs;
             let retained_generation = recovery_records
                 .iter()
                 .filter(|record| record.txn_id != crate::wal::SYSTEM_TXN_ID)
@@ -4191,6 +4202,7 @@ impl Database {
         // advances the shared epoch authority to its manifest epoch, so the
         // final shared watermark is the max across all tables. All of a mounted
         // table's committed records are replayed below from the shared WAL.
+        let t_mount = crate::trace::OpenProfile::capturing().then(std::time::Instant::now);
         let mut tables: HashMap<u64, TableHandle> = HashMap::new();
         for entry in &cat.tables {
             if !matches!(entry.state, TableState::Live) {
@@ -4225,9 +4237,17 @@ impl Database {
                 auth: auth_checker.clone(),
                 read_only,
                 preloaded_idx: preloaded_indexes.remove(&entry.table_id),
+                preverified_runs: preverified_runs.remove(&entry.table_id).unwrap_or_default(),
             };
             let t = Table::open_in(&tdir, ctx)?;
             tables.insert(entry.table_id, TableHandle::new(t));
+        }
+        if let Some(t) = t_mount {
+            crate::trace::OpenProfile::record(|p| {
+                p.open_table_mount_ns = p
+                    .open_table_mount_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            });
         }
 
         // Recover transaction writes from the shared WAL (spec §15). This is the
@@ -4236,7 +4256,15 @@ impl Database {
         // transactions — gated by each table's `flushed_epoch` (records already
         // durable in a run are not re-applied).
         if existing {
+            let t_wal = crate::trace::OpenProfile::capturing().then(std::time::Instant::now);
             recover_shared_wal(&durable_root, &tables, &cat, &epoch, &recovery_records)?;
+            if let Some(t) = t_wal {
+                crate::trace::OpenProfile::record(|p| {
+                    p.wal_replay_ns = p
+                        .wal_replay_ns
+                        .saturating_add(t.elapsed().as_nanos() as u64);
+                });
+            }
             reconcile_recovered_table_metadata(&tables, epoch.visible())?;
             if read_only {
                 crate::replication::reconcile_replica_epoch_durable(
@@ -4250,6 +4278,7 @@ impl Database {
         }
 
         // Persist only after all semantic recovery and table mounting succeeds.
+        let t_bookkeep = crate::trace::OpenProfile::capturing().then(std::time::Instant::now);
         catalog::write_generation(&durable_root, open_generation)?;
         // Storage-mode marker (spec section 5.3): fresh creates record their
         // mode; legacy databases (no marker file) are backfilled as Standalone
@@ -4272,6 +4301,13 @@ impl Database {
         *txn_ids.lock() = next_txn_id;
         let mut lock = lock;
         lock.mark_open()?;
+        if let Some(t) = t_bookkeep {
+            crate::trace::OpenProfile::record(|p| {
+                p.open_bookkeeping_ns = p
+                    .open_bookkeeping_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            });
+        }
 
         // Initialization is complete: recovery, WAL opening, open-generation
         // advancement, and table mounting all happened above, exactly once for
@@ -5390,6 +5426,7 @@ impl Database {
             auth: self.table_auth_checker(),
             read_only: self.read_only,
             preloaded_idx: None,
+            preverified_runs: HashMap::new(),
         };
         let table = Table::create_in(&tdir, entry.schema.clone(), entry.table_id, ctx)?;
         self.tables
@@ -6667,46 +6704,8 @@ impl Database {
         query: &crate::query::Query,
         projection: Option<&[u16]>,
     ) -> Result<Vec<crate::memtable::Row>> {
-        let condition_columns = crate::query::condition_columns(&query.conditions);
-        let catalog_bound = self
-            .principal
-            .read()
-            .as_ref()
-            .is_some_and(|principal| principal.user_id != 0);
-        self.with_authorized_read(
-            table_name,
-            None,
-            catalog_bound,
-            |table, snapshot, allowed, principal| {
-                let allowed_columns = self.select_column_ids_for(table_name, principal)?;
-                self.require_columns_for(
-                    table_name,
-                    crate::auth::ColumnOperation::Select,
-                    &condition_columns,
-                    principal,
-                )?;
-                if let Some(projection) = projection {
-                    self.require_columns_for(
-                        table_name,
-                        crate::auth::ColumnOperation::Select,
-                        projection,
-                        principal,
-                    )?;
-                }
-                let mut rows = table.query_at_with_allowed(query, snapshot, allowed)?;
-                let projection =
-                    projection.map(|columns| columns.iter().copied().collect::<HashSet<_>>());
-                for row in &mut rows {
-                    row.columns.retain(|column, _| {
-                        allowed_columns.contains(column)
-                            && projection
-                                .as_ref()
-                                .is_none_or(|projection| projection.contains(column))
-                    });
-                }
-                self.secure_rows_for(table_name, rows, principal)
-            },
-        )
+        let control = crate::ExecutionControl::new(None);
+        self.query_for_current_principal_controlled(table_name, query, projection, &control)
     }
 
     /// Execute a secured native read with cooperative cancellation across
@@ -6796,24 +6795,67 @@ impl Database {
                         principal,
                     )?;
                 }
-                let rows =
-                    table.query_at_with_allowed_controlled(query, snapshot, allowed, control)?;
-                let projection =
-                    projection.map(|columns| columns.iter().copied().collect::<HashSet<_>>());
-                let mut projected = Vec::with_capacity(rows.len());
-                for (index, mut row) in rows.into_iter().enumerate() {
-                    if index & 255 == 0 {
-                        control.checkpoint()?;
+                let policy_columns: Vec<u16> = {
+                    let catalog = self.catalog.read();
+                    if catalog.security.rls_enabled(table_name) {
+                        self.principal_for_authorized_read(&catalog, principal, false)?
+                            .as_ref()
+                            .map(|p| catalog.security.select_policy_columns(table_name, p))
+                            .unwrap_or_default()
+                    } else {
+                        Vec::new()
                     }
-                    row.columns.retain(|column, _| {
-                        allowed_columns.contains(column)
-                            && projection
-                                .as_ref()
-                                .is_none_or(|projection| projection.contains(column))
-                    });
-                    projected.push(row);
+                };
+                let fetch_columns: Option<Vec<u16>> = if let Some(proj) = projection {
+                    let mut cols: Vec<u16> = proj
+                        .iter()
+                        .copied()
+                        .filter(|cid| allowed_columns.contains(cid))
+                        .collect();
+                    for cid in &policy_columns {
+                        if !cols.contains(cid) {
+                            cols.push(*cid);
+                        }
+                    }
+                    Some(cols)
+                } else if allowed_columns.len() < table.schema().columns.len() {
+                    let mut cols = allowed_columns.clone();
+                    for cid in &policy_columns {
+                        if !cols.contains(cid) {
+                            cols.push(*cid);
+                        }
+                    }
+                    Some(cols)
+                } else {
+                    None
+                };
+                let rows = table.query_at_with_allowed_projected_controlled(
+                    query,
+                    snapshot,
+                    allowed,
+                    fetch_columns.as_deref(),
+                    control,
+                )?;
+                let mut rows =
+                    self.secure_rows_for_with_context(table_name, rows, principal, Some(&context))?;
+                let projection_set =
+                    projection.map(|columns| columns.iter().copied().collect::<HashSet<_>>());
+                let needs_column_filter = projection_set.is_some()
+                    || allowed_columns.len() < table.schema().columns.len();
+                if needs_column_filter {
+                    for (index, row) in rows.iter_mut().enumerate() {
+                        if index & 255 == 0 {
+                            control.checkpoint()?;
+                        }
+                        row.columns.retain(|column, _| {
+                            allowed_columns.contains(column)
+                                && projection_set
+                                    .as_ref()
+                                    .is_none_or(|projection| projection.contains(column))
+                        });
+                    }
                 }
-                self.secure_rows_for_with_context(table_name, projected, principal, Some(&context))
+                Ok(rows)
             },
         )
     }
@@ -6980,6 +7022,25 @@ impl Database {
         self.search_for_principal_with_context(table_name, request, principal.as_ref(), None)
     }
 
+    /// Run a hybrid scored search for the current principal and return the
+    /// exact table [`Schema`] observed on the same authorized read generation.
+    #[doc(hidden)]
+    pub fn search_for_current_principal_with_schema(
+        &self,
+        table_name: &str,
+        request: &crate::query::SearchRequest,
+    ) -> Result<(Vec<crate::query::SearchHit>, Schema)> {
+        let principal = self.principal_snapshot();
+        self.search_for_principal_with_context_inner(
+            table_name,
+            request,
+            principal.as_ref(),
+            None,
+            true,
+        )
+        .map(|(hits, schema)| (hits, schema.expect("schema requested")))
+    }
+
     /// Run a hybrid scored search as an explicitly validated principal.
     ///
     /// Protocol adapters use this after validating their session-bound
@@ -6992,6 +7053,18 @@ impl Database {
         principal: Option<&crate::auth::Principal>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::SearchHit>> {
+        self.search_for_principal_with_context_inner(table_name, request, principal, context, false)
+            .map(|(hits, _)| hits)
+    }
+
+    fn search_for_principal_with_context_inner(
+        &self,
+        table_name: &str,
+        request: &crate::query::SearchRequest,
+        principal: Option<&crate::auth::Principal>,
+        context: Option<&crate::query::AiExecutionContext>,
+        include_schema: bool,
+    ) -> Result<(Vec<crate::query::SearchHit>, Option<Schema>)> {
         let mut columns = crate::query::condition_columns(&request.must);
         for named in &request.retrievers {
             columns.push(named.retriever.column_id());
@@ -7020,42 +7093,22 @@ impl Database {
             context,
             None,
             |table, snapshot, authorization, principal| {
-                self.require_columns_for(
-                    table_name,
-                    crate::auth::ColumnOperation::Select,
-                    &columns,
-                    principal,
-                )?;
-                let hits = table.search_at_with_candidate_authorization_on_generation(
+                let mut hits = table.search_at_with_candidate_authorization_on_generation(
                     request,
                     snapshot,
                     authorization,
                     context,
                 )?;
                 let allowed_columns = self.select_column_ids_for(table_name, principal)?;
-                let mut secured: Vec<crate::query::SearchHit> = Vec::with_capacity(hits.len());
-                for mut hit in hits {
-                    let row = crate::memtable::Row {
-                        row_id: hit.row_id,
-                        committed_epoch: crate::Epoch(0),
-                        columns: hit
-                            .cells
-                            .iter()
-                            .cloned()
-                            .collect::<std::collections::HashMap<u16, crate::Value>>(),
-                        deleted: false,
-                        commit_ts: None,
-                    };
-                    let mut rows = self.secure_rows_for(table_name, vec![row], principal)?;
-                    if let Some(mut row) = rows.pop() {
-                        row.columns
-                            .retain(|column, _| allowed_columns.contains(column));
-                        hit.cells = row.columns.into_iter().collect::<Vec<_>>();
-                        hit.cells.sort_by_key(|(column, _)| *column);
-                        secured.push(hit);
+                if allowed_columns.len() < table.schema().columns.len() {
+                    for hit in &mut hits {
+                        hit.cells
+                            .retain(|(column, _)| allowed_columns.contains(column));
                     }
                 }
-                Ok(secured)
+                self.mask_search_hits_for(table_name, &mut hits, principal)?;
+                let schema = include_schema.then(|| table.schema().clone());
+                Ok((hits, schema))
             },
         )
     }
@@ -14164,7 +14217,18 @@ impl Database {
     /// `.sr` sorted run after validating DDL maintenance authorization and
     /// resolving the live table under coordination locks.
     pub fn flush_table(&self, table_name: &str) -> Result<Epoch> {
+        self.flush_table_with_options(table_name, crate::engine::CheckpointOptions::default())
+    }
+
+    /// Force-flush a single live table's memtable and mutable run to a durable
+    /// `.sr` sorted run using the operation-scoped compression policy in `options`.
+    pub fn flush_table_with_options(
+        &self,
+        table_name: &str,
+        options: crate::engine::CheckpointOptions,
+    ) -> Result<Epoch> {
         self.require(&crate::auth::Permission::Ddl)?;
+        options.compression.validate()?;
         let _operation = self.admit_operation()?;
         let _ddl = self.ddl_lock.lock();
         let _security = self.security_coordinator.gate.read();
@@ -14179,7 +14243,7 @@ impl Database {
         }
         let handle = self.table(table_name)?;
         let mut table = handle.lock();
-        table.force_flush()
+        table.force_flush_with_options(options)
     }
 
     /// Best-effort flush-on-close (§4.4): force-flush every mounted table
@@ -14584,6 +14648,7 @@ impl Database {
             auth: self.table_auth_checker(),
             read_only: self.read_only,
             preloaded_idx: None,
+            preverified_runs: HashMap::new(),
         };
         let table = Table::create_in(&tdir, schema.clone(), table_id, ctx)?;
 
@@ -16098,7 +16163,13 @@ impl Database {
     /// It does NOT clear the exclusive lock — the caller still owns the
     /// database handle.
     pub fn checkpoint(&self) -> Result<()> {
-        self.checkpoint_controlled(|| Ok(()))
+        self.checkpoint_with_options(crate::engine::CheckpointOptions::default())
+    }
+
+    /// Strict database checkpoint using the operation-scoped compression policy
+    /// in `options` for flushed and compacted sorted runs.
+    pub fn checkpoint_with_options(&self, options: crate::engine::CheckpointOptions) -> Result<()> {
+        self.checkpoint_controlled_with_options(options, || Ok(()))
     }
 
     /// Strict checkpoint with a deterministic test hook after every table is
@@ -16108,7 +16179,23 @@ impl Database {
     where
         F: FnOnce() -> Result<()>,
     {
+        self.checkpoint_controlled_with_options(
+            crate::engine::CheckpointOptions::default(),
+            before_wal_reset,
+        )
+    }
+
+    #[doc(hidden)]
+    pub fn checkpoint_controlled_with_options<F>(
+        &self,
+        options: crate::engine::CheckpointOptions,
+        before_wal_reset: F,
+    ) -> Result<()>
+    where
+        F: FnOnce() -> Result<()>,
+    {
         self.require(&crate::auth::Permission::Ddl)?;
+        options.compression.validate()?;
         // S1A-004: admit the checkpoint as one core operation.
         let _operation = self.admit_operation()?;
         // Block cross-table commits and DDL for the full operation. Locking all
@@ -16131,11 +16218,24 @@ impl Database {
             .map(|(table_id, handle)| (*table_id, handle.lock()))
             .collect::<Vec<_>>();
 
+        // Refuse to proceed if any table is already poisoned from an earlier
+        // unrecoverable publish failure.
+        for (_, table) in &tables {
+            if table.is_poisoned() {
+                return Err(MongrelError::Other(
+                    "database is poisoned after an unrecoverable durability error; reopen to recover"
+                        .into(),
+                ));
+            }
+        }
+
         // Strict flush. Any error leaves the old WAL recovery source intact.
+        // Defer derived-index checkpointing until after the compaction step so
+        // tables that compact immediately do not serialize global.idx twice.
         for (_, table) in &mut tables {
             if table.has_pending_writes() || table.memtable_len() > 0 || table.mutable_run_len() > 0
             {
-                table.force_flush()?;
+                table.force_flush_for_checkpoint(options, true)?;
             }
         }
 
@@ -16143,14 +16243,18 @@ impl Database {
         // skipped failure.
         for (_, table) in &mut tables {
             if table.run_count() >= 2 || table.should_compact() {
-                table.compact()?;
+                table.compact_with_options(options)?;
             }
             // Ensure secondary indexes are built and persisted in `_idx/global.idx`
             // so reopening after checkpoint never pays an unnecessary rebuild.
             table.ensure_indexes_complete()?;
             let flushed = table.flushed_epoch();
-            if flushed > 0 && table.global_idx_epoch() < flushed {
+            if flushed > 0
+                && (table.global_idx_epoch() < flushed || table.checkpoint_format_needs_upgrade())
+            {
+                table.build_learned_ranges()?;
                 table.checkpoint_indexes(Epoch(flushed));
+                let _ = table.publish_run_lookup_directory();
             }
         }
 
@@ -16451,6 +16555,94 @@ impl Database {
             // are not orphans.
             for r in &m.retiring {
                 referenced.insert(r.run_id);
+            }
+
+            // Exhaustively verify `_idx/global.idx` using the exact same
+            // endorsement predicate as `Table::open_in`:
+            // - missing endorsed checkpoint -> warning (rebuildable from runs)
+            // - corrupt/tampered on-disk checkpoint -> error
+            // - epoch mismatch or stale runs vs endorsed epoch -> warning
+            if m.global_idx_epoch > 0 {
+                if let Some(control) = control {
+                    control.checkpoint()?;
+                }
+                let newest_run_epoch = m.runs.iter().map(|r| r.epoch_created).max().unwrap_or(0);
+                let idx_path = crate::global_idx::path(&tdir);
+                if !idx_path.exists() {
+                    err(
+                        "warning",
+                        format!(
+                            "endorsed global index checkpoint (epoch {}) is missing; reopen will rebuild from runs",
+                            m.global_idx_epoch
+                        ),
+                    );
+                } else {
+                    let idx_dek = self.kek.as_ref().map(|k| k.derive_idx_key());
+                    match crate::global_idx::verify_exhaustive(
+                        &tdir,
+                        entry.table_id,
+                        &entry.schema,
+                        idx_dek.as_deref(),
+                    ) {
+                        Ok(Some(loaded)) => {
+                            match crate::global_idx::evaluate_endorsement(
+                                m.global_idx_epoch,
+                                newest_run_epoch,
+                                Some(loaded.epoch_built),
+                            ) {
+                                crate::global_idx::CheckpointEndorsement::Accepted
+                                | crate::global_idx::CheckpointEndorsement::NotEndorsed => {}
+                                crate::global_idx::CheckpointEndorsement::EpochMismatch {
+                                    expected_epoch,
+                                    actual_epoch,
+                                } => {
+                                    err(
+                                        "warning",
+                                        format!(
+                                            "global index checkpoint epoch mismatch: manifest endorses epoch {expected_epoch}, checkpoint built at epoch {actual_epoch}"
+                                        ),
+                                    );
+                                }
+                                crate::global_idx::CheckpointEndorsement::StaleVsRuns {
+                                    endorsed_epoch,
+                                    newest_run_epoch,
+                                } => {
+                                    err(
+                                        "warning",
+                                        format!(
+                                            "global index checkpoint is stale: manifest endorses epoch {endorsed_epoch}, but active run created at epoch {newest_run_epoch}"
+                                        ),
+                                    );
+                                }
+                                crate::global_idx::CheckpointEndorsement::MissingOrUnreadable {
+                                    expected_epoch,
+                                } => {
+                                    err(
+                                        "error",
+                                        format!(
+                                            "global index checkpoint endorsed at epoch {expected_epoch} could not be read"
+                                        ),
+                                    );
+                                }
+                            }
+                        }
+                        Ok(None) => {
+                            err(
+                                "error",
+                                "global index checkpoint failed integrity verification (corrupt or invalid)"
+                                    .into(),
+                            );
+                        }
+                        Err(e) => {
+                            err(
+                                "error",
+                                format!(
+                                    "global index checkpoint failed integrity verification: {e}"
+                                ),
+                            );
+                        }
+                    }
+                }
             }
 
             // Orphan `.sr` files present on disk but absent from the manifest.
@@ -16925,6 +17117,10 @@ struct RecoveryValidationTable {
     flushed_epoch: u64,
 }
 
+type PreloadedIndexMap = HashMap<u64, Option<crate::global_idx::LoadedIndexes>>;
+type PreverifiedRunsMap =
+    HashMap<u64, HashMap<u128, (crate::sorted_run::VerifiedRunIdentity, (u64, u64))>>;
+
 fn validate_shared_wal_recovery_plan(
     durable_root: &crate::durable_file::DurableRoot,
     catalog: &Catalog,
@@ -16933,10 +17129,11 @@ fn validate_shared_wal_recovery_plan(
     meta_dek: Option<&[u8; META_DEK_LEN]>,
     kek: Option<Arc<crate::encryption::Kek>>,
     records: &[crate::wal::Record],
-) -> Result<HashMap<u64, Option<crate::global_idx::LoadedIndexes>>> {
+) -> Result<(PreloadedIndexMap, PreverifiedRunsMap)> {
     use crate::wal::{DdlOp, Op};
 
     let mut preloaded_indexes = HashMap::<u64, Option<crate::global_idx::LoadedIndexes>>::new();
+    let mut preverified_runs: PreverifiedRunsMap = HashMap::new();
     let mut tables = HashMap::<u64, RecoveryValidationTable>::new();
     for entry in &catalog.tables {
         if !matches!(entry.state, TableState::Live) {
@@ -16979,6 +17176,7 @@ fn validate_shared_wal_recovery_plan(
             )?;
             preloaded_indexes.insert(entry.table_id, loaded_idx);
             let mut run_ids = HashSet::new();
+            let mut table_verified_runs = HashMap::with_capacity(manifest.runs.len());
             let mut maximum_row_id = None::<u64>;
             for run in &manifest.runs {
                 if run.run_id >= u64::MAX as u128
@@ -17023,6 +17221,7 @@ fn validate_shared_wal_recovery_plan(
                         entry.schema.schema_id,
                     )));
                 }
+                let (min_rid, max_rid) = (header.min_row_id, header.max_row_id);
                 if header.row_count != 0 {
                     maximum_row_id = Some(
                         maximum_row_id
@@ -17030,7 +17229,10 @@ fn validate_shared_wal_recovery_plan(
                     );
                 }
                 reader.validate_all_pages()?;
+                let identity = reader.verified_identity()?;
+                table_verified_runs.insert(run.run_id, (identity, (min_rid, max_rid)));
             }
+            preverified_runs.insert(entry.table_id, table_verified_runs);
             if maximum_row_id.is_some_and(|maximum| manifest.next_row_id <= maximum) {
                 return Err(MongrelError::InvalidArgument(format!(
                     "table {} next_row_id does not advance beyond persisted rows",
@@ -17186,7 +17388,7 @@ fn validate_shared_wal_recovery_plan(
             _ => {}
         }
     }
-    Ok(preloaded_indexes)
+    Ok((preloaded_indexes, preverified_runs))
 }
 
 fn validate_recovery_data_table_plan<'a>(

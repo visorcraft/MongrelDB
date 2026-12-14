@@ -1261,6 +1261,433 @@ fn bound_batch_rejects_concurrent_in_place_add_column_before_commit() {
     assert_eq!(db.table("items").unwrap().lock().count(), 0);
 }
 
+#[test]
+fn checkpoint_and_compaction_propagate_compression_policies_and_preserve_encryption() {
+    use mongreldb_core::sorted_run::RunReader;
+    use mongreldb_core::{CheckpointOptions, RunCompression};
+
+    fn inspect_table_run_prefixes(
+        db_dir: &std::path::Path,
+        table_id: u64,
+        schema: &Schema,
+        passphrase: Option<&str>,
+    ) -> Vec<u8> {
+        let runs_dir = db_dir
+            .join("tables")
+            .join(table_id.to_string())
+            .join("_runs");
+        let kek = passphrase.map(|pw| {
+            let salt_path = db_dir.join("_meta").join("keys");
+            let salt_bytes = std::fs::read(salt_path).unwrap();
+            let salt: [u8; 16] = salt_bytes.try_into().unwrap();
+            std::sync::Arc::new(mongreldb_core::encryption::Kek::derive(pw, &salt).unwrap())
+        });
+        let mut prefixes = Vec::new();
+        for entry in std::fs::read_dir(&runs_dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("sr") {
+                let mut reader = RunReader::open(&p, schema.clone(), kek.clone()).unwrap();
+                for (_, _, prefix) in reader.page_algo_prefixes().unwrap() {
+                    prefixes.push(prefix);
+                }
+            }
+        }
+        assert!(
+            !prefixes.is_empty(),
+            "expected at least one sorted run page"
+        );
+        prefixes
+    }
+
+    // 1. Plaintext database: mix LZ4 flush + Plain flush, then compact to Zstd(1), then reopen.
+    let dir = tempdir().unwrap();
+    let schema = make_schema();
+    let table_id;
+    {
+        let db = Database::create(dir.path()).unwrap();
+        table_id = db.create_table("items", schema.clone()).unwrap();
+        // Reject invalid Zstd levels cleanly.
+        assert!(db
+            .checkpoint_with_options(CheckpointOptions {
+                compression: RunCompression::Zstd(0),
+            })
+            .is_err());
+        assert!(db
+            .flush_table_with_options(
+                "items",
+                CheckpointOptions {
+                    compression: RunCompression::Zstd(23),
+                },
+            )
+            .is_err());
+
+        // Batch 1 -> flush with LZ4.
+        db.bulk_load(
+            "items",
+            (0..20i64)
+                .map(|i| {
+                    vec![
+                        (1, Value::Int64(i)),
+                        (2, Value::Bytes(format!("row_{i}").into_bytes())),
+                    ]
+                })
+                .collect(),
+        )
+        .unwrap();
+        db.flush_table_with_options(
+            "items",
+            CheckpointOptions {
+                compression: RunCompression::Lz4,
+            },
+        )
+        .unwrap();
+        let lz4_prefixes = inspect_table_run_prefixes(dir.path(), table_id, &schema, None);
+        assert!(
+            lz4_prefixes.iter().all(|&b| matches!(b, 4..=6)),
+            "expected LZ4 prefixes (4/5/6), got {lz4_prefixes:?}"
+        );
+
+        // Batch 2 -> flush with Plain (now mixed LZ4 + Plain runs coexist).
+        db.bulk_load(
+            "items",
+            (20..40i64)
+                .map(|i| {
+                    vec![
+                        (1, Value::Int64(i)),
+                        (2, Value::Bytes(format!("row_{i}").into_bytes())),
+                    ]
+                })
+                .collect(),
+        )
+        .unwrap();
+        db.flush_table_with_options(
+            "items",
+            CheckpointOptions {
+                compression: RunCompression::Plain,
+            },
+        )
+        .unwrap();
+        let mixed_prefixes = inspect_table_run_prefixes(dir.path(), table_id, &schema, None);
+        assert!(mixed_prefixes.contains(&0), "expected Plain prefix 0");
+        assert!(
+            mixed_prefixes.iter().any(|&b| matches!(b, 4..=6)),
+            "expected LZ4 prefix alongside Plain"
+        );
+
+        // Checkpoint with Zstd(1) -> compacts the 2 runs into 1 Zstd(1) run + reaps old runs.
+        db.set_history_retention_epochs(0).unwrap();
+        db.checkpoint_with_options(CheckpointOptions {
+            compression: RunCompression::Zstd(1),
+        })
+        .unwrap();
+        let zstd_prefixes = inspect_table_run_prefixes(dir.path(), table_id, &schema, None);
+        assert!(
+            zstd_prefixes.iter().all(|&b| matches!(b, 1..=3)),
+            "expected Zstd prefixes (1/2/3) after compaction checkpoint, got {zstd_prefixes:?}"
+        );
+    }
+    let reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(reopened.table("items").unwrap().lock().count(), 40);
+
+    // 2. Encrypted database with Plain compression: pages are uncompressed (prefix 0)
+    //    inside AES-GCM, NEVER plaintext on disk.
+    let enc_dir = tempdir().unwrap();
+    {
+        let db = Database::create_encrypted(enc_dir.path(), "secret-passphrase").unwrap();
+        let tid = db.create_table("vault", schema.clone()).unwrap();
+        db.bulk_load(
+            "vault",
+            vec![vec![
+                (1, Value::Int64(1)),
+                (2, Value::Bytes(b"top_secret_plain_payload_marker".to_vec())),
+            ]],
+        )
+        .unwrap();
+        db.checkpoint_with_options(CheckpointOptions {
+            compression: RunCompression::Plain,
+        })
+        .unwrap();
+        // Verify prefix 0 after decryption AND zero plaintext leakage on disk.
+        let runs_dir = enc_dir
+            .path()
+            .join("tables")
+            .join(tid.to_string())
+            .join("_runs");
+        for entry in std::fs::read_dir(&runs_dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.extension().and_then(|e| e.to_str()) == Some("sr") {
+                let raw = std::fs::read(&p).unwrap();
+                assert!(
+                    !raw.windows(b"top_secret_plain_payload_marker".len())
+                        .any(|w| w == b"top_secret_plain_payload_marker"),
+                    "encrypted Plain checkpoint leaked plaintext on disk"
+                );
+            }
+        }
+        let prefixes =
+            inspect_table_run_prefixes(enc_dir.path(), tid, &schema, Some("secret-passphrase"));
+        assert!(
+            prefixes.iter().all(|&b| b == 0),
+            "expected Plain prefix 0 inside encrypted run, got {prefixes:?}"
+        );
+    }
+    let enc_reopened = Database::open_encrypted(enc_dir.path(), "secret-passphrase").unwrap();
+    assert_eq!(enc_reopened.table("vault").unwrap().lock().count(), 1);
+}
+
+#[test]
+fn large_bytes_boundary_plaintext_and_encrypted_flush_compact_checkpoint_reopen() {
+    use mongreldb_core::query::{Condition, Query};
+    use mongreldb_core::{CheckpointOptions, RunCompression};
+
+    let schema = Schema {
+        schema_id: 0,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "blob".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+        ],
+        indexes: Vec::new(),
+        colocation: Vec::new(),
+        constraints: Default::default(),
+        clustered: false,
+    };
+
+    // 1,100 rows x 64 KiB = ~70 MiB of incompressible pseudo-random bytes (>64 MiB
+    // MAX_RUN_PAGE_BYTES if placed in a single page!). Shared byte-aware page
+    // splitting must produce multiple readable pages across flush, compaction,
+    // checkpoint, and reopen for Plain, LZ4, and Zstd(1), both plaintext and encrypted.
+    let make_blob = |i: i64| -> Vec<u8> {
+        let mut out = vec![0u8; 64 * 1024];
+        let mut state = (i as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA5A5_5A5A_F0F0_0F0F;
+        for chunk in out.as_chunks_mut::<8>().0 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            chunk.copy_from_slice(&state.to_le_bytes());
+        }
+        out
+    };
+
+    for encrypted in [false, true] {
+        for (mode_idx, compression) in [
+            RunCompression::Plain,
+            RunCompression::Lz4,
+            RunCompression::Zstd(1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let dir = tempdir().unwrap();
+            let opts = CheckpointOptions { compression };
+            {
+                let db = if encrypted {
+                    Database::create_encrypted(dir.path(), "boundary-pass").unwrap()
+                } else {
+                    Database::create(dir.path()).unwrap()
+                };
+                db.create_table("blobs", schema.clone()).unwrap();
+
+                // Batch 1 (1,080 rows = ~69 MiB) -> exceeds 64 MiB directly in NativeRunWriter
+                let batch1: Vec<Vec<(u16, Value)>> = (0..1080i64)
+                    .map(|i| vec![(1, Value::Int64(i)), (2, Value::Bytes(make_blob(i)))])
+                    .collect();
+                db.bulk_load("blobs", batch1).unwrap();
+
+                // Batch 2 (40 rows = ~2.5 MiB) via normal transaction -> force flush with options
+                for i in 1080..1120i64 {
+                    db.transaction(|txn| {
+                        txn.put(
+                            "blobs",
+                            vec![(1, Value::Int64(i)), (2, Value::Bytes(make_blob(i)))],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+                db.flush_table_with_options("blobs", opts).unwrap();
+
+                // Compact + checkpoint (merges all 1,120 rows = ~72 MiB through RunWriter)
+                db.checkpoint_with_options(opts).unwrap();
+                assert!(
+                    db.check().is_empty(),
+                    "check failed before reopen (enc={encrypted}, mode={mode_idx})"
+                );
+            }
+
+            let reopened = if encrypted {
+                Database::open_encrypted(dir.path(), "boundary-pass").unwrap()
+            } else {
+                Database::open(dir.path()).unwrap()
+            };
+            assert!(
+                reopened.check().is_empty(),
+                "check failed after reopen (enc={encrypted}, mode={mode_idx})"
+            );
+            let tbl = reopened.table("blobs").unwrap();
+            let mut tbl = tbl.lock();
+            assert_eq!(tbl.count(), 1120);
+            // Spot-check first, middle, and last row byte-exact after reopen.
+            for probe in [0i64, 549, 1079, 1080, 1119] {
+                let rows = tbl
+                    .query(&Query::new().and(Condition::Range {
+                        column_id: 1,
+                        lo: probe,
+                        hi: probe,
+                    }))
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].columns.get(&2),
+                    Some(&Value::Bytes(make_blob(probe)))
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn failed_spill_preserves_committed_rows_across_checkpoint_retry() {
+    use mongreldb_core::query::{Condition, Query};
+    use mongreldb_core::{CheckpointOptions, RunCompression};
+    use mongreldb_fault::{Action, ScopedGuard};
+    use std::sync::Mutex;
+
+    static FAULT_LOCK: Mutex<()> = Mutex::new(());
+    let _permit = FAULT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let schema = Schema {
+        schema_id: 0,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "val".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+        ],
+        indexes: Vec::new(),
+        colocation: Vec::new(),
+        constraints: Default::default(),
+        clustered: false,
+    };
+
+    for hook in [
+        "spill.create.before",
+        "run.encode.before",
+        "run.write.before",
+        "run.sync.before",
+    ] {
+        for encrypted in [false, true] {
+            let dir = tempdir().unwrap();
+            {
+                let db = if encrypted {
+                    Database::create_encrypted(dir.path(), "spill-retry-pass").unwrap()
+                } else {
+                    Database::create(dir.path()).unwrap()
+                };
+                db.create_table("items", schema.clone()).unwrap();
+
+                // Commit 25 rows into the memtable via normal transactions.
+                for i in 1..=25i64 {
+                    db.transaction(|txn| {
+                        txn.put(
+                            "items",
+                            vec![
+                                (1, Value::Int64(i)),
+                                (2, Value::Bytes(format!("committed_{i}").into_bytes())),
+                            ],
+                        )?;
+                        Ok(())
+                    })
+                    .unwrap();
+                }
+
+                // Inject deterministic failure at the target spill stage.
+                {
+                    let _guard = ScopedGuard::new(hook, Action::Fail);
+                    let err = db
+                        .checkpoint_with_options(CheckpointOptions {
+                            compression: RunCompression::Lz4,
+                        })
+                        .expect_err("checkpoint must fail when spill hook is armed");
+                    assert!(
+                        err.to_string().contains(hook) || err.to_string().contains("fault"),
+                        "expected injected fault for {hook}, got {err}"
+                    );
+                }
+
+                // Rows must still be visible immediately in the live handle AND
+                // retrying checkpoint WITHOUT reopening must persist every row
+                // before resetting the shared WAL!
+                assert_eq!(
+                    db.table("items").unwrap().lock().count(),
+                    25,
+                    "committed rows lost after failed {hook} (enc={encrypted})"
+                );
+                db.checkpoint_with_options(CheckpointOptions {
+                    compression: RunCompression::Lz4,
+                })
+                .expect("retry checkpoint without reopening must succeed");
+                assert_eq!(db.table("items").unwrap().lock().count(), 25);
+                assert!(db.check().is_empty());
+            }
+
+            // Reopen after WAL reset: all 25 rows must be intact in durable runs!
+            let reopened = if encrypted {
+                Database::open_encrypted(dir.path(), "spill-retry-pass").unwrap()
+            } else {
+                Database::open(dir.path()).unwrap()
+            };
+            let tbl = reopened.table("items").unwrap();
+            let mut tbl = tbl.lock();
+            assert_eq!(
+                tbl.count(),
+                25,
+                "committed rows lost across reopen after {hook} retry (enc={encrypted})"
+            );
+            for i in 1..=25i64 {
+                let rows = tbl
+                    .query(&Query::new().and(Condition::Range {
+                        column_id: 1,
+                        lo: i,
+                        hi: i,
+                    }))
+                    .unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(
+                    rows[0].columns.get(&2),
+                    Some(&Value::Bytes(format!("committed_{i}").into_bytes()))
+                );
+            }
+            assert!(reopened.check().is_empty());
+        }
+    }
+}
+
 fn list_all_files(root: &std::path::Path) -> Vec<String> {
     let mut files = Vec::new();
     if root.is_dir() {

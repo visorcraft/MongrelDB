@@ -710,6 +710,67 @@ impl DurableRoot {
         self.write_atomic_with_after(relative, bytes, || {})
     }
 
+    /// Stream an authoritative file into a unique temporary file, fsync it,
+    /// atomically replace `relative`, and fsync the parent directory without
+    /// buffering the entire payload in memory.
+    pub(crate) fn write_atomic_stream<F, E>(
+        &self,
+        relative: impl AsRef<Path>,
+        write_contents: F,
+    ) -> std::result::Result<(), E>
+    where
+        F: FnOnce(&mut std::fs::File) -> std::result::Result<(), E>,
+        E: From<io::Error>,
+    {
+        let relative = relative.as_ref();
+        let (_, name) = checked_parent(relative).map_err(E::from)?;
+        let mut write_contents = Some(write_contents);
+        for _ in 0..128 {
+            let mut nonce = [0_u8; 8];
+            getrandom::fill(&mut nonce)
+                .map_err(|error| E::from(io::Error::other(error.to_string())))?;
+            let suffix = nonce
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>();
+            let temporary = relative.with_file_name(format!(
+                ".{}.tmp-{}-{suffix}",
+                name.to_string_lossy(),
+                std::process::id()
+            ));
+            match self.open_create_new(&temporary) {
+                Ok(mut file) => {
+                    let writer = write_contents.take().ok_or_else(|| {
+                        E::from(io::Error::other("stream writer callback already consumed"))
+                    })?;
+                    let write_res = (|| -> std::result::Result<(), E> {
+                        writer(&mut file)?;
+                        if self.should_sync_eagerly() {
+                            file.sync_all().map_err(E::from)?;
+                        }
+                        Ok(())
+                    })();
+                    drop(file);
+                    if let Err(error) = write_res {
+                        let _ = self.remove_file(&temporary);
+                        return Err(error);
+                    }
+                    let replace_res = self.replace_file_with_after(&temporary, relative, || {});
+                    if replace_res.is_err() {
+                        let _ = self.remove_file(&temporary);
+                    }
+                    return replace_res.map_err(E::from);
+                }
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(E::from(error)),
+            }
+        }
+        Err(E::from(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "could not allocate durable temporary file",
+        )))
+    }
+
     /// Write an authoritative file atomically, invoking `after_publish` once
     /// the replacement is visible and before any later directory-sync error.
     pub(crate) fn write_atomic_with_after<F>(

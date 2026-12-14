@@ -391,8 +391,8 @@ int main(void) {
     assert(build_info != NULL);
     /* Version is checked against CARGO_PKG_VERSION of the linked library
      * after bump-version; print the payload so CI mismatches are obvious. */
-    if (strstr(build_info, "\"engine_version\":\"0.68.0\"") == NULL ||
-        strstr(build_info, "\"query_version\":\"0.68.0\"") == NULL) {
+    if (strstr(build_info, "\"engine_version\":\"0.69.0\"") == NULL ||
+        strstr(build_info, "\"query_version\":\"0.69.0\"") == NULL) {
         fprintf(stderr, "unexpected mongreldb_build_info: %s\n", build_info);
         mongreldb_free_string(build_info);
         return 1;
@@ -713,9 +713,42 @@ int main(void) {
         assert(vepoch > 0);
         mongreldb_txn_free(vtx);
 
-        CHECK(mongreldb_table_flush(vt));
+        CHECK(mongreldb_table_flush_ex(vt, MDB_COMPRESSION_LZ4, 0));
+        /* Non-Zstd modes ignore extreme zstd_level values cleanly. */
+        CHECK(mongreldb_table_flush_ex(vt, MDB_COMPRESSION_PLAIN, INT32_MIN));
+        CHECK(mongreldb_table_flush_ex(vt, MDB_COMPRESSION_DEFAULT, INT32_MAX));
+        /* Null handle and extreme-integer validation checks. */
+        assert(mongreldb_table_flush_ex(NULL, MDB_COMPRESSION_PLAIN, 0) == MDB_ERR_INVALID_ARGUMENT);
+        assert(mongreldb_database_checkpoint_ex(NULL, MDB_COMPRESSION_PLAIN, 0) == MDB_ERR_INVALID_ARGUMENT);
+        expect_invalid(
+            mongreldb_table_flush_ex(vt, 99, 0),
+            "unknown compression mode 99");
+        expect_invalid(
+            mongreldb_table_flush_ex(vt, UINT32_MAX, 0),
+            "unknown compression mode 4294967295");
+        expect_invalid(
+            mongreldb_table_flush_ex(vt, MDB_COMPRESSION_ZSTD, 0),
+            "invalid argument: zstd compression level 0 out of supported range 1..=22");
+        expect_invalid(
+            mongreldb_table_flush_ex(vt, MDB_COMPRESSION_ZSTD, INT32_MIN),
+            "invalid argument: zstd compression level -2147483648 out of supported range 1..=22");
+        expect_invalid(
+            mongreldb_table_flush_ex(vt, MDB_COMPRESSION_ZSTD, 23),
+            "invalid argument: zstd compression level 23 out of supported range 1..=22");
         CHECK(mongreldb_database_set_history_retention_epochs(vdb, 0));
         CHECK(mongreldb_database_gc(vdb));
+        CHECK(mongreldb_database_checkpoint_ex(vdb, MDB_COMPRESSION_ZSTD, 1));
+        CHECK(mongreldb_database_checkpoint_ex(vdb, MDB_COMPRESSION_ZSTD, 22));
+        CHECK(mongreldb_database_checkpoint_ex(vdb, MDB_COMPRESSION_PLAIN, INT32_MAX));
+        expect_invalid(
+            mongreldb_database_checkpoint_ex(vdb, UINT32_MAX, 0),
+            "unknown compression mode 4294967295");
+        expect_invalid(
+            mongreldb_database_checkpoint_ex(vdb, MDB_COMPRESSION_ZSTD, 99),
+            "invalid argument: zstd compression level 99 out of supported range 1..=22");
+        expect_invalid(
+            mongreldb_database_checkpoint_ex(vdb, MDB_COMPRESSION_ZSTD, INT32_MAX),
+            "invalid argument: zstd compression level 2147483647 out of supported range 1..=22");
         CHECK(mongreldb_database_checkpoint(vdb));
 
         uint64_t cnt = 0;

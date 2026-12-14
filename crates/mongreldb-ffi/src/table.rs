@@ -423,6 +423,32 @@ pub unsafe extern "C" fn mongreldb_table_flush(t: mongreldb_table_t) -> i32 {
     }
 }
 
+/// Force-flush a table with an explicit SortedRun compression policy.
+/// `compression` is one of `MDB_COMPRESSION_*`; `zstd_level` (`1..=22`) is
+/// validated and applied when `compression == MDB_COMPRESSION_ZSTD`.
+///
+/// # Safety
+/// `table` must be a valid table handle.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_table_flush_ex(
+    table: mongreldb_table_t,
+    compression: u32,
+    zstd_level: i32,
+) -> i32 {
+    clear();
+    let Some(table) = as_table(table) else {
+        return ErrorCode::InvalidArgument.as_return();
+    };
+    let options = match crate::database::parse_checkpoint_options(compression, zstd_level) {
+        Ok(opts) => opts,
+        Err(code) => return code.as_return(),
+    };
+    match table.db.flush_table_with_options(&table.name, options) {
+        Ok(_) => 0,
+        Err(e) => set_error(&e).as_return(),
+    }
+}
+
 /// Authorized, coordinated bulk load into a table in a single durable
 /// transaction. Preserves authorization, column permissions, CHECK/FK/UNIQUE
 /// constraints, triggers, materialized views, RLS, WITHOUT ROWID clustering,

@@ -67,6 +67,46 @@ impl PgmIndex {
         &self.segments
     }
 
+    pub fn epsilon(&self) -> usize {
+        self.epsilon
+    }
+
+    /// Structural validation of a deserialized PGM index against the sorted
+    /// key array it indexes (`key_count`, `first_key`, `last_key`).
+    pub fn validate(
+        &self,
+        key_count: usize,
+        first_key: Option<u64>,
+        last_key: Option<u64>,
+    ) -> bool {
+        if self.epsilon == 0 || self.epsilon > 1_048_576 {
+            return false;
+        }
+        if key_count == 0 {
+            return self.segments.is_empty();
+        }
+        if self.segments.is_empty() || self.segments.len() > key_count {
+            return false;
+        }
+        if !self
+            .segments
+            .iter()
+            .all(|s| s.slope.is_finite() && s.intercept.is_finite())
+        {
+            return false;
+        }
+        if !self.segments.windows(2).all(|w| w[0].key <= w[1].key) {
+            return false;
+        }
+        let Some(first) = first_key else {
+            return false;
+        };
+        let Some(last) = last_key else {
+            return false;
+        };
+        self.segments[0].key == first && self.segments.last().unwrap().key <= last
+    }
+
     /// Build a PGM-index from points sorted ascending by key, guaranteeing every
     /// point is predicted within `epsilon` positions. Greedy shrinking-cone
     /// segmentation (the PGM-index core construction).

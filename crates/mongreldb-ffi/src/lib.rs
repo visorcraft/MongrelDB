@@ -79,8 +79,8 @@ pub use database::{mongreldb_free_bytes, mongreldb_free_string};
 pub use database::{
     mongreldb_create, mongreldb_create_encrypted, mongreldb_create_encrypted_with_credentials,
     mongreldb_create_table, mongreldb_create_with_credentials, mongreldb_database_checkpoint,
-    mongreldb_database_close, mongreldb_database_compact, mongreldb_database_compact_table,
-    mongreldb_database_free, mongreldb_database_gc,
+    mongreldb_database_checkpoint_ex, mongreldb_database_close, mongreldb_database_compact,
+    mongreldb_database_compact_table, mongreldb_database_free, mongreldb_database_gc,
     mongreldb_database_set_history_retention_epochs, mongreldb_database_table_names,
     mongreldb_drop_table, mongreldb_open, mongreldb_open_encrypted,
     mongreldb_open_encrypted_with_credentials, mongreldb_open_with_credentials,
@@ -128,8 +128,8 @@ pub use table::{
     mongreldb_ann_rerank_result_hit, mongreldb_database_table, mongreldb_result_count,
     mongreldb_result_free, mongreldb_result_row, mongreldb_row_cell, mongreldb_row_cell_count,
     mongreldb_sparse_encode_text_v1, mongreldb_table_ann_rerank, mongreldb_table_bulk_load,
-    mongreldb_table_count, mongreldb_table_delete, mongreldb_table_flush, mongreldb_table_free,
-    mongreldb_table_put, mongreldb_table_put_batch, mongreldb_table_query,
+    mongreldb_table_count, mongreldb_table_delete, mongreldb_table_flush, mongreldb_table_flush_ex,
+    mongreldb_table_free, mongreldb_table_put, mongreldb_table_put_batch, mongreldb_table_query,
 };
 
 // Hybrid search request.
@@ -153,7 +153,7 @@ pub use auth::{
 };
 
 // Public C-facing types (so bindings can reference them by full path).
-pub use database::mongreldb_database_t;
+pub use database::{mongreldb_compression, mongreldb_database_t};
 pub use query::mongreldb_query_t;
 pub use schema::{
     mongreldb_ann_quantization, mongreldb_column_def, mongreldb_fk_action, mongreldb_foreign_key,

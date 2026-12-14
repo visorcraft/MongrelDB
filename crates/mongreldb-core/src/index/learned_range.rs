@@ -213,6 +213,9 @@ impl ColumnLearnedRange {
         } else {
             (self.upper_bound(lo_key), self.lower_bound(hi_key))
         };
+        if start > end || end > self.row_ids.len() {
+            return HashSet::new();
+        }
         self.row_ids[start..end].iter().copied().collect()
     }
 
@@ -232,6 +235,57 @@ impl ColumnLearnedRange {
             row_ids: snap.row_ids,
             pgm: snap.pgm,
         }
+    }
+
+    /// Fallible, schema-aware snapshot constructor validating key/row_id length
+    /// equality, key sort order, epsilon bounds, PGM segment invariants, and
+    /// resource ceilings before installation (never panics on malformed bytes).
+    pub fn try_from_snapshot(
+        snap: ColumnLearnedRangeSnapshot,
+        expected_epsilon: Option<usize>,
+    ) -> crate::Result<Self> {
+        const MAX_LEARNED_RANGE_ENTRIES: usize = 67_108_864;
+        if snap.keys.len() != snap.row_ids.len() {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "learned-range snapshot length mismatch: keys={} row_ids={}",
+                snap.keys.len(),
+                snap.row_ids.len()
+            )));
+        }
+        if snap.keys.len() > MAX_LEARNED_RANGE_ENTRIES {
+            return Err(crate::MongrelError::ResourceLimitExceeded {
+                resource: "learned-range snapshot entries",
+                requested: snap.keys.len(),
+                limit: MAX_LEARNED_RANGE_ENTRIES,
+            });
+        }
+        if !snap.keys.windows(2).all(|w| w[0] <= w[1]) {
+            return Err(crate::MongrelError::InvalidArgument(
+                "learned-range snapshot keys are not sorted non-decreasing".into(),
+            ));
+        }
+        if let Some(eps) = expected_epsilon {
+            if snap.pgm.epsilon() != eps {
+                return Err(crate::MongrelError::InvalidArgument(format!(
+                    "learned-range snapshot epsilon {} != schema epsilon {eps}",
+                    snap.pgm.epsilon()
+                )));
+            }
+        }
+        if !snap.pgm.validate(
+            snap.keys.len(),
+            snap.keys.first().copied(),
+            snap.keys.last().copied(),
+        ) {
+            return Err(crate::MongrelError::InvalidArgument(
+                "learned-range snapshot failed PGM structural validation".into(),
+            ));
+        }
+        Ok(Self {
+            keys: snap.keys,
+            row_ids: snap.row_ids,
+            pgm: snap.pgm,
+        })
     }
 }
 

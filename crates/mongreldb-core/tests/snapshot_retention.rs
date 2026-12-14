@@ -327,6 +327,168 @@ fn superseded_runs_reaped_only_after_min_active_passes() {
     );
 }
 
+#[test]
+fn same_epoch_read_generation_retains_retired_runs_across_compaction_and_checkpoint() {
+    use mongreldb_core::query::{Fusion, NamedRetriever, Retriever, SearchRequest};
+
+    let sparse_schema = Schema {
+        schema_id: 1,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "sparse".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+        ],
+        indexes: vec![IndexDef {
+            name: "idx_sparse".into(),
+            column_id: 2,
+            kind: IndexKind::Sparse,
+            predicate: None,
+            options: IndexOptions::default(),
+        }],
+        colocation: vec![],
+        constraints: Default::default(),
+        clustered: false,
+    };
+
+    let encode_sparse = |pairs: &[(u32, f32)]| -> Value {
+        Value::Bytes(bincode::serialize(&pairs.to_vec()).unwrap())
+    };
+
+    for reclaim_via_checkpoint in [false, true] {
+        let dir = tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("t", sparse_schema.clone()).unwrap();
+
+        let tbl = db.table("t").unwrap();
+        let table_id = db.table_id("t").unwrap();
+        let runs_dir = dir
+            .path()
+            .join("tables")
+            .join(table_id.to_string())
+            .join("_runs");
+
+        tbl.lock().set_mutable_run_spill_bytes(1);
+        for id in [1i64, 2i64] {
+            db.transaction(|t| {
+                t.put(
+                    "t",
+                    vec![
+                        (1, Value::Int64(id)),
+                        (2, encode_sparse(&[(10, id as f32)])),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            tbl.lock().flush().unwrap();
+        }
+        assert_eq!(tbl.lock().run_count(), 2);
+        assert_eq!(count_sr_files(&runs_dir), 2);
+
+        // Pin a `TableReadGeneration` at the current epoch with NO subsequent
+        // writes. Compaction does not advance the data epoch, so the retired
+        // runs carry `retire_epoch == old_snap.epoch`.
+        let (old_gen, old_snap) = tbl.read_generation_with_context(None).unwrap();
+        let pinned_epoch = db.visible_epoch();
+        assert_eq!(old_snap.epoch, pinned_epoch);
+
+        // Checkpoint compacts the 2 runs into 1 and invokes `reap_retiring` at
+        // the exact same epoch! Retired runs MUST stay on disk while `old_gen`
+        // is alive.
+        db.checkpoint().unwrap();
+        assert_eq!(
+            db.visible_epoch(),
+            pinned_epoch,
+            "compaction/checkpoint must not advance data epoch"
+        );
+        assert_eq!(tbl.lock().run_count(), 1);
+        assert_eq!(
+            count_sr_files(&runs_dir),
+            3,
+            "same-epoch TableReadGeneration must block reaping of retired runs during checkpoint"
+        );
+
+        // `db.gc()` while `old_gen` is held must also keep all 3 `.sr` files
+        // (`has_reapable_retiring` must match `reap_retiring`).
+        let _ = db.gc().unwrap();
+        assert_eq!(
+            count_sr_files(&runs_dir),
+            3,
+            "same-epoch TableReadGeneration must block reaping during gc()"
+        );
+        assert!(
+            db.check().is_empty(),
+            "check clean while pinned: {:?}",
+            db.check()
+        );
+
+        // Reading lazily through the held generation MUST still find its retired
+        // `.sr` files intact on disk (both full scan and lazy sparse search).
+        let visible = (**old_gen).clone().visible_rows(old_snap).unwrap();
+        assert_eq!(visible.len(), 2);
+        let hits = old_gen
+            .search_at_with_candidate_authorization_on_generation(
+                &SearchRequest {
+                    must: Vec::new(),
+                    retrievers: vec![NamedRetriever {
+                        name: "sp".into(),
+                        weight: 1.0,
+                        retriever: Retriever::Sparse {
+                            column_id: 2,
+                            query: vec![(10, 1.0)],
+                            k: 5,
+                        },
+                    }],
+                    fusion: Fusion::ReciprocalRank { constant: 60 },
+                    rerank: None,
+                    projection: Some(vec![1]),
+                    limit: 5,
+                },
+                old_snap,
+                None,
+                None,
+            )
+            .expect("lazy RunReader open through held same-epoch generation must succeed");
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].cells[0], (1, Value::Int64(2)));
+        assert_eq!(hits[1].cells[0], (1, Value::Int64(1)));
+
+        // Drop the generation: now the retired runs MUST be reclaimed cleanly
+        // even with no intervening write!
+        drop(old_gen);
+        if reclaim_via_checkpoint {
+            db.checkpoint().unwrap();
+        } else {
+            let reclaimed = db.gc().unwrap();
+            assert!(reclaimed >= 2, "gc should reclaim both retired runs");
+        }
+        assert_eq!(
+            count_sr_files(&runs_dir),
+            1,
+            "retired runs must be reclaimed once the same-epoch generation drops"
+        );
+        assert_eq!(tbl.lock().count(), 2);
+        assert!(
+            db.check().is_empty(),
+            "check clean after reclaim: {:?}",
+            db.check()
+        );
+    }
+}
+
 fn count_wal_segments(wal_dir: &std::path::Path) -> usize {
     std::fs::read_dir(wal_dir)
         .map(|rd| {

@@ -378,6 +378,43 @@ pub unsafe extern "C" fn mongreldb_database_compact_table(
     }
 }
 
+/// C-facing SortedRun compression policy for checkpoint and flush `_ex` APIs.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[allow(non_camel_case_types)]
+pub enum mongreldb_compression {
+    MDB_COMPRESSION_DEFAULT = 0,
+    MDB_COMPRESSION_PLAIN = 1,
+    MDB_COMPRESSION_LZ4 = 2,
+    MDB_COMPRESSION_ZSTD = 3,
+}
+
+pub(crate) fn parse_checkpoint_options(
+    compression: u32,
+    zstd_level: i32,
+) -> std::result::Result<mongreldb_core::CheckpointOptions, ErrorCode> {
+    let policy = match compression {
+        0 => mongreldb_core::RunCompression::Default,
+        1 => mongreldb_core::RunCompression::Plain,
+        2 => mongreldb_core::RunCompression::Lz4,
+        3 => {
+            if let Err(e) = mongreldb_core::columnar::validate_zstd_level(zstd_level) {
+                return Err(set_error(&e));
+            }
+            mongreldb_core::RunCompression::Zstd(zstd_level)
+        }
+        other => {
+            return Err(set_error_msg(
+                ErrorCode::InvalidArgument,
+                format!("unknown compression mode {other}"),
+            ));
+        }
+    };
+    Ok(mongreldb_core::CheckpointOptions {
+        compression: policy,
+    })
+}
+
 /// Strict flush, compaction, index checkpoint, retired-run reclamation, and
 /// shared WAL reset. Returns 0 on success.
 ///
@@ -390,6 +427,32 @@ pub unsafe extern "C" fn mongreldb_database_checkpoint(db: mongreldb_database_t)
         return ErrorCode::InvalidArgument.as_return();
     };
     match h.db.checkpoint() {
+        Ok(()) => 0,
+        Err(e) => set_error(&e).as_return(),
+    }
+}
+
+/// Strict database checkpoint with an explicit SortedRun compression policy.
+/// `compression` is one of `MDB_COMPRESSION_*`; `zstd_level` (`1..=22`) is
+/// validated and applied when `compression == MDB_COMPRESSION_ZSTD`.
+///
+/// # Safety
+/// `db` must be a valid handle.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_database_checkpoint_ex(
+    db: mongreldb_database_t,
+    compression: u32,
+    zstd_level: i32,
+) -> i32 {
+    clear();
+    let Some(h) = as_db(db) else {
+        return ErrorCode::InvalidArgument.as_return();
+    };
+    let options = match parse_checkpoint_options(compression, zstd_level) {
+        Ok(opts) => opts,
+        Err(code) => return code.as_return(),
+    };
+    match h.db.checkpoint_with_options(options) {
         Ok(()) => 0,
         Err(e) => set_error(&e).as_return(),
     }

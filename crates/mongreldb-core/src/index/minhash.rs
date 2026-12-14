@@ -371,6 +371,13 @@ impl MinHashIndex {
         idx
     }
 
+    /// Maximum MinHash permutations accepted from persisted snapshots (matches schema).
+    pub const MAX_MINHASH_PERMUTATIONS: usize = 4096;
+    /// Maximum MinHash LSH bands accepted from persisted snapshots (matches schema).
+    pub const MAX_MINHASH_BANDS: usize = 1024;
+    /// Upper bound on row entries accepted from a persisted MinHash snapshot.
+    pub const MAX_MINHASH_SNAPSHOT_ENTRIES: usize = 16_777_216;
+
     pub fn snapshot(&self) -> MinHashSnapshot {
         MinHashSnapshot {
             permutations: self.permutations,
@@ -381,6 +388,65 @@ impl MinHashIndex {
 
     pub fn from_snapshot(snapshot: MinHashSnapshot) -> Self {
         Self::from_entries_with_options(snapshot.entries, snapshot.permutations, snapshot.bands)
+    }
+
+    /// Fallible, schema-aware snapshot constructor validating all MinHash
+    /// configuration invariants, signature widths, and entry ceilings before
+    /// installing the index (never panics on untrusted checkpoint bytes).
+    pub fn try_from_snapshot(
+        snapshot: MinHashSnapshot,
+        expected_options: Option<&crate::schema::MinHashOptions>,
+    ) -> crate::Result<Self> {
+        let permutations = snapshot.permutations;
+        let bands = snapshot.bands;
+        if permutations == 0
+            || permutations > Self::MAX_MINHASH_PERMUTATIONS
+            || bands == 0
+            || bands > Self::MAX_MINHASH_BANDS
+            || !permutations.is_multiple_of(bands)
+        {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "invalid MinHash snapshot options: permutations={permutations}, bands={bands}"
+            )));
+        }
+        if let Some(opts) = expected_options {
+            if permutations != opts.permutations || bands != opts.bands {
+                return Err(crate::MongrelError::InvalidArgument(format!(
+                    "MinHash snapshot options ({permutations}/{bands}) do not match schema ({}/{})",
+                    opts.permutations, opts.bands
+                )));
+            }
+        }
+        if snapshot.entries.len() > Self::MAX_MINHASH_SNAPSHOT_ENTRIES
+            || u32::try_from(snapshot.entries.len()).is_err()
+        {
+            return Err(crate::MongrelError::ResourceLimitExceeded {
+                resource: "MinHash snapshot entries",
+                requested: snapshot.entries.len(),
+                limit: Self::MAX_MINHASH_SNAPSHOT_ENTRIES,
+            });
+        }
+        for (_, sig) in &snapshot.entries {
+            if sig.len() != permutations {
+                return Err(crate::MongrelError::InvalidArgument(format!(
+                    "MinHash snapshot signature length {} != expected {permutations}",
+                    sig.len()
+                )));
+            }
+        }
+        let mut idx = Self::with_options(permutations, bands);
+        idx.active
+            .sigs
+            .try_reserve_exact(snapshot.entries.len())
+            .map_err(|_| crate::MongrelError::ResourceLimitExceeded {
+                resource: "MinHash snapshot reservation",
+                requested: snapshot.entries.len(),
+                limit: Self::MAX_MINHASH_SNAPSHOT_ENTRIES,
+            })?;
+        for (rid, sig) in snapshot.entries {
+            idx.active.insert(rid, sig, permutations, bands);
+        }
+        Ok(idx)
     }
 
     fn layers(&self) -> impl Iterator<Item = &MinHashSegment> {

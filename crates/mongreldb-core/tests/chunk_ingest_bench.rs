@@ -9,9 +9,9 @@
 //!   cargo test -p mongreldb-core --release --test chunk_ingest_bench -- --ignored --nocapture
 
 use mongreldb_core::index::{encode_sparse_text_v1, sparse_terms_from_text_v1};
-use mongreldb_core::query::{Condition, Query};
+use mongreldb_core::query::{Condition, Fusion, NamedRetriever, Query, Retriever, SearchRequest};
 use mongreldb_core::schema::*;
-use mongreldb_core::{Database, Value};
+use mongreldb_core::{Database, OpenProfile, Value};
 use std::path::Path;
 use std::time::Instant;
 use tempfile::tempdir;
@@ -199,7 +199,14 @@ fn schema_for(with_fm: bool, with_ann: bool) -> Schema {
     }
 }
 
-fn run_mode(label: &str, with_fm: bool, with_ann: bool, texts: &[Vec<u8>], sparses: &[Vec<u8>]) {
+fn run_mode(
+    label: &str,
+    with_fm: bool,
+    with_ann: bool,
+    compression: mongreldb_core::RunCompression,
+    texts: &[Vec<u8>],
+    sparses: &[Vec<u8>],
+) {
     let dir = tempdir().unwrap();
 
     let rows: Vec<Vec<(u16, Value)>> = (0..NUM_CHUNKS)
@@ -225,7 +232,8 @@ fn run_mode(label: &str, with_fm: bool, with_ann: bool, texts: &[Vec<u8>], spars
 
         let t_ckpt = Instant::now();
         db.set_history_retention_epochs(0).unwrap();
-        db.checkpoint().unwrap();
+        db.checkpoint_with_options(mongreldb_core::CheckpointOptions { compression })
+            .unwrap();
         let ckpt_ms = t_ckpt.elapsed().as_secs_f64() * 1000.0;
 
         println!(
@@ -249,9 +257,11 @@ fn run_mode(label: &str, with_fm: bool, with_ann: bool, texts: &[Vec<u8>], spars
 
     // Reopen (OS page cache is not evicted by this harness)
     let t_open = Instant::now();
-    let db = Database::open(dir.path()).unwrap();
+    let (db_res, open_profile) = OpenProfile::capture(|| Database::open(dir.path()));
+    let db = db_res.unwrap();
     let open_ms = t_open.elapsed().as_secs_f64() * 1000.0;
     println!("  reopen:       {open_ms:.1} ms");
+    println!("  open profile: {open_profile}");
 
     let handle = db.table("chunks").unwrap();
     let mut table = handle.lock();
@@ -286,6 +296,59 @@ fn run_mode(label: &str, with_fm: bool, with_ann: bool, texts: &[Vec<u8>], spars
     sparse_times.sort_by(|a, b| a.total_cmp(b));
     let sparse_med = sparse_times[STEADY_ITERS / 2];
     println!("  sparse query: first={sparse_first_ms:.2} ms, steady p50={sparse_med:.2} ms");
+    drop(table);
+
+    // Authorized scored single-retriever Sparse search (id-only projection & full projection)
+    let make_search = |target: usize, proj: Option<Vec<u16>>| SearchRequest {
+        must: Vec::new(),
+        retrievers: vec![NamedRetriever {
+            name: "sparse".into(),
+            weight: 1.0,
+            retriever: Retriever::Sparse {
+                column_id: 3,
+                query: sparse_terms_from_text_v1(&texts[target], VOCAB_MOD),
+                k: 10,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: None,
+        limit: 10,
+        projection: proj,
+    };
+    let t_s1 = Instant::now();
+    let s1 = db
+        .search_for_current_principal("chunks", &make_search(12_345, Some(vec![1])))
+        .unwrap();
+    let scored_first_ms = t_s1.elapsed().as_secs_f64() * 1000.0;
+    assert!(!s1.is_empty());
+
+    let mut scored_id_times = Vec::with_capacity(STEADY_ITERS);
+    let mut scored_full_times = Vec::with_capacity(STEADY_ITERS);
+    for k in 0..STEADY_ITERS {
+        let target = (k * 401 + 17) % NUM_CHUNKS;
+        let req_id = make_search(target, Some(vec![1]));
+        let t = Instant::now();
+        let res = db.search_for_current_principal("chunks", &req_id).unwrap();
+        scored_id_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert!(!res.is_empty());
+
+        let req_full = make_search(target, None);
+        let t = Instant::now();
+        let res = db
+            .search_for_current_principal("chunks", &req_full)
+            .unwrap();
+        scored_full_times.push(t.elapsed().as_secs_f64() * 1000.0);
+        assert!(!res.is_empty());
+    }
+    scored_id_times.sort_by(|a, b| a.total_cmp(b));
+    scored_full_times.sort_by(|a, b| a.total_cmp(b));
+    println!(
+        "  scored sparse: first={scored_first_ms:.2} ms, id-proj p50={:.3} ms, full-proj p50={:.3} ms",
+        scored_id_times[STEADY_ITERS / 2],
+        scored_full_times[STEADY_ITERS / 2],
+    );
+
+    let mut table = handle.lock();
 
     if with_fm {
         let q_fm1 = Query::new().and(Condition::FmContains {
@@ -374,7 +437,85 @@ fn bench_chunk_ingest_21845() {
         (enc_ms * 1000.0) / NUM_CHUNKS as f64
     );
 
-    run_mode("1. Sparse", false, false, &texts, &sparses);
-    run_mode("2. FM + Sparse", true, false, &texts, &sparses);
-    run_mode("3. Hybrid ANN 128-dim", true, true, &texts, &sparses);
+    run_mode(
+        "1. Sparse [Default/Zstd(3)]",
+        false,
+        false,
+        mongreldb_core::RunCompression::Default,
+        &texts,
+        &sparses,
+    );
+    run_mode(
+        "2. FM + Sparse [Default/Zstd(3)]",
+        true,
+        false,
+        mongreldb_core::RunCompression::Default,
+        &texts,
+        &sparses,
+    );
+    run_mode(
+        "3. Hybrid ANN 128-dim [Default/Zstd(3)]",
+        true,
+        true,
+        mongreldb_core::RunCompression::Default,
+        &texts,
+        &sparses,
+    );
+}
+
+#[test]
+#[ignore = "release-mode compression policy matrix (Plain/LZ4/Zstd1/Zstd3); run with --release -- --ignored --nocapture"]
+fn bench_chunk_ingest_compression_modes() {
+    use mongreldb_core::RunCompression;
+    let texts: Vec<Vec<u8>> = (0..NUM_CHUNKS).map(make_chunk_text).collect();
+    let sparses: Vec<Vec<u8>> = texts
+        .iter()
+        .map(|t| encode_sparse_text_v1(t, VOCAB_MOD))
+        .collect();
+
+    for (cname, comp) in [
+        ("Plain", RunCompression::Plain),
+        ("LZ4", RunCompression::Lz4),
+        ("Zstd(1)", RunCompression::Zstd(1)),
+        ("Zstd(3)", RunCompression::Zstd(3)),
+    ] {
+        run_mode(
+            &format!("Sparse [{cname}]"),
+            false,
+            false,
+            comp,
+            &texts,
+            &sparses,
+        );
+    }
+    for (cname, comp) in [
+        ("Plain", RunCompression::Plain),
+        ("LZ4", RunCompression::Lz4),
+        ("Zstd(1)", RunCompression::Zstd(1)),
+        ("Zstd(3)", RunCompression::Zstd(3)),
+    ] {
+        run_mode(
+            &format!("FM + Sparse [{cname}]"),
+            true,
+            false,
+            comp,
+            &texts,
+            &sparses,
+        );
+    }
+    for (cname, comp) in [
+        ("Plain", RunCompression::Plain),
+        ("LZ4", RunCompression::Lz4),
+        ("Zstd(1)", RunCompression::Zstd(1)),
+        ("Zstd(3)", RunCompression::Zstd(3)),
+    ] {
+        run_mode(
+            &format!("Hybrid ANN 128-dim [{cname}]"),
+            true,
+            true,
+            comp,
+            &texts,
+            &sparses,
+        );
+    }
 }

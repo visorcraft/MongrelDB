@@ -347,6 +347,46 @@ impl WaveletTree {
         }
         visited.into_iter().all(|v| v)
     }
+
+    /// Sequentially verify that every bit of every wavelet node matches `bwt`
+    /// (in addition to `self.validate(bwt.len())` verifying node bounds,
+    /// trailing zero bits, and every `rank_prefix` popcount table).
+    fn validate_against_bwt(&self, bwt: &[u8]) -> bool {
+        if !self.validate(bwt.len()) {
+            return false;
+        }
+        if self.nodes.is_empty() {
+            return bwt.is_empty();
+        }
+        let mut cursors = vec![0usize; self.nodes.len()];
+        for &ch in bwt {
+            let sym = u16::from(ch);
+            let mut idx = 0usize;
+            loop {
+                let node = &self.nodes[idx];
+                let bit_pos = cursors[idx];
+                if bit_pos >= node.len as usize {
+                    return false;
+                }
+                cursors[idx] = bit_pos + 1;
+                let actual_bit = ((node.bits[bit_pos >> 6] >> (bit_pos & 63)) & 1) != 0;
+                let mid = (node.lo + node.hi) / 2;
+                let expected_bit = sym >= mid;
+                if actual_bit != expected_bit {
+                    return false;
+                }
+                let next = if expected_bit { node.right } else { node.left };
+                if next == WT_LEAF {
+                    break;
+                }
+                idx = next as usize;
+            }
+        }
+        cursors
+            .iter()
+            .zip(self.nodes.iter())
+            .all(|(&c, node)| c == node.len as usize)
+    }
 }
 
 fn validate_flat_wt_node(
@@ -502,7 +542,7 @@ fn rank1(bits: &[u64], len: usize, rank_prefix: &[u32], i: usize) -> usize {
 /// `_idx/global.idx` so reopening requires zero suffix-array or wavelet-tree
 /// reconstruction on the first query.
 #[derive(Clone, Serialize, Deserialize)]
-struct Built {
+pub(crate) struct Built {
     doc_start: Vec<u32>,
     doc_rids: Vec<RowId>,
     #[serde(
@@ -524,6 +564,8 @@ struct Built {
 
 impl Built {
     fn validate(&self) -> bool {
+        let profiling = crate::trace::OpenProfile::capturing();
+        let t_struct = profiling.then(std::time::Instant::now);
         if !self.sentinels_unique {
             return false;
         }
@@ -558,11 +600,11 @@ impl Built {
             };
         }
         let mut acc = 0u32;
-        for s in 0..256 {
+        for (s, &count) in freq.iter().enumerate() {
             if self.c[s] != acc {
                 return false;
             }
-            acc = match acc.checked_add(freq[s]) {
+            acc = match acc.checked_add(count) {
                 Some(v) => v,
                 None => return false,
             };
@@ -577,13 +619,27 @@ impl Built {
         {
             return false;
         }
-        if !self.wave.validate(n) {
+        if !self.wave.validate_against_bwt(&self.bwt) {
             return false;
         }
-        for (sym, &expected_freq) in freq.iter().enumerate() {
-            if self.wave.rank(sym as u8, n) != expected_freq as usize {
-                return false;
-            }
+        if let Some(t) = t_struct {
+            crate::trace::OpenProfile::record(|p| {
+                p.fm_structural_validation_ns = p
+                    .fm_structural_validation_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            });
+        }
+        let t_invlf = profiling.then(std::time::Instant::now);
+        // Because `self.wave` is now proven bit-for-bit identical to the
+        // wavelet tree of `self.bwt` (with verified `rank_prefix` tables),
+        // `c[bwt[r]] + wave.rank(bwt[r], r)` equals the linear-pass LF array.
+        let mut next_pos = [0u32; 256];
+        next_pos.copy_from_slice(&self.c);
+        let mut lf = vec![0u32; n];
+        for (slot, &ch) in lf.iter_mut().zip(self.bwt.iter()) {
+            let p = &mut next_pos[ch as usize];
+            *slot = *p;
+            *p += 1;
         }
         // Verify full inverse-LF Hamiltonian cycle, every LF transition bound,
         // every sampled SA position, and exact document sentinel boundaries.
@@ -635,11 +691,7 @@ impl Built {
                 }
             }
 
-            let occ = self.wave.rank(ch, r);
-            if occ >= freq[ch as usize] as usize {
-                return false;
-            }
-            let next_r = self.c[ch as usize] as usize + occ;
+            let next_r = lf[r] as usize;
             if next_r >= n {
                 return false;
             }
@@ -650,6 +702,13 @@ impl Built {
         }
         if self.sentinels_unique && sep_idx != 0 {
             return false;
+        }
+        if let Some(t) = t_invlf {
+            crate::trace::OpenProfile::record(|p| {
+                p.fm_inverse_lf_validation_ns = p
+                    .fm_inverse_lf_validation_ns
+                    .saturating_add(t.elapsed().as_nanos() as u64);
+            });
         }
         true
     }
@@ -685,13 +744,220 @@ impl Built {
 
 /// Serializable query-ready snapshot for one `FmSegment`.
 #[derive(Clone, Serialize, Deserialize)]
-enum FmSegmentSnapshot {
+pub(crate) enum FmSegmentSnapshot {
     /// Query-ready BWT + WaveletTree + sampled SA for segments that have two
     /// unused byte values for unique `sep` and `term` sentinels.
     Built(Built),
     /// Document-only fallback for binary segments using ≥255 distinct byte
     /// values where unique sentinels do not exist.
     DocsOnly { docs: Vec<(Vec<u8>, RowId)> },
+}
+
+/// Lightweight per-segment metadata stored in the v8 `FM_MANIFEST` section so
+/// `open()` can validate dimensions and construct lazy handles without reading
+/// the full BWT/Wavelet/SA payload or running eager inverse-LF validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FmSegmentMeta {
+    pub segment_ordinal: u32,
+    pub is_built: bool,
+    pub doc_count: u64,
+    pub n: u32,
+    pub primary_row: u32,
+    pub term: u8,
+    pub sep: u8,
+}
+
+impl FmSegmentMeta {
+    pub(crate) const ENCODED_LEN: usize = 32;
+
+    pub(crate) fn encode_into(&self, out: &mut Vec<u8>) {
+        out.extend_from_slice(&self.segment_ordinal.to_le_bytes());
+        out.extend_from_slice(&(u32::from(self.is_built)).to_le_bytes());
+        out.extend_from_slice(&self.doc_count.to_le_bytes());
+        out.extend_from_slice(&self.n.to_le_bytes());
+        out.extend_from_slice(&self.primary_row.to_le_bytes());
+        out.push(self.term);
+        out.push(self.sep);
+        out.extend_from_slice(&[0u8; 6]);
+    }
+
+    pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != Self::ENCODED_LEN {
+            return None;
+        }
+        let flags = u32::from_le_bytes(bytes[4..8].try_into().ok()?);
+        if flags > 1 || bytes[26..32].iter().any(|&b| b != 0) {
+            return None;
+        }
+        let is_built = flags == 1;
+        let doc_count = u64::from_le_bytes(bytes[8..16].try_into().ok()?);
+        let n = u32::from_le_bytes(bytes[16..20].try_into().ok()?);
+        let primary_row = u32::from_le_bytes(bytes[20..24].try_into().ok()?);
+        let term = bytes[24];
+        let sep = bytes[25];
+        if doc_count == 0 {
+            return None;
+        }
+        if is_built {
+            if n < 2 || doc_count >= u64::from(n) || primary_row >= n || term == sep {
+                return None;
+            }
+        } else if n != 0 || primary_row != 0 || term != 0 || sep != 0 {
+            return None;
+        }
+        Some(Self {
+            segment_ordinal: u32::from_le_bytes(bytes[0..4].try_into().ok()?),
+            is_built,
+            doc_count,
+            n,
+            primary_row,
+            term,
+            sep,
+        })
+    }
+}
+
+impl FmSegmentSnapshot {
+    pub(crate) fn meta(&self, segment_ordinal: u32) -> FmSegmentMeta {
+        match self {
+            Self::Built(b) => FmSegmentMeta {
+                segment_ordinal,
+                is_built: true,
+                doc_count: b.doc_rids.len() as u64,
+                n: b.n,
+                primary_row: b.primary_row,
+                term: b.term,
+                sep: b.sep,
+            },
+            Self::DocsOnly { docs } => FmSegmentMeta {
+                segment_ordinal,
+                is_built: false,
+                doc_count: docs.len() as u64,
+                n: 0,
+                primary_row: 0,
+                term: 0,
+                sep: 0,
+            },
+        }
+    }
+}
+
+/// Lazy disk-backed frozen FM segment persisted in a v8 checkpoint section.
+/// Defers payload read, bounded decode, and full `Built::validate()` (including
+/// inverse-LF verification) until first use or explicit `verify_persisted()`.
+pub(crate) struct PersistedFmSegment {
+    section_file: Arc<crate::global_idx::section::SectionFile>,
+    section_desc: crate::global_idx::section::SectionDesc,
+    meta: FmSegmentMeta,
+    loaded: std::sync::OnceLock<Arc<FmSegment>>,
+    init_lock: parking_lot::Mutex<()>,
+    #[cfg(test)]
+    init_invocations: std::sync::atomic::AtomicUsize,
+}
+
+impl PersistedFmSegment {
+    pub(crate) fn new(
+        section_file: Arc<crate::global_idx::section::SectionFile>,
+        section_desc: crate::global_idx::section::SectionDesc,
+        meta: FmSegmentMeta,
+    ) -> Self {
+        Self {
+            section_file,
+            section_desc,
+            meta,
+            loaded: std::sync::OnceLock::new(),
+            init_lock: parking_lot::Mutex::new(()),
+            #[cfg(test)]
+            init_invocations: std::sync::atomic::AtomicUsize::new(0),
+        }
+    }
+
+    pub(crate) fn doc_count(&self) -> usize {
+        self.meta.doc_count as usize
+    }
+
+    #[cfg(test)]
+    pub(crate) fn init_invocations(&self) -> usize {
+        self.init_invocations
+            .load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn load(&self) -> crate::Result<Arc<FmSegment>> {
+        if let Some(seg) = self.loaded.get() {
+            return Ok(Arc::clone(seg));
+        }
+        // Serialize first-time read, decode, and full inverse-LF validation so
+        // concurrent cold queries validate and allocate each segment at most once.
+        let _init_guard = self.init_lock.lock();
+        if let Some(seg) = self.loaded.get() {
+            return Ok(Arc::clone(seg));
+        }
+        #[cfg(test)]
+        self.init_invocations
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let raw = self.section_file.read_section(&self.section_desc)?;
+        let snap: FmSegmentSnapshot = crate::global_idx::decode_bounded(&raw).ok_or_else(|| {
+            crate::MongrelError::InvalidArgument(
+                "persisted FM segment payload failed bounded decode".into(),
+            )
+        })?;
+        let actual_meta = snap.meta(self.meta.segment_ordinal);
+        if actual_meta != self.meta {
+            return Err(crate::MongrelError::InvalidArgument(
+                "persisted FM segment payload metadata disagrees with manifest".into(),
+            ));
+        }
+        let seg = FmSegment::from_snapshot(snap).ok_or_else(|| {
+            crate::MongrelError::InvalidArgument(
+                "persisted FM segment failed structural/inverse-LF validation".into(),
+            )
+        })?;
+        let arc = Arc::new(seg);
+        let _ = self.loaded.set(Arc::clone(&arc));
+        Ok(arc)
+    }
+}
+
+#[derive(Clone)]
+enum FrozenFmSegment {
+    Owned(Arc<FmSegment>),
+    Persisted(Arc<PersistedFmSegment>),
+}
+
+impl FrozenFmSegment {
+    fn doc_count(&self) -> usize {
+        match self {
+            Self::Owned(seg) => seg.doc_count(),
+            Self::Persisted(p) => p.doc_count(),
+        }
+    }
+
+    fn try_locate(&self, pattern: &[u8]) -> crate::Result<Vec<RowId>> {
+        match self {
+            Self::Owned(seg) => Ok(seg.locate(pattern)),
+            Self::Persisted(p) => Ok(p.load()?.locate(pattern)),
+        }
+    }
+
+    fn try_docs(&self) -> crate::Result<Vec<(Vec<u8>, RowId)>> {
+        match self {
+            Self::Owned(seg) => Ok(seg.docs()),
+            Self::Persisted(p) => Ok(p.load()?.docs()),
+        }
+    }
+
+    fn try_to_snapshot(&self) -> crate::Result<Option<FmSegmentSnapshot>> {
+        match self {
+            Self::Owned(seg) => Ok(seg.to_snapshot()),
+            Self::Persisted(p) => Ok(p.load()?.to_snapshot()),
+        }
+    }
+
+    fn flush_build(&self) {
+        if let Self::Owned(seg) = self {
+            seg.flush_build();
+        }
+    }
 }
 
 fn has_two_unused_bytes(docs: &[(Vec<u8>, RowId)]) -> bool {
@@ -852,6 +1118,9 @@ impl FmSegment {
     }
 
     fn build_inner(&self) -> Built {
+        crate::trace::OpenProfile::record(|p| {
+            p.fm_build_inner_calls = p.fm_build_inner_calls.saturating_add(1);
+        });
         let docs = self
             .docs
             .as_deref()
@@ -909,9 +1178,9 @@ impl FmSegment {
         }
         let mut c = vec![0u32; 256];
         let mut acc = 0u32;
-        for s in 0..256 {
-            c[s] = acc;
-            acc += freq[s];
+        for (slot, &count) in c.iter_mut().zip(freq.iter()) {
+            *slot = acc;
+            acc += count;
         }
 
         // Wavelet tree over BWT, and compact sampled SA at stride SA_SAMPLE_RATE.
@@ -1054,7 +1323,7 @@ impl FmSegment {
 /// Immutable FM generations plus one append-only write delta.
 #[derive(Clone)]
 pub struct FmIndex {
-    frozen: Arc<Vec<Arc<FmSegment>>>,
+    frozen: Arc<Vec<FrozenFmSegment>>,
     active: FmSegment,
 }
 
@@ -1081,12 +1350,37 @@ impl FmIndex {
             + self
                 .frozen
                 .iter()
-                .map(|segment| segment.doc_count())
+                .map(FrozenFmSegment::doc_count)
                 .sum::<usize>()
     }
 
+    /// Fallible document dump propagating I/O, checksum, AEAD, or validation
+    /// errors on persisted segments cleanly.
+    pub fn try_docs(&self) -> crate::Result<Vec<(Vec<u8>, RowId)>> {
+        let mut out = Vec::new();
+        for segment in self.frozen.iter() {
+            out.extend(segment.try_docs()?);
+        }
+        out.extend(self.active.docs());
+        Ok(out)
+    }
+
+    /// Document dump. For persisted v8 indexes, prefer [`Self::try_docs`].
     pub fn docs(&self) -> Vec<(Vec<u8>, RowId)> {
-        self.layers().flat_map(FmSegment::docs).collect()
+        self.try_docs().unwrap_or_else(|e| {
+            panic!("persisted FmIndex integrity/I/O error (use FmIndex::try_docs): {e}")
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persisted_init_invocations(&self) -> usize {
+        self.frozen
+            .iter()
+            .map(|seg| match seg {
+                FrozenFmSegment::Owned(_) => 0,
+                FrozenFmSegment::Persisted(p) => p.init_invocations(),
+            })
+            .sum()
     }
 
     pub fn from_docs(docs: Vec<(Vec<u8>, RowId)>) -> Self {
@@ -1096,16 +1390,59 @@ impl FmIndex {
         }
     }
 
-    /// Produce a query-ready checkpoint snapshot containing prebuilt BWT,
-    /// wavelet tree, cumulative table, compact SA samples, and document offsets.
-    pub fn snapshot(&self) -> FmIndexSnapshot {
+    /// Construct a lazy disk-backed [`FmIndex`] from v8 persisted segment handles.
+    pub(crate) fn from_persisted(segments: Vec<Arc<PersistedFmSegment>>) -> Self {
+        Self {
+            frozen: Arc::new(
+                segments
+                    .into_iter()
+                    .map(FrozenFmSegment::Persisted)
+                    .collect(),
+            ),
+            active: FmSegment::new(),
+        }
+    }
+
+    /// Exhaustively load and validate every persisted segment (including full
+    /// `Built::validate()` inverse-LF verification) for offline `check()`.
+    pub(crate) fn verify_persisted(&self) -> crate::Result<()> {
+        for seg in self.frozen.iter() {
+            if let FrozenFmSegment::Persisted(p) = seg {
+                let _ = p.load()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fallible snapshot of every non-empty segment for checkpoint publication.
+    pub(crate) fn try_segment_snapshots(&self) -> crate::Result<Vec<FmSegmentSnapshot>> {
         let mut segments = Vec::new();
-        for layer in self.layers() {
-            if let Some(seg) = layer.to_snapshot() {
+        for layer in self.frozen.iter() {
+            if let Some(seg) = layer.try_to_snapshot()? {
                 segments.push(seg);
             }
         }
-        FmIndexSnapshot { segments }
+        if let Some(seg) = self.active.to_snapshot() {
+            segments.push(seg);
+        }
+        Ok(segments)
+    }
+
+    /// Fallible query-ready checkpoint snapshot propagating persisted-segment
+    /// integrity errors cleanly.
+    pub fn try_snapshot(&self) -> crate::Result<FmIndexSnapshot> {
+        Ok(FmIndexSnapshot {
+            segments: self.try_segment_snapshots()?,
+        })
+    }
+
+    /// Produce a query-ready checkpoint snapshot containing prebuilt BWT,
+    /// wavelet tree, cumulative table, compact SA samples, and document offsets.
+    /// For persisted v8 indexes, prefer [`Self::try_snapshot`].
+    pub fn snapshot(&self) -> FmIndexSnapshot {
+        self.try_snapshot().unwrap_or_else(|e| {
+            panic!("persisted FmIndex integrity/I/O error (use FmIndex::try_snapshot): {e}")
+        })
     }
 
     /// Restore a query-ready [`FmIndex`] from a persisted snapshot with zero
@@ -1117,7 +1454,9 @@ impl FmIndex {
         }
         let mut frozen = Vec::with_capacity(snapshot.segments.len());
         for seg in snapshot.segments {
-            frozen.push(Arc::new(FmSegment::from_snapshot(seg)?));
+            frozen.push(FrozenFmSegment::Owned(Arc::new(FmSegment::from_snapshot(
+                seg,
+            )?)));
         }
         Some(Self {
             frozen: Arc::new(frozen),
@@ -1126,35 +1465,52 @@ impl FmIndex {
     }
 
     pub fn flush_build(&self) {
-        for segment in self.layers() {
+        for segment in self.frozen.iter() {
             segment.flush_build();
         }
+        self.active.flush_build();
     }
 
+    /// Fallible substring count propagating integrity errors on persisted
+    /// segments cleanly.
+    pub fn try_count(&self, pattern: &[u8]) -> crate::Result<usize> {
+        Ok(self.try_locate(pattern)?.len())
+    }
+
+    /// Substring count. For persisted v8 indexes, prefer [`Self::try_count`].
     pub fn count(&self, pattern: &[u8]) -> usize {
-        self.locate(pattern).len()
+        self.try_count(pattern).unwrap_or_else(|e| {
+            panic!("persisted FmIndex integrity/I/O error (use FmIndex::try_count): {e}")
+        })
     }
 
-    pub fn locate(&self, pattern: &[u8]) -> Vec<RowId> {
+    /// Fallible substring lookup propagating I/O, checksum, AEAD, or deferred
+    /// structural/inverse-LF validation errors on persisted segments cleanly.
+    pub fn try_locate(&self, pattern: &[u8]) -> crate::Result<Vec<RowId>> {
         let mut seen = HashSet::new();
+        let mut out = Vec::new();
         // Iterate the active segment FIRST so the newest version of any row
-        // id wins the dedup. A row that was put, tombstoned, then re-put
-        // with a fresh rid leaves the stale (text, rid) in a frozen segment
-        // and the live (text, rid') in the active segment — the active hit
-        // must survive the dedup, not the frozen one. MVCC above still
-        // drops tombstoned rids that have no live successor.
-        std::iter::once(&self.active)
-            .chain(self.frozen.iter().map(Arc::as_ref))
-            .flat_map(|segment| segment.locate(pattern))
-            .filter(|row_id| seen.insert(*row_id))
-            .collect()
+        // id wins the dedup.
+        for row_id in self.active.locate(pattern) {
+            if seen.insert(row_id) {
+                out.push(row_id);
+            }
+        }
+        for segment in self.frozen.iter() {
+            for row_id in segment.try_locate(pattern)? {
+                if seen.insert(row_id) {
+                    out.push(row_id);
+                }
+            }
+        }
+        Ok(out)
     }
 
-    fn layers(&self) -> impl Iterator<Item = &FmSegment> {
-        self.frozen
-            .iter()
-            .map(Arc::as_ref)
-            .chain(std::iter::once(&self.active))
+    /// Substring lookup. For persisted v8 indexes, prefer [`Self::try_locate`].
+    pub fn locate(&self, pattern: &[u8]) -> Vec<RowId> {
+        self.try_locate(pattern).unwrap_or_else(|e| {
+            panic!("persisted FmIndex integrity/I/O error (use FmIndex::try_locate): {e}")
+        })
     }
 
     pub(crate) fn seal(&mut self) {
@@ -1162,14 +1518,19 @@ impl FmIndex {
             return;
         }
         let active = std::mem::replace(&mut self.active, FmSegment::new());
-        Arc::make_mut(&mut self.frozen).push(Arc::new(active));
+        Arc::make_mut(&mut self.frozen).push(FrozenFmSegment::Owned(Arc::new(active)));
         if self.frozen.len() >= crate::MAX_READ_GENERATION_LAYERS {
             self.consolidate();
         }
     }
 
     fn consolidate(&mut self) {
-        self.frozen = Arc::new(vec![Arc::new(FmSegment::from_docs(self.docs()))]);
+        let Ok(docs) = self.try_docs() else {
+            return;
+        };
+        self.frozen = Arc::new(vec![FrozenFmSegment::Owned(Arc::new(
+            FmSegment::from_docs(docs),
+        ))]);
     }
 
     #[cfg(test)]
@@ -1281,6 +1642,9 @@ mod tests {
         // All frozen segments must already be built (zero rebuild on first query).
         assert_eq!(restored.doc_count(), 5);
         for seg in restored.frozen.iter() {
+            let FrozenFmSegment::Owned(seg) = seg else {
+                panic!("snapshot restore should yield owned prebuilt segments");
+            };
             assert!(
                 seg.built.lock().is_some(),
                 "frozen segment must be prebuilt"
@@ -1584,5 +1948,114 @@ mod tests {
         let mut hits = idx.locate(b"hello");
         hits.sort_by_key(|r| r.0);
         assert_eq!(hits, vec![RowId(1), RowId(3)]);
+    }
+
+    #[test]
+    fn persisted_fm_concurrent_cold_queries_initialize_once() {
+        use crate::global_idx::{self, IndexSnapshot};
+        use crate::index::HotIndex;
+        use crate::schema::{
+            ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema, TypeId,
+        };
+        use std::collections::HashMap;
+        use std::sync::{Arc, Barrier};
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema {
+            schema_id: 7,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "body".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![IndexDef {
+                name: "fm_body".into(),
+                column_id: 2,
+                kind: IndexKind::FmIndex,
+                predicate: None,
+                options: IndexOptions::default(),
+            }],
+            colocation: Vec::new(),
+            constraints: Default::default(),
+            clustered: false,
+        };
+
+        let mut fm = FmIndex::new();
+        for i in 1..=200u64 {
+            fm.insert(
+                format!("document_{i:04}_needle_shared_token_tail").into_bytes(),
+                RowId(i),
+            );
+        }
+        fm.seal();
+
+        let hot = HotIndex::new();
+        let bitmap = HashMap::new();
+        let ann = HashMap::new();
+        let mut fm_map = HashMap::new();
+        fm_map.insert(2u16, fm);
+        let sparse = HashMap::new();
+        let minhash = HashMap::new();
+        let learned_range = HashMap::new();
+
+        global_idx::write_atomic_with_schema(
+            dir.path(),
+            11,
+            schema.schema_id,
+            1,
+            IndexSnapshot {
+                hot: &hot,
+                bitmap: &bitmap,
+                ann: &ann,
+                fm: &fm_map,
+                sparse: &sparse,
+                minhash: &minhash,
+                learned_range: &learned_range,
+            },
+            None,
+        )
+        .unwrap();
+
+        let loaded = global_idx::read(dir.path(), 11, &schema, None)
+            .unwrap()
+            .expect("v8 checkpoint must load");
+        let persisted_fm = Arc::new(loaded.fm.get(&2).expect("fm column 2 present").clone());
+        assert_eq!(persisted_fm.persisted_init_invocations(), 0);
+
+        let threads = 8usize;
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+        for _ in 0..threads {
+            let fm_ref = persisted_fm.clone();
+            let b = barrier.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let mut hits = fm_ref.try_locate(b"needle_shared_token").unwrap();
+                hits.sort_by_key(|r| r.0);
+                hits
+            }));
+        }
+        let expected: Vec<RowId> = (1..=200).map(RowId).collect();
+        for handle in handles {
+            assert_eq!(handle.join().unwrap(), expected);
+        }
+        assert_eq!(
+            persisted_fm.persisted_init_invocations(),
+            1,
+            "concurrent cold FM queries must decode & validate each persisted segment at most once"
+        );
     }
 }

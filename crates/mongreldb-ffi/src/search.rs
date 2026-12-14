@@ -374,40 +374,72 @@ pub unsafe extern "C" fn mongreldb_table_search(
         Ok(r) => r,
         Err(_) => return std::ptr::null_mut(),
     };
-    let hits = match table.db.search_for_current_principal(&table.name, &request) {
-        Ok(hits) => hits,
+    let (hits, schema) = match table
+        .db
+        .search_for_current_principal_with_schema(&table.name, &request)
+    {
+        Ok(res) => res,
         Err(e) => {
             set_error(&e);
             return std::ptr::null_mut();
         }
     };
 
-    let handle = match table.db.table(&table.name) {
-        Ok(h) => h,
-        Err(e) => {
-            set_error(&e);
-            return std::ptr::null_mut();
-        }
-    };
-    let schema = handle.lock().schema().clone();
-
-    let mut out_rows: Vec<Vec<(u16, mongreldb_core::Value)>> = Vec::with_capacity(hits.len());
-    let mut out_ids: Vec<u64> = Vec::with_capacity(hits.len());
+    let cap = hits.len().min(request.limit);
+    let mut out_rows: Vec<Vec<(u16, mongreldb_core::Value)>> = Vec::with_capacity(cap);
+    let mut out_ids: Vec<u64> = Vec::with_capacity(cap);
     for hit in hits.into_iter().take(request.limit) {
-        let columns: std::collections::HashMap<u16, mongreldb_core::Value> =
-            hit.cells.into_iter().collect();
         let cells = match &request.projection {
-            Some(proj) => proj
-                .iter()
-                .map(|cid| {
-                    let v = columns
-                        .get(cid)
-                        .cloned()
-                        .unwrap_or(mongreldb_core::Value::Null);
-                    (*cid, v)
-                })
-                .collect(),
-            None => row_to_cells(&schema, &columns),
+            Some(proj) => {
+                if hit.cells.len() == proj.len()
+                    && hit
+                        .cells
+                        .iter()
+                        .zip(proj.iter())
+                        .all(|((cid, _), target)| cid == target)
+                {
+                    hit.cells
+                } else if hit.cells.len() <= 16 {
+                    proj.iter()
+                        .map(|cid| {
+                            let val = hit
+                                .cells
+                                .iter()
+                                .find(|(c, _)| c == cid)
+                                .map(|(_, v)| v.clone())
+                                .unwrap_or(mongreldb_core::Value::Null);
+                            (*cid, val)
+                        })
+                        .collect()
+                } else {
+                    let columns: std::collections::HashMap<u16, mongreldb_core::Value> =
+                        hit.cells.into_iter().collect();
+                    proj.iter()
+                        .map(|cid| {
+                            let v = columns
+                                .get(cid)
+                                .cloned()
+                                .unwrap_or(mongreldb_core::Value::Null);
+                            (*cid, v)
+                        })
+                        .collect()
+                }
+            }
+            None => {
+                if hit.cells.len() == schema.columns.len()
+                    && hit
+                        .cells
+                        .iter()
+                        .zip(schema.columns.iter())
+                        .all(|((cid, _), col)| *cid == col.id)
+                {
+                    hit.cells
+                } else {
+                    let columns: std::collections::HashMap<u16, mongreldb_core::Value> =
+                        hit.cells.into_iter().collect();
+                    row_to_cells(&schema, &columns)
+                }
+            }
         };
         out_rows.push(cells);
         out_ids.push(hit.row_id.0);

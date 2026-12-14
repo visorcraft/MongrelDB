@@ -127,8 +127,9 @@ pub use embedding_jobs::{
 };
 pub use encryption::{Cipher, PlaintextCipher};
 pub use engine::{
-    AggState, ApproxAgg, ApproxResult, CachedAgg, ColumnStat, IncrementalAggResult,
-    IndexBuildPolicy, NativeAgg, NativeAggResult, ReadGeneration, Table, TableDeltas,
+    AggState, ApproxAgg, ApproxResult, CachedAgg, CheckpointOptions, ColumnStat,
+    IncrementalAggResult, IndexBuildPolicy, NativeAgg, NativeAggResult, ReadGeneration,
+    RunCompression, Table, TableDeltas,
 };
 pub use epoch::{Epoch, EpochAuthority, EpochClock, GcFloor, MaintenanceReceipt, Snapshot};
 pub use error::{MongrelError, Result};
@@ -241,7 +242,7 @@ pub use spill::{
     SpillWriter,
 };
 pub use storage_mode::{StorageMode, StorageModeError, STORAGE_MODE_FILENAME};
-pub use trace::{IndexRebuild, QueryTrace, ScanMode};
+pub use trace::{IndexRebuild, OpenProfile, QueryTrace, ScanMode};
 pub use trigger::{
     StoredTrigger, TriggerCell, TriggerCondition, TriggerConfig, TriggerDefinition, TriggerEntry,
     TriggerEvent, TriggerExpr, TriggerProgram, TriggerRaiseAction, TriggerStep, TriggerTarget,

@@ -143,8 +143,18 @@ impl Table {
     /// still needs. No-op if there are fewer than two runs, unless a one-run
     /// TTL table has expired payloads to reclaim.
     pub fn compact(&mut self) -> Result<()> {
+        self.compact_with_options(crate::engine::CheckpointOptions::default())
+    }
+
+    /// Merge all runs into a single level-1 run using the operation-scoped
+    /// compression policy in `options`.
+    pub fn compact_with_options(
+        &mut self,
+        options: crate::engine::CheckpointOptions,
+    ) -> Result<()> {
         let control = ExecutionControl::new(None);
-        self.compact_controlled(&control, || true).map(|_| ())
+        self.compact_controlled_with_receipt_and_options(&control, options, || true)
+            .map(|_| ())
     }
 
     /// Build replacement output cooperatively. Live state is unchanged until
@@ -174,6 +184,25 @@ impl Table {
     where
         F: FnOnce() -> bool,
     {
+        self.compact_controlled_with_receipt_and_options(
+            control,
+            crate::engine::CheckpointOptions::default(),
+            before_publish,
+        )
+    }
+
+    fn compact_controlled_with_receipt_and_options<F>(
+        &mut self,
+        control: &ExecutionControl,
+        options: crate::engine::CheckpointOptions,
+        before_publish: F,
+    ) -> Result<(bool, Option<MaintenanceReceipt>)>
+    where
+        F: FnOnce() -> bool,
+    {
+        let compression = options
+            .compression
+            .resolve_for_compaction(self.compaction_zstd_level())?;
         control.checkpoint()?;
         let maintenance_epoch = self.current_epoch();
         // The merge below makes every mutable-run row durable in the
@@ -300,7 +329,7 @@ impl Table {
             let kek = self.kek();
             let mut writer = RunWriter::new(self.schema(), run_id as u128, maintenance_epoch, 1)
                 .clean(min_active.is_none())
-                .with_zstd_level(self.compaction_zstd_level());
+                .with_compression(compression);
             if let Some(k) = &kek {
                 writer = writer.with_encryption(k.as_ref(), self.indexable_column_specs());
             }

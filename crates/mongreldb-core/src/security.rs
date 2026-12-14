@@ -166,11 +166,10 @@ impl SecurityCatalog {
             {
                 continue;
             }
-            if let Some((_, value)) = cells
-                .iter_mut()
-                .find(|(column_id, _)| *column_id == mask.column)
-            {
-                *value = mask.strategy.apply(value);
+            for (column_id, value) in cells.iter_mut() {
+                if *column_id == mask.column {
+                    *value = mask.strategy.apply(value);
+                }
             }
         }
     }
@@ -203,10 +202,11 @@ impl SecurityExpr {
                     value == &Value::Bytes(principal.username.as_bytes().to_vec())
                 })
             }
-            SecurityExpr::ColumnEqValue { column, value } => row
-                .columns
-                .get(column)
-                .is_some_and(|current| current == value),
+            SecurityExpr::ColumnEqValue { column, value } => {
+                // Omitted nullable / schema-evolved columns on in-memory rows
+                // evaluate identically to SQL NULL stored in sorted runs.
+                row.columns.get(column).unwrap_or(&Value::Null) == value
+            }
             SecurityExpr::And { left, right } => {
                 left.eval(row, principal) && right.eval(row, principal)
             }

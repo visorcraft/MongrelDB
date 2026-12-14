@@ -273,9 +273,10 @@ impl MutableRun {
         self.frozen.len()
     }
 
-    /// Drain every version in ascending `(RowId, Epoch)` order — the order
-    /// `RunWriter::write` requires when spilling to an immutable run.
-    pub fn drain_sorted(&mut self) -> Vec<Row> {
+    /// Snapshot every version in ascending `(RowId, Epoch)` order without
+    /// modifying the mutable run. Used by spill paths so a failed run write
+    /// never discards committed rows before durable publication.
+    pub fn snapshot_sorted(&self) -> Vec<Row> {
         let mut out = self
             .frozen
             .iter()
@@ -283,12 +284,24 @@ impl MutableRun {
             .chain(self.active.pma.iter().map(|(_, row)| row.clone()))
             .collect::<Vec<_>>();
         out.sort_by_key(|row| (row.row_id, row.committed_epoch));
+        out
+    }
+
+    /// Clear all versions after they have been durably published into a run.
+    pub fn clear(&mut self) {
         self.frozen = Arc::new(Vec::new());
         self.active = MutableRunSegment {
             pma: Pma::new(),
             byte_size: 0,
         };
         self.byte_size = 0;
+    }
+
+    /// Drain every version in ascending `(RowId, Epoch)` order — the order
+    /// `RunWriter::write` requires when spilling to an immutable run.
+    pub fn drain_sorted(&mut self) -> Vec<Row> {
+        let out = self.snapshot_sorted();
+        self.clear();
         out
     }
 }

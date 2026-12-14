@@ -318,6 +318,148 @@ pub struct QueryTrace {
     pub final_hits: usize,
     /// Stable explanation when a top-k retrieval legally returns fewer than k.
     pub underfill_reason: Option<&'static str>,
+
+    // ---- v0.69.0 sparse/hydration counters --------------------------------
+    /// Sparse posting blocks read from persisted storage during this query.
+    pub sparse_posting_blocks_read: usize,
+    /// Number of sparse scoring traversals performed (1 = no rescan on widen).
+    pub sparse_scoring_passes: usize,
+    /// Wall-clock time spent evaluating candidate MVCC visibility in nanoseconds.
+    pub visibility_nanos: u64,
+    /// Whether the single-retriever direct fast path bypassed RRF fusion map.
+    pub single_retriever_fast_path: bool,
+}
+
+/// Stage-by-stage timing and counter profile for [`crate::Database::open`] and
+/// table recovery. Zero overhead when no capture scope is active on the thread.
+///
+/// Timing boundary notes:
+/// - `global_idx_read_ns`, `global_idx_decrypt_ns`, `global_idx_checksum_ns`,
+///   and `global_idx_decompress_ns` measure low-level section/file I/O,
+///   AES-GCM decryption, SHA-256 verification, and Zstd decompression across
+///   both v7 and v8 checkpoints (inclusive of eager sections read during open).
+/// - Per-family decode timers (`hot_decode_ns`, `ann_decode_ns`,
+///   `sparse_decode_ns`, `fm_decode_ns`) are inclusive wall-clock spans for
+///   loading each index family (including its section read/decompress/decode
+///   under v8).
+/// - `open_table_mount_ns` is inclusive of `Table::open_in` (which includes any
+///   index rebuild or fallback checkpoint read performed during table mount).
+#[derive(Debug, Default, Clone)]
+pub struct OpenProfile {
+    pub global_idx_read_ns: u64,
+    pub global_idx_decrypt_ns: u64,
+    pub global_idx_checksum_ns: u64,
+    pub global_idx_decompress_ns: u64,
+    pub global_idx_body_decode_ns: u64,
+    pub hot_decode_ns: u64,
+    pub ann_decode_ns: u64,
+    pub sparse_decode_ns: u64,
+    pub fm_decode_ns: u64,
+    pub fm_structural_validation_ns: u64,
+    pub fm_inverse_lf_validation_ns: u64,
+    pub fm_build_inner_calls: u64,
+    pub sparse_posting_blocks_read: u64,
+    pub index_rebuild_from_runs_ns: u64,
+    pub run_checksum_ns: u64,
+    pub run_page_validation_ns: u64,
+    pub wal_replay_ns: u64,
+    pub open_wal_read_ns: u64,
+    pub open_table_mount_ns: u64,
+    pub open_bookkeeping_ns: u64,
+    pub checkpoint_rejection_reason: Option<&'static str>,
+}
+
+thread_local! {
+    static OPEN_PROFILE_STACK: RefCell<Vec<OpenProfile>> = const { RefCell::new(Vec::new()) };
+}
+
+struct OpenProfileGuard {
+    active: bool,
+}
+
+impl Drop for OpenProfileGuard {
+    fn drop(&mut self) {
+        if self.active {
+            OPEN_PROFILE_STACK.with(|s| {
+                let _ = s.borrow_mut().pop();
+            });
+        }
+    }
+}
+
+impl OpenProfile {
+    /// Execute `f` with open-stage profiling active on the current thread.
+    ///
+    /// Unwind-safe: if `f` panics and the caller catches the panic, the RAII
+    /// guard pops the thread-local frame automatically so no stale profiling
+    /// scope leaks onto subsequent operations.
+    pub fn capture<F, T>(f: F) -> (T, OpenProfile)
+    where
+        F: FnOnce() -> T,
+    {
+        OPEN_PROFILE_STACK.with(|s| s.borrow_mut().push(OpenProfile::default()));
+        let mut guard = OpenProfileGuard { active: true };
+        let result = f();
+        guard.active = false;
+        let profile = OPEN_PROFILE_STACK
+            .with(|s| s.borrow_mut().pop())
+            .unwrap_or_default();
+        (result, profile)
+    }
+
+    #[inline]
+    pub fn capturing() -> bool {
+        OPEN_PROFILE_STACK.with(|s| !s.borrow().is_empty())
+    }
+
+    #[inline]
+    pub fn record<F>(f: F)
+    where
+        F: FnOnce(&mut OpenProfile),
+    {
+        OPEN_PROFILE_STACK.with(|s| {
+            if let Some(profile) = s.borrow_mut().last_mut() {
+                f(profile);
+            }
+        });
+    }
+}
+
+impl fmt::Display for OpenProfile {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ms = |ns: u64| ns as f64 / 1_000_000.0;
+        write!(
+            f,
+            "idx_read={:.2}ms idx_dec={:.2}ms idx_sha={:.2}ms idx_zstd={:.2}ms idx_body={:.2}ms \
+             hot={:.2}ms ann={:.2}ms sparse={:.2}ms(blks={}) fm_dec={:.2}ms fm_struct={:.2}ms \
+             fm_invlf={:.2}ms(builds={}) rebuild={:.2}ms run_sha={:.2}ms run_val={:.2}ms \
+             wal_read={:.2}ms wal={:.2}ms mount={:.2}ms bookkeep={:.2}ms",
+            ms(self.global_idx_read_ns),
+            ms(self.global_idx_decrypt_ns),
+            ms(self.global_idx_checksum_ns),
+            ms(self.global_idx_decompress_ns),
+            ms(self.global_idx_body_decode_ns),
+            ms(self.hot_decode_ns),
+            ms(self.ann_decode_ns),
+            ms(self.sparse_decode_ns),
+            self.sparse_posting_blocks_read,
+            ms(self.fm_decode_ns),
+            ms(self.fm_structural_validation_ns),
+            ms(self.fm_inverse_lf_validation_ns),
+            self.fm_build_inner_calls,
+            ms(self.index_rebuild_from_runs_ns),
+            ms(self.run_checksum_ns),
+            ms(self.run_page_validation_ns),
+            ms(self.open_wal_read_ns),
+            ms(self.wal_replay_ns),
+            ms(self.open_table_mount_ns),
+            ms(self.open_bookkeeping_ns),
+        )?;
+        if let Some(reason) = self.checkpoint_rejection_reason {
+            write!(f, " reject={reason}")?;
+        }
+        Ok(())
+    }
 }
 
 /// Reasons a HOT (`Height-Optimized Trie`) PK lookup may fall back to the slower
@@ -772,5 +914,31 @@ mod tests {
         t.assert_mode(ScanMode::ArrowShadow)
             .assert_no_index_rebuild()
             .assert_not_materialized();
+    }
+
+    #[test]
+    fn open_profile_capture_is_unwind_safe() {
+        assert!(!OpenProfile::capturing());
+        let caught = std::panic::catch_unwind(|| {
+            let _ = OpenProfile::capture(|| {
+                assert!(OpenProfile::capturing());
+                OpenProfile::record(|p| p.global_idx_read_ns = 123);
+                panic!("simulated panic inside OpenProfile::capture");
+            });
+        });
+        assert!(caught.is_err());
+        assert!(
+            !OpenProfile::capturing(),
+            "RAII guard must pop OpenProfile frame on panic unwind"
+        );
+        // Subsequent capture must start cleanly from zeroed state.
+        let (val, profile) = OpenProfile::capture(|| {
+            OpenProfile::record(|p| p.global_idx_decompress_ns = 42);
+            7usize
+        });
+        assert_eq!(val, 7);
+        assert_eq!(profile.global_idx_read_ns, 0);
+        assert_eq!(profile.global_idx_decompress_ns, 42);
+        assert!(!OpenProfile::capturing());
     }
 }

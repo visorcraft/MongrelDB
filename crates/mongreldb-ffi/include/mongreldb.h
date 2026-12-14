@@ -556,7 +556,43 @@ int32_t mongreldb_database_close(mongreldb_database_t *db);
 void mongreldb_database_free(mongreldb_database_t *db);
 int32_t mongreldb_database_compact(mongreldb_database_t *db);
 int32_t mongreldb_database_compact_table(mongreldb_database_t *db, const char *name);
+/* Operation-scoped sorted-run compression policy passed to
+ * mongreldb_database_checkpoint_ex() and mongreldb_table_flush_ex().
+ *
+ * - MDB_COMPRESSION_DEFAULT (0): Use each operation's historical engine default
+ *   (Zstd level 3 for flushes; each table's configured compaction Zstd level
+ *   for compactions). `zstd_level` is ignored.
+ * - MDB_COMPRESSION_PLAIN (1): Uncompressed raw column pages (bypasses
+ *   dictionary and delta encoding). Encryption is unaffected: encrypted
+ *   databases still encrypt every page with AES-256-GCM. `zstd_level` is ignored.
+ * - MDB_COMPRESSION_LZ4 (2): Fast LZ4 block compression across system and user
+ *   columns. `zstd_level` is ignored.
+ * - MDB_COMPRESSION_ZSTD (3): Zstd compression at the explicit `zstd_level`,
+ *   which MUST be in the inclusive range [1, 22]; any value outside [1, 22]
+ *   returns MDB_ERR_INVALID_ARGUMENT.
+ *
+ * Unknown `compression` values outside [0, 3] return MDB_ERR_INVALID_ARGUMENT.
+ */
+typedef enum {
+    MDB_COMPRESSION_DEFAULT = 0,
+    MDB_COMPRESSION_PLAIN   = 1,
+    MDB_COMPRESSION_LZ4     = 2,
+    MDB_COMPRESSION_ZSTD    = 3
+} mongreldb_compression;
+
 int32_t mongreldb_database_checkpoint(mongreldb_database_t *db);
+/* Strict checkpoint using the operation-scoped compression policy for any
+ * newly flushed or compacted sorted runs. Already-flushed single-run tables
+ * that do not require compaction keep their existing sorted run untouched.
+ * `compression` is a `mongreldb_compression` discriminant (`0..=3`);
+ * `zstd_level` is validated in `1..=22` when `compression == MDB_COMPRESSION_ZSTD`
+ * and ignored for all other modes. Returns MDB_ERR_INVALID_ARGUMENT on NULL `db`,
+ * invalid `compression`, or out-of-range `zstd_level`. */
+int32_t mongreldb_database_checkpoint_ex(
+    mongreldb_database_t *db,
+    uint32_t compression,
+    int32_t zstd_level
+);
 int32_t mongreldb_database_gc(mongreldb_database_t *db);
 int32_t mongreldb_database_set_history_retention_epochs(
     mongreldb_database_t *db, uint64_t epochs);
@@ -818,6 +854,17 @@ int32_t mongreldb_table_put_batch(
 int32_t mongreldb_table_bulk_load(
     mongreldb_table_t *t, const mongreldb_row_input_array *rows);
 int32_t mongreldb_table_flush(mongreldb_table_t *t);
+/* Force-flush pending writes in `table` to a sorted run using the operation-
+ * scoped compression policy. `compression` is a `mongreldb_compression`
+ * discriminant (`0..=3`); `zstd_level` must be in `1..=22` for
+ * `MDB_COMPRESSION_ZSTD` and is ignored for all other modes. Returns
+ * MDB_ERR_INVALID_ARGUMENT on NULL `table`, invalid `compression`, or
+ * out-of-range `zstd_level`. */
+int32_t mongreldb_table_flush_ex(
+    mongreldb_table_t *table,
+    uint32_t compression,
+    int32_t zstd_level
+);
 int32_t mongreldb_table_count(mongreldb_table_t *t, uint64_t *out_count);
 int32_t mongreldb_table_delete(mongreldb_table_t *t, uint64_t row_id);
 /* Native sparse text encoder (FNV-1a 32-bit, TF saturation tf/(tf+1.2), 1.6x

@@ -95,6 +95,441 @@ fn derive_next_run_id(
         .ok_or_else(|| MongrelError::Full("run-id namespace exhausted".into()))
 }
 
+/// Per-operation compression policy for SortedRun flush, checkpoint, and compaction.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RunCompression {
+    /// Preserve the engine default (`Zstd(3)` for flush, or the table's
+    /// configured compaction Zstd level for compaction).
+    #[default]
+    Default,
+    /// Uncompressed pages (`ALGO_PLAIN`). Never disables encryption.
+    Plain,
+    /// Fast LZ4 block compression (`ALGO_LZ4_*`).
+    Lz4,
+    /// Zstd compression at an explicit level (`1..=22`).
+    Zstd(i32),
+}
+
+impl RunCompression {
+    pub(crate) fn validate(self) -> Result<()> {
+        if let Self::Zstd(level) = self {
+            crate::columnar::validate_zstd_level(level)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resolve_for_flush(self) -> Result<crate::columnar::Compress> {
+        self.validate()?;
+        Ok(match self {
+            Self::Default => crate::columnar::Compress::Zstd(3),
+            Self::Plain => crate::columnar::Compress::Plain,
+            Self::Lz4 => crate::columnar::Compress::Lz4,
+            Self::Zstd(level) => crate::columnar::Compress::Zstd(level),
+        })
+    }
+
+    pub(crate) fn resolve_for_compaction(
+        self,
+        configured_zstd_level: i32,
+    ) -> Result<crate::columnar::Compress> {
+        self.validate()?;
+        Ok(match self {
+            Self::Default => crate::columnar::Compress::Zstd(configured_zstd_level),
+            Self::Plain => crate::columnar::Compress::Plain,
+            Self::Lz4 => crate::columnar::Compress::Lz4,
+            Self::Zstd(level) => crate::columnar::Compress::Zstd(level),
+        })
+    }
+}
+
+/// Operation-scoped options for [`crate::Database::checkpoint_with_options`],
+/// [`crate::Database::flush_table_with_options`], [`Table::force_flush_with_options`],
+/// and [`Table::compact_with_options`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CheckpointOptions {
+    pub compression: RunCompression,
+}
+
+#[cfg(test)]
+thread_local! {
+    static FORCE_GENERIC_SEARCH_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn with_forced_generic_search_path<T>(f: impl FnOnce() -> T) -> T {
+    struct Reset(bool);
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            FORCE_GENERIC_SEARCH_PATH.with(|flag| flag.set(self.0));
+        }
+    }
+    let prev = FORCE_GENERIC_SEARCH_PATH.with(|flag| flag.replace(true));
+    let _guard = Reset(prev);
+    f()
+}
+
+#[inline]
+fn force_generic_search_path() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_GENERIC_SEARCH_PATH.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
+enum ResolvedCandidate {
+    Absent,
+    Overlay(Row),
+    Run {
+        run_idx: usize,
+        page_seq: usize,
+        local_index: usize,
+    },
+}
+
+type RunPageGroup = ((usize, usize), Vec<(usize, usize)>);
+type HydratedRowCells = Vec<(u16, Value)>;
+
+/// Query-local read context shared across retrieval eligibility, RLS policy
+/// evaluation, exact-vector reranking, and final projection. Lazily opens
+/// `RunReader`s at most once per run and caches resolved visible physical
+/// positions so later gathers read pages directly without re-opening readers
+/// or re-running MVCC page resolution.
+struct SearchReadContext<'a> {
+    table: &'a Table,
+    snapshot: Snapshot,
+    query_time_nanos: i64,
+    readers: Vec<Option<RunReader>>,
+    resolved: std::collections::HashMap<RowId, ResolvedCandidate>,
+}
+
+impl<'a> SearchReadContext<'a> {
+    fn new(table: &'a Table, snapshot: Snapshot, query_time_nanos: i64) -> Self {
+        let run_count = table.run_refs.len();
+        let mut readers = Vec::with_capacity(run_count);
+        readers.resize_with(run_count, || None);
+        Self {
+            table,
+            snapshot,
+            query_time_nanos,
+            readers,
+            resolved: std::collections::HashMap::new(),
+        }
+    }
+
+    fn reader(&mut self, run_idx: usize) -> Result<&mut RunReader> {
+        if self.readers[run_idx].is_none() {
+            let run_id = self.table.run_refs[run_idx].run_id;
+            let reader = self.table.open_reader(run_id)?;
+            crate::trace::QueryTrace::record(|trace| {
+                trace.run_readers_opened = trace.run_readers_opened.saturating_add(1);
+            });
+            self.readers[run_idx] = Some(reader);
+        }
+        Ok(self.readers[run_idx].as_mut().expect("reader initialized"))
+    }
+
+    /// Resolve a candidate `RowId` against the overlay and sorted runs at
+    /// `self.snapshot`, checking tombstones and TTL, and cache its physical
+    /// location for subsequent RLS, rerank, and projection gathers.
+    fn resolve_live(&mut self, row_id: RowId) -> Result<bool> {
+        if let Some(existing) = self.resolved.get(&row_id) {
+            return Ok(!matches!(existing, ResolvedCandidate::Absent));
+        }
+        let lookup_snapshot = self.snapshot;
+        let mem = self.table.memtable.get_version_at(row_id, lookup_snapshot);
+        let mutable = self
+            .table
+            .mutable_run
+            .get_version_at(row_id, lookup_snapshot);
+        let overlay = match (mem, mutable) {
+            (Some(left), Some(right)) => Some(
+                if Snapshot::version_is_newer(
+                    left.1.committed_epoch,
+                    left.1.commit_ts,
+                    right.1.committed_epoch,
+                    right.1.commit_ts,
+                ) {
+                    left
+                } else {
+                    right
+                },
+            ),
+            (Some(value), None) | (None, Some(value)) => Some(value),
+            (None, None) => None,
+        };
+        if let Some((_, row)) = overlay {
+            if !row.deleted && !self.table.row_expired_at(&row, self.query_time_nanos) {
+                self.resolved
+                    .insert(row_id, ResolvedCandidate::Overlay(row));
+                return Ok(true);
+            }
+            self.resolved.insert(row_id, ResolvedCandidate::Absent);
+            return Ok(false);
+        }
+
+        let mut best: Option<(crate::sorted_run::ResolvedRunVersion, usize)> = None;
+        for run_idx in 0..self.table.run_refs.len() {
+            let run_id = self.table.run_refs[run_idx].run_id;
+            if let Some(&(min_rid, max_rid)) = self.table.run_row_id_ranges.get(&run_id) {
+                if row_id.0 < min_rid || row_id.0 > max_rid {
+                    continue;
+                }
+            }
+            let resolved = self
+                .reader(run_idx)?
+                .resolve_visible_position_at(row_id, lookup_snapshot)?;
+            if let Some(version) = resolved {
+                if best
+                    .as_ref()
+                    .map(|(current, _)| version.stamp.is_newer_than(current.stamp))
+                    .unwrap_or(true)
+                {
+                    best = Some((version, run_idx));
+                }
+            }
+        }
+        let Some((version, run_idx)) = best else {
+            self.resolved.insert(row_id, ResolvedCandidate::Absent);
+            return Ok(false);
+        };
+        if version.deleted {
+            self.resolved.insert(row_id, ResolvedCandidate::Absent);
+            return Ok(false);
+        }
+        if let Some(ttl) = self.table.ttl {
+            if let Some(Value::Int64(timestamp)) = self.reader(run_idx)?.value_at_page_position(
+                ttl.column_id,
+                version.page_seq,
+                version.local_index,
+            )? {
+                if timestamp.saturating_add(ttl.duration_nanos as i64) <= self.query_time_nanos {
+                    self.resolved.insert(row_id, ResolvedCandidate::Absent);
+                    return Ok(false);
+                }
+            }
+        }
+        self.resolved.insert(
+            row_id,
+            ResolvedCandidate::Run {
+                run_idx,
+                page_seq: version.page_seq,
+                local_index: version.local_index,
+            },
+        );
+        Ok(true)
+    }
+
+    /// Gather one column for `row_ids` using cached resolved positions, grouped
+    /// by `(run_idx, page_seq)` so each run page is decoded at most once.
+    fn gather_column_for_rids_with_context(
+        &mut self,
+        row_ids: &[RowId],
+        column_id: u16,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Vec<(RowId, Value)>> {
+        if row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut results: Vec<Option<Value>> = vec![None; row_ids.len()];
+        let mut run_groups: Vec<RunPageGroup> = Vec::new();
+        for (slot, &row_id) in row_ids.iter().enumerate() {
+            if slot & 255 == 0 {
+                if let Some(ctx) = context {
+                    ctx.checkpoint()?;
+                }
+            }
+            if !self.resolved.contains_key(&row_id) {
+                let _ = self.resolve_live(row_id)?;
+            }
+            match self.resolved.get(&row_id) {
+                Some(ResolvedCandidate::Overlay(row)) => {
+                    // Preserve explicit Value::Null for live rows and normalize
+                    // omitted / schema-evolved columns to Value::Null so RLS
+                    // policy evaluation matches ordinary row materialization.
+                    results[slot] =
+                        Some(row.columns.get(&column_id).cloned().unwrap_or(Value::Null));
+                }
+                Some(ResolvedCandidate::Run {
+                    run_idx,
+                    page_seq,
+                    local_index,
+                }) => {
+                    let key = (*run_idx, *page_seq);
+                    if let Some((_, entries)) = run_groups.iter_mut().find(|(k, _)| *k == key) {
+                        entries.push((slot, *local_index));
+                    } else {
+                        run_groups.push((key, vec![(slot, *local_index)]));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut local_buf: Vec<usize> = Vec::new();
+        for ((run_idx, page_seq), entries) in run_groups {
+            if let Some(ctx) = context {
+                ctx.checkpoint()?;
+            }
+            local_buf.clear();
+            local_buf.extend(entries.iter().map(|&(_, local_index)| local_index));
+            let values = self
+                .reader(run_idx)?
+                .gather_page_positions(column_id, page_seq, &local_buf)?;
+            for ((slot, _), maybe_val) in entries.into_iter().zip(values) {
+                // Every entry here is a resolved live run version; `None` from
+                // `NativeColumn::value_at` or an absent schema-evolved column
+                // means SQL NULL, NOT row absence.
+                results[slot] = Some(maybe_val.unwrap_or(Value::Null));
+            }
+        }
+        let mut out = Vec::with_capacity(row_ids.len());
+        for (&row_id, maybe_val) in row_ids.iter().zip(results) {
+            if let Some(val) = maybe_val {
+                out.push((row_id, val));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Hydrate a rank-ordered window of `row_ids` into a position-aligned
+    /// buffer of projected cells without allocating nested per-row HashMaps.
+    ///
+    /// Row presence is determined strictly from [`ResolvedCandidate`] so live
+    /// rows whose projected columns are all NULL (or whose projection is empty)
+    /// are never dropped.
+    fn hydrate_window(
+        &mut self,
+        row_ids: &[RowId],
+        projection: &[u16],
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Vec<Option<HydratedRowCells>>> {
+        let mut unique_cols: Vec<u16> = Vec::with_capacity(projection.len());
+        for &cid in projection {
+            if !unique_cols.contains(&cid) {
+                unique_cols.push(cid);
+            }
+        }
+
+        let mut present = vec![false; row_ids.len()];
+        let mut grid: Vec<Vec<Value>> = if unique_cols.is_empty() {
+            Vec::new()
+        } else {
+            (0..row_ids.len())
+                .map(|_| vec![Value::Null; unique_cols.len()])
+                .collect()
+        };
+        let mut run_groups: Vec<RunPageGroup> = Vec::new();
+
+        for (slot, &row_id) in row_ids.iter().enumerate() {
+            if slot & 255 == 0 {
+                if let Some(ctx) = context {
+                    ctx.checkpoint()?;
+                }
+            }
+            if !self.resolved.contains_key(&row_id) {
+                let _ = self.resolve_live(row_id)?;
+            }
+            match self.resolved.get(&row_id) {
+                Some(ResolvedCandidate::Overlay(row)) => {
+                    present[slot] = true;
+                    if !unique_cols.is_empty() {
+                        for (col_pos, &cid) in unique_cols.iter().enumerate() {
+                            if let Some(val) = row.columns.get(&cid) {
+                                grid[slot][col_pos] = val.clone();
+                            }
+                        }
+                    }
+                }
+                Some(ResolvedCandidate::Run {
+                    run_idx,
+                    page_seq,
+                    local_index,
+                }) => {
+                    present[slot] = true;
+                    if !unique_cols.is_empty() {
+                        let key = (*run_idx, *page_seq);
+                        if let Some((_, entries)) = run_groups.iter_mut().find(|(k, _)| *k == key) {
+                            entries.push((slot, *local_index));
+                        } else {
+                            run_groups.push((key, vec![(slot, *local_index)]));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if unique_cols.is_empty() {
+            return Ok(present.into_iter().map(|p| p.then(Vec::new)).collect());
+        }
+
+        let mut local_buf: Vec<usize> = Vec::new();
+        for (col_pos, &cid) in unique_cols.iter().enumerate() {
+            for ((run_idx, page_seq), entries) in &run_groups {
+                if let Some(ctx) = context {
+                    ctx.checkpoint()?;
+                }
+                local_buf.clear();
+                local_buf.extend(entries.iter().map(|&(_, local_index)| local_index));
+                let values = self
+                    .reader(*run_idx)?
+                    .gather_page_positions(cid, *page_seq, &local_buf)?;
+                for (&(slot, _), maybe_val) in entries.iter().zip(values) {
+                    if let Some(val) = maybe_val {
+                        grid[slot][col_pos] = val;
+                    }
+                }
+            }
+        }
+
+        let proj_positions: Vec<usize> = projection
+            .iter()
+            .map(|cid| {
+                unique_cols
+                    .iter()
+                    .position(|u| u == cid)
+                    .expect("projected column present in unique_cols")
+            })
+            .collect();
+        let has_duplicate_proj = {
+            let mut seen = vec![false; unique_cols.len()];
+            let mut dup = false;
+            for &pos in &proj_positions {
+                if seen[pos] {
+                    dup = true;
+                    break;
+                }
+                seen[pos] = true;
+            }
+            dup
+        };
+
+        let mut out = Vec::with_capacity(row_ids.len());
+        for (slot, mut row_vals) in grid.into_iter().enumerate() {
+            if !present[slot] {
+                out.push(None);
+                continue;
+            }
+            let mut cells = Vec::with_capacity(projection.len());
+            if !has_duplicate_proj {
+                for (&cid, &col_pos) in projection.iter().zip(&proj_positions) {
+                    let val = std::mem::replace(&mut row_vals[col_pos], Value::Null);
+                    cells.push((cid, val));
+                }
+            } else {
+                for (&cid, &col_pos) in projection.iter().zip(&proj_positions) {
+                    cells.push((cid, row_vals[col_pos].clone()));
+                }
+            }
+            out.push(Some(cells));
+        }
+        Ok(out)
+    }
+}
+
 enum ControlledVisibleCandidate<'a> {
     Memory(Row),
     /// Newest-visible overlay row borrowed from the streaming memtable cursor.
@@ -1232,6 +1667,10 @@ pub struct Table {
     /// there is no checkpoint). Updated by [`Table::checkpoint_indexes`]; persisted
     /// in the manifest so reopen loads the checkpoint instead of rebuilding.
     global_idx_epoch: u64,
+    /// True when `_idx/global.idx` was loaded from a legacy format (e.g. v7)
+    /// and should be rewritten in the current v8 format on the next authorized
+    /// checkpoint.
+    checkpoint_format_needs_upgrade: bool,
     /// False when the live in-memory indexes are known to be incomplete (e.g.
     /// after [`Table::bulk_load_columns`], which bypasses per-row indexing). A
     /// flush in that state must NOT checkpoint; reopen rebuilds complete indexes
@@ -1269,7 +1708,9 @@ pub struct Table {
     /// check after the first open. Scoped per-`Table` (not shared via
     /// `SharedCtx`) since `run_id` is only unique within one table's own
     /// manifest.
-    verified_runs: Arc<parking_lot::Mutex<std::collections::HashSet<u128>>>,
+    verified_runs: Arc<
+        parking_lot::Mutex<std::collections::HashMap<u128, crate::sorted_run::VerifiedRunIdentity>>,
+    >,
     /// Open sorted-run readers keyed by run id. Runs are immutable once
     /// written, so a point lookup must not reopen and remap the `.sr` on
     /// every row. Drop the entry before deleting that file (Windows will not
@@ -2928,6 +3369,12 @@ pub(crate) struct SharedCtx {
     /// recovery preflight, eliminating redundant reads/decodes on open.
     /// `None` means not preloaded; `Some(loaded)` supplies the exact result.
     pub preloaded_idx: Option<Option<global_idx::LoadedIndexes>>,
+    /// Sorted runs already checksum-verified and page-validated during recovery
+    /// preflight, mapping `run_id -> (VerifiedRunIdentity, (min_row_id, max_row_id))`.
+    /// Seeds `verified_runs` (bound to immutable file identity) and
+    /// `run_row_id_ranges` so `Table::open_in` skips re-hashing unchanged files
+    /// while forcing full reverification if any file was swapped or modified.
+    pub preverified_runs: HashMap<u128, (crate::sorted_run::VerifiedRunIdentity, (u64, u64))>,
 }
 
 /// Handles a mounted table needs to write to the database's single shared WAL
@@ -3007,6 +3454,7 @@ impl SharedCtx {
             auth: None,
             read_only: false,
             preloaded_idx: None,
+            preverified_runs: HashMap::new(),
         }
     }
 }
@@ -3398,13 +3846,14 @@ impl Table {
             run_row_id_ranges: HashMap::new(),
             agg_cache: Arc::new(HashMap::new()),
             global_idx_epoch: 0,
+            checkpoint_format_needs_upgrade: false,
             indexes_complete: true,
             index_build_policy: IndexBuildPolicy::default(),
             pk_by_row_complete: false,
             flushed_epoch: 0,
             page_cache: ctx.page_cache,
             decoded_cache: ctx.decoded_cache,
-            verified_runs: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
+            verified_runs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             run_readers: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             snapshots: ctx.snapshots,
             commit_lock: ctx.commit_lock,
@@ -3525,6 +3974,7 @@ impl Table {
         } else {
             Vec::new()
         };
+        let preverified_runs = ctx.preverified_runs;
         let preloaded_idx = if ctx.shared.is_none() {
             Some(preflight_standalone_open(
                 &dir,
@@ -3759,16 +4209,25 @@ impl Table {
                 || manifest.runs.iter().map(|run| run.row_count).sum::<u64>()
                     != manifest.live_count,
             recent_delete_preimages: HashMap::new(),
-            run_row_id_ranges: HashMap::new(),
+            run_row_id_ranges: preverified_runs
+                .iter()
+                .map(|(&rid, &(_, range))| (rid, range))
+                .collect(),
             agg_cache: Arc::new(HashMap::new()),
             global_idx_epoch: manifest.global_idx_epoch,
+            checkpoint_format_needs_upgrade: false,
             indexes_complete: true,
             index_build_policy: IndexBuildPolicy::default(),
             pk_by_row_complete: false,
             flushed_epoch: manifest.flushed_epoch,
             page_cache: ctx.page_cache,
             decoded_cache: ctx.decoded_cache,
-            verified_runs: Arc::new(parking_lot::Mutex::new(std::collections::HashSet::new())),
+            verified_runs: Arc::new(parking_lot::Mutex::new(
+                preverified_runs
+                    .iter()
+                    .map(|(&rid, &(identity, _))| (rid, identity))
+                    .collect(),
+            )),
             run_readers: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             snapshots: ctx.snapshots,
             commit_lock: ctx.commit_lock,
@@ -3825,16 +4284,22 @@ impl Table {
                 }
             },
         };
-        let checkpoint_valid = checkpoint.as_ref().is_some_and(|c| {
-            c.epoch_built == manifest.global_idx_epoch
-                && manifest.global_idx_epoch > 0
-                && manifest
-                    .runs
-                    .iter()
-                    .all(|r| r.epoch_created <= manifest.global_idx_epoch)
-        });
+        let newest_run_epoch = manifest
+            .runs
+            .iter()
+            .map(|r| r.epoch_created)
+            .max()
+            .unwrap_or(0);
+        let endorsement = global_idx::evaluate_endorsement(
+            manifest.global_idx_epoch,
+            newest_run_epoch,
+            checkpoint.as_ref().map(|c| c.epoch_built),
+        );
+        let checkpoint_valid = matches!(endorsement, global_idx::CheckpointEndorsement::Accepted);
         if let Some(loaded) = checkpoint {
             if checkpoint_valid {
+                db.checkpoint_format_needs_upgrade =
+                    loaded.format_version < global_idx::IDX_VERSION;
                 db.hot = loaded.hot;
                 db.bitmap = loaded.bitmap;
                 db.ann = loaded.ann;
@@ -3867,6 +4332,16 @@ impl Table {
             }
         }
         if !checkpoint_valid {
+            crate::trace::OpenProfile::record(|p| {
+                if p.checkpoint_rejection_reason.is_none() {
+                    p.checkpoint_rejection_reason = Some(if manifest.global_idx_epoch == 0 {
+                        "manifest_global_idx_epoch_zero"
+                    } else {
+                        "checkpoint_epoch_stale_or_missing"
+                    });
+                }
+            });
+            let t_rebuild = crate::trace::OpenProfile::capturing().then(std::time::Instant::now);
             let (bitmap, ann, fm, sparse, minhash) = empty_indexes(&db.schema);
             db.bitmap = bitmap;
             db.ann = ann;
@@ -3875,6 +4350,13 @@ impl Table {
             db.minhash = minhash;
             db.rebuild_indexes_from_runs()?;
             db.build_learned_ranges()?;
+            if let Some(t) = t_rebuild {
+                crate::trace::OpenProfile::record(|p| {
+                    p.index_rebuild_from_runs_ns = p
+                        .index_rebuild_from_runs_ns
+                        .saturating_add(t.elapsed().as_nanos() as u64);
+                });
+            }
         }
 
         // 3. Replay overlay: PK winner/loser tombstone maintenance always
@@ -3937,7 +4419,15 @@ impl Table {
         };
         db.result_cache.lock().load_persistent(identity);
         // Populate RowId range directory so point get can skip irrelevant runs.
-        db.refresh_run_row_id_ranges();
+        // Skip re-opening runs that recovery preflight already verified and
+        // recorded in `run_row_id_ranges`.
+        if db
+            .run_refs
+            .iter()
+            .any(|rr| !db.run_row_id_ranges.contains_key(&rr.run_id))
+        {
+            db.refresh_run_row_id_ranges();
+        }
         // Issue 4 / spec §8.4 step 3 — try to install the row-to-run lookup
         // directory from the sharded checkpoint. Failure is non-fatal: the
         // open succeeds, the read path falls back to range scans, and the
@@ -5861,6 +6351,12 @@ impl Table {
         self.global_idx_epoch
     }
 
+    /// True when the loaded `_idx/global.idx` came from a legacy format (e.g.
+    /// v7) and should be rewritten in current format v8 on the next checkpoint.
+    pub(crate) fn checkpoint_format_needs_upgrade(&self) -> bool {
+        self.checkpoint_format_needs_upgrade
+    }
+
     pub(crate) fn set_flushed_epoch(&mut self, epoch: Epoch) {
         self.flushed_epoch = self.flushed_epoch.max(epoch.0);
     }
@@ -6028,6 +6524,7 @@ impl Table {
         self.had_deletes = true;
         self.agg_cache = Arc::new(HashMap::new());
         self.global_idx_epoch = 0;
+        self.checkpoint_format_needs_upgrade = false;
         self.refresh_active_run_fingerprint();
         self.indexes_complete = true;
         self.pending_delete_rids.clear();
@@ -6644,7 +7141,7 @@ impl Table {
 
     /// Flush and report whether this call published pending logical mutations.
     pub fn flush_with_outcome(&mut self) -> Result<(Epoch, bool)> {
-        self.flush_with_outcome_inner(None)
+        self.flush_with_outcome_inner(None, crate::columnar::Compress::Zstd(3), false)
     }
 
     /// Cooperatively prepare a flush, entering the commit fence immediately
@@ -6658,12 +7155,18 @@ impl Table {
     where
         F: FnMut() -> Result<()>,
     {
-        self.flush_with_outcome_inner(Some((control, &mut before_commit)))
+        self.flush_with_outcome_inner(
+            Some((control, &mut before_commit)),
+            crate::columnar::Compress::Zstd(3),
+            false,
+        )
     }
 
     fn flush_with_outcome_inner(
         &mut self,
         controlled: Option<(&crate::ExecutionControl, &mut dyn FnMut() -> Result<()>)>,
+        compression: crate::columnar::Compress,
+        defer_index_checkpoint: bool,
     ) -> Result<(Epoch, bool)> {
         match controlled.as_ref() {
             Some((control, _)) => {
@@ -6679,21 +7182,33 @@ impl Table {
                 self.mutable_run.insert_many(rows);
             }
             if self.mutable_run.approx_bytes() >= self.mutable_run_spill_bytes {
-                self.spill_mutable_run(epoch)?;
+                self.spill_mutable_run(epoch, compression)?;
                 // The tier is now empty and its data is durably in a run → safe to
                 // mark the WAL flushed (and, for a private WAL, rotate to a fresh
-                // segment so the flushed records aren't replayed).
-                self.mark_flushed(epoch)?;
-                self.persist_manifest(epoch)?;
-                self.build_learned_ranges()?;
-                // Memtable is drained and runs are stable → checkpoint the indexes so
-                // the next open skips the full run scan (Phase 9.1).
-                self.checkpoint_indexes(epoch);
-                // Issue 4: rebuild + publish the run-lookup directory so the
-                // next open fast-paths point lookups. Failure is non-fatal —
-                // the manifest is already durable so the table reopens and
-                // rebuilds the directory lazily.
-                let _ = self.publish_run_lookup_directory();
+                // segment so the flushed records aren't replayed). If either
+                // publication step fails after the mutable run was cleared and
+                // replaced by a live `RunRef`, poison the table so a subsequent
+                // checkpoint cannot reset the WAL around an uncertain manifest.
+                let publish_res: Result<()> = (|| {
+                    self.mark_flushed(epoch)?;
+                    self.persist_manifest(epoch)?;
+                    Ok(())
+                })();
+                if let Err(err) = publish_res {
+                    self.poison_after_maintenance_publish_failure();
+                    return Err(err);
+                }
+                if !defer_index_checkpoint {
+                    self.build_learned_ranges()?;
+                    // Memtable is drained and runs are stable → checkpoint the indexes so
+                    // the next open skips the full run scan (Phase 9.1).
+                    self.checkpoint_indexes(epoch);
+                    // Issue 4: rebuild + publish the run-lookup directory so the
+                    // next open fast-paths point lookups. Failure is non-fatal —
+                    // the manifest is already durable so the table reopens and
+                    // rebuilds the directory lazily.
+                    let _ = self.publish_run_lookup_directory();
+                }
             }
             // else: data coalesced in the in-memory tier; the WAL still covers it
             // and the manifest epoch was already persisted by `commit`.
@@ -6736,9 +7251,37 @@ impl Table {
     /// invocations. Best-effort: errors are propagated but the threshold is
     /// always restored.
     pub fn force_flush(&mut self) -> Result<Epoch> {
+        self.force_flush_with_options(CheckpointOptions::default())
+    }
+
+    /// Force a full flush to a `.sr` sorted run using the operation-scoped
+    /// compression policy in `options`.
+    pub fn force_flush_with_options(&mut self, options: CheckpointOptions) -> Result<Epoch> {
+        self.force_flush_internal(options, false)
+    }
+
+    /// Checkpoint-internal force flush that defers derived-index checkpointing
+    /// and run-lookup publication when the caller will immediately compact or
+    /// publish them once on the final stable run set.
+    pub(crate) fn force_flush_for_checkpoint(
+        &mut self,
+        options: CheckpointOptions,
+        defer_index_checkpoint: bool,
+    ) -> Result<Epoch> {
+        self.force_flush_internal(options, defer_index_checkpoint)
+    }
+
+    fn force_flush_internal(
+        &mut self,
+        options: CheckpointOptions,
+        defer_index_checkpoint: bool,
+    ) -> Result<Epoch> {
+        let compression = options.compression.resolve_for_flush()?;
         let saved = self.mutable_run_spill_bytes;
         self.mutable_run_spill_bytes = 1;
-        let result = self.flush();
+        let result = self
+            .flush_with_outcome_inner(None, compression, defer_index_checkpoint)
+            .map(|(epoch, _)| epoch);
         self.mutable_run_spill_bytes = saved;
         result
     }
@@ -6833,24 +7376,50 @@ impl Table {
     /// Spill the mutable-run tier to a new immutable level-0 sorted run. The
     /// caller owns the Flush-marker / WAL-rotation / manifest steps (only valid
     /// once all in-flight data is in runs). No-op when the tier is empty.
-    fn spill_mutable_run(&mut self, epoch: Epoch) -> Result<()> {
+    ///
+    /// Writes from a non-destructive snapshot and clears `self.mutable_run`
+    /// only after the replacement run is durably written and synced, so any
+    /// creation, encoding, write, or sync error leaves all committed rows
+    /// intact for a retry without reopening.
+    fn spill_mutable_run(
+        &mut self,
+        epoch: Epoch,
+        compression: crate::columnar::Compress,
+    ) -> Result<()> {
         if self.mutable_run.is_empty() {
             return Ok(());
         }
-        let run_id = self.alloc_run_id()?;
-        let rows = self.mutable_run.drain_sorted();
+        let rows = self.mutable_run.snapshot_sorted();
         if rows.is_empty() {
             return Ok(());
         }
+        let run_id = self.alloc_run_id()?;
         let path = self.run_path(run_id);
-        let mut writer = RunWriter::new(&self.schema, run_id as u128, epoch, 0);
+        let mut writer =
+            RunWriter::new(&self.schema, run_id as u128, epoch, 0).with_compression(compression);
         if let Some(kek) = &self.kek {
             writer = writer.with_encryption(kek.as_ref(), self.indexable_column_specs());
         }
-        let header = match self.create_run_file(run_id)? {
-            Some(file) => writer.write_file(file, &rows)?,
-            None => writer.write(&path, &rows)?,
+        crate::catalog::inject_hook("spill.create.before")?;
+        let created = self.create_run_file(run_id)?;
+        let write_result = match created {
+            Some(file) => writer.write_file(file, &rows),
+            None => writer.write(&path, &rows),
         };
+        let header = match write_result {
+            Ok(header) => header,
+            Err(err) => {
+                // Clean up any partial file best-effort; `self.mutable_run`
+                // still holds every committed row so retries stay lossless.
+                if let Some(root) = self.runs_root.as_deref() {
+                    let _ = root.remove_file(format!("r-{run_id}.sr"));
+                } else {
+                    let _ = std::fs::remove_file(&path);
+                }
+                return Err(err);
+            }
+        };
+        self.mutable_run.clear();
         self.run_refs.push(RunRef {
             run_id: run_id as u128,
             level: 0,
@@ -7480,13 +8049,15 @@ impl Table {
             Some(root) => global_idx::write_atomic_root(
                 root,
                 self.table_id,
+                self.schema.schema_id,
                 epoch.0,
                 snap,
                 idx_dek.as_deref(),
             ),
-            None => global_idx::write_atomic(
+            None => global_idx::write_atomic_with_schema(
                 &self.dir,
                 self.table_id,
+                self.schema.schema_id,
                 epoch.0,
                 snap,
                 idx_dek.as_deref(),
@@ -7494,6 +8065,7 @@ impl Table {
         };
         if written.is_ok() {
             self.global_idx_epoch = epoch.0;
+            self.checkpoint_format_needs_upgrade = false;
             self.refresh_active_run_fingerprint();
             let _ = self.persist_manifest(epoch);
             // FND-006: the index generation is published.
@@ -7505,6 +8077,7 @@ impl Table {
     /// (used when the live indexes are known stale, e.g. compaction to empty).
     pub(crate) fn invalidate_index_checkpoint(&mut self) {
         self.global_idx_epoch = 0;
+        self.checkpoint_format_needs_upgrade = false;
         self.refresh_active_run_fingerprint();
         if let Some(root) = self.idx_root.as_deref() {
             let _ = root.remove_file(global_idx::IDX_FILENAME);
@@ -7521,6 +8094,7 @@ impl Table {
     pub(crate) fn prepare_indexes_for_run_replacement(&mut self) {
         self.indexes_complete = false;
         self.global_idx_epoch = 0;
+        self.checkpoint_format_needs_upgrade = false;
         self.refresh_active_run_fingerprint();
         if let Some(root) = self.idx_root.as_deref() {
             let _ = root.remove_file(global_idx::IDX_FILENAME);
@@ -8027,10 +8601,22 @@ impl Table {
         allowed: Option<&std::collections::HashSet<RowId>>,
         control: &crate::ExecutionControl,
     ) -> Result<Vec<Row>> {
+        self.query_at_with_allowed_projected_controlled(q, snapshot, allowed, None, control)
+    }
+
+    #[doc(hidden)]
+    pub fn query_at_with_allowed_projected_controlled(
+        &mut self,
+        q: &crate::query::Query,
+        snapshot: Snapshot,
+        allowed: Option<&std::collections::HashSet<RowId>>,
+        projection: Option<&[u16]>,
+        control: &crate::ExecutionControl,
+    ) -> Result<Vec<Row>> {
         self.require_select()?;
         self.ensure_indexes_complete_controlled(control, || true)?;
         self.validate_native_query(q)?;
-        self.query_conditions_at(
+        self.query_conditions_projected_at(
             &q.conditions,
             snapshot,
             allowed,
@@ -8038,6 +8624,7 @@ impl Table {
             q.offset,
             None,
             unix_nanos_now(),
+            projection,
             Some(control),
         )
     }
@@ -8147,6 +8734,32 @@ impl Table {
         query_time_nanos: i64,
         control: Option<&crate::ExecutionControl>,
     ) -> Result<Vec<Row>> {
+        self.query_conditions_projected_at(
+            conditions,
+            snapshot,
+            allowed,
+            limit,
+            offset,
+            after_row_id,
+            query_time_nanos,
+            None,
+            control,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn query_conditions_projected_at(
+        &self,
+        conditions: &[crate::query::Condition],
+        snapshot: Snapshot,
+        allowed: Option<&std::collections::HashSet<RowId>>,
+        limit: Option<usize>,
+        offset: usize,
+        after_row_id: Option<RowId>,
+        query_time_nanos: i64,
+        projection: Option<&[u16]>,
+        control: Option<&crate::ExecutionControl>,
+    ) -> Result<Vec<Row>> {
         control
             .map(crate::ExecutionControl::checkpoint)
             .transpose()?;
@@ -8230,7 +8843,7 @@ impl Table {
         control
             .map(crate::ExecutionControl::checkpoint)
             .transpose()?;
-        self.rows_for_rids_at_time(&rids, snapshot, query_time_nanos, control)
+        self.rows_for_rids_projected_at_time(&rids, snapshot, query_time_nanos, projection, control)
     }
 
     /// Return an index's ordered candidates without discarding scores.
@@ -8492,6 +9105,30 @@ impl Table {
         candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::RetrieverHit>> {
+        let query_now = context.map_or_else(unix_nanos_now, |context| context.query_time_nanos());
+        let mut read_ctx = SearchReadContext::new(self, snapshot, query_now);
+        self.retrieve_filtered_with_ctx(
+            retriever,
+            snapshot,
+            hard_filter,
+            allowed,
+            candidate_authorization,
+            context,
+            &mut read_ctx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retrieve_filtered_with_ctx(
+        &self,
+        retriever: &crate::query::Retriever,
+        snapshot: Snapshot,
+        hard_filter: Option<&RowIdSet>,
+        allowed: Option<&std::collections::HashSet<RowId>>,
+        candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
+        context: Option<&crate::query::AiExecutionContext>,
+        read_ctx: &mut SearchReadContext<'_>,
+    ) -> Result<Vec<crate::query::RetrieverHit>> {
         use crate::query::{Retriever, RetrieverHit, RetrieverScore};
         let started = std::time::Instant::now();
         let scored: Vec<(RowId, RetrieverScore)> = match retriever {
@@ -8556,12 +9193,13 @@ impl Table {
                                 && allowed.is_none_or(|allowed| allowed.contains(row_id))
                         })
                         .collect();
-                    let eligible = self.eligible_and_authorized_candidate_ids(
+                    let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
                         &unchecked,
                         *column_id,
                         snapshot,
                         candidate_authorization,
                         context,
+                        read_ctx,
                     )?;
                     for row_id in &unchecked {
                         eligibility.insert(*row_id, eligible.contains(row_id));
@@ -8657,41 +9295,48 @@ impl Table {
                 .sparse
                 .get(column_id)
                 .map(|index| -> Result<Vec<_>> {
+                    let mut candidates = index.score_candidates(query, context)?;
+                    let total_candidates = candidates.len();
                     let mut breadth = (*k).max(1);
-                    let mut eligibility = std::collections::HashMap::new();
+                    let mut checked_prefix = 0usize;
+                    let mut eligible_hits: Vec<(RowId, RetrieverScore)> =
+                        Vec::with_capacity((*k).min(total_candidates));
                     // Cumulative trace counters across widening iterations
                     // (same §7.5 accounting as the ANN branch above).
                     let mut raw_candidates_total: usize = 0;
                     let mut visibility_rejected_total: usize = 0;
                     let mut authorization_rejected_total: usize = 0;
-                    let filtered = loop {
+                    loop {
                         if let Some(context) = context {
                             context.checkpoint()?;
                         }
-                        let raw = index.search_with_context(query, breadth, context)?;
+                        let raw = candidates.select_prefix(breadth, context)?;
                         raw_candidates_total = raw_candidates_total.saturating_add(raw.len());
+                        let newly_exposed = &raw[checked_prefix..];
+                        checked_prefix = raw.len();
                         authorization_rejected_total = authorization_rejected_total.saturating_add(
-                            raw.iter()
+                            newly_exposed
+                                .iter()
                                 .filter(|(row_id, _)| {
                                     allowed.is_some_and(|allowed| !allowed.contains(row_id))
                                 })
                                 .count(),
                         );
-                        let unchecked: Vec<_> = raw
+                        let unchecked: Vec<RowId> = newly_exposed
                             .iter()
                             .map(|(row_id, _)| *row_id)
-                            .filter(|row_id| !eligibility.contains_key(row_id))
                             .filter(|row_id| {
                                 hard_filter.is_none_or(|filter| filter.contains(row_id.0))
                                     && allowed.is_none_or(|allowed| allowed.contains(row_id))
                             })
                             .collect();
-                        let eligible = self.eligible_and_authorized_candidate_ids(
+                        let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
                             &unchecked,
                             *column_id,
                             snapshot,
                             candidate_authorization,
                             context,
+                            read_ctx,
                         )?;
                         visibility_rejected_total = visibility_rejected_total.saturating_add(
                             unchecked
@@ -8699,26 +9344,24 @@ impl Table {
                                 .filter(|row_id| !eligible.contains(row_id))
                                 .count(),
                         );
-                        for row_id in unchecked {
-                            eligibility.insert(row_id, eligible.contains(&row_id));
+                        for &(row_id, score) in newly_exposed {
+                            if eligible.contains(&row_id) {
+                                eligible_hits
+                                    .push((row_id, RetrieverScore::SparseDotProduct(score)));
+                                if eligible_hits.len() >= *k {
+                                    break;
+                                }
+                            }
                         }
-                        let filtered: Vec<_> = raw
-                            .iter()
-                            .filter(|(row_id, _)| eligibility.get(row_id).copied().unwrap_or(false))
-                            .take(*k)
-                            .map(|(row_id, score)| {
-                                (*row_id, RetrieverScore::SparseDotProduct(*score))
-                            })
-                            .collect();
-                        if filtered.len() >= *k || raw.len() < breadth {
-                            break filtered;
+                        if eligible_hits.len() >= *k || checked_prefix >= total_candidates {
+                            break;
                         }
                         let next = breadth.saturating_mul(2);
                         if next == breadth {
-                            break filtered;
+                            break;
                         }
                         breadth = next;
-                    };
+                    }
                     crate::trace::QueryTrace::record(|trace| {
                         trace.raw_candidates =
                             trace.raw_candidates.saturating_add(raw_candidates_total);
@@ -8729,7 +9372,7 @@ impl Table {
                             .authorization_rejected
                             .saturating_add(authorization_rejected_total);
                     });
-                    Ok(filtered)
+                    Ok(eligible_hits)
                 })
                 .transpose()?
                 .unwrap_or_default(),
@@ -8778,12 +9421,13 @@ impl Table {
                                     && allowed.is_none_or(|allowed| allowed.contains(row_id))
                             })
                             .collect();
-                        let eligible = self.eligible_and_authorized_candidate_ids(
+                        let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
                             &unchecked,
                             *column_id,
                             snapshot,
                             candidate_authorization,
                             context,
+                            read_ctx,
                         )?;
                         visibility_rejected_total = visibility_rejected_total.saturating_add(
                             unchecked
@@ -8879,114 +9523,62 @@ impl Table {
     fn eligible_candidate_ids(
         &self,
         candidates: &[RowId],
-        _column_id: u16,
+        column_id: u16,
         snapshot: Snapshot,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<std::collections::HashSet<RowId>> {
-        // Candidate eligibility is a pure snapshot read — the same
-        // visibility rule point lookups (`get`) use. The in-flight
-        // private-WAL batch lands in the memtable at `pending_epoch =
-        // visible + 1` (puts and matching tombstones), above every reader
-        // snapshot, so the un-advanced snapshot already hides it. Unlike
-        // `resolve_pk_with_hot_fallback`, retrievers must NOT advance to
-        // `pending_epoch`: an uncommitted row whose embedding is the exact
-        // query match would outrank every committed row and leak into the
-        // hits (see tests/retriever_uncommitted.rs). Committed versions
-        // remain eligible under the caller snapshot, including HLC-stamped
-        // winners admitted by `observes_row` (REM-001).
-        let lookup_snapshot = snapshot;
-        let mut readers: Vec<_> = self
-            .run_refs
-            .iter()
-            .map(|run| self.open_reader(run.run_id))
-            .collect::<Result<_>>()?;
         let now = context.map_or_else(unix_nanos_now, |context| context.query_time_nanos());
+        let mut read_ctx = SearchReadContext::new(self, snapshot, now);
+        self.eligible_candidate_ids_with_ctx(candidates, column_id, context, &mut read_ctx)
+    }
+
+    fn eligible_candidate_ids_with_ctx(
+        &self,
+        candidates: &[RowId],
+        _column_id: u16,
+        context: Option<&crate::query::AiExecutionContext>,
+        read_ctx: &mut SearchReadContext<'_>,
+    ) -> Result<std::collections::HashSet<RowId>> {
+        let started = std::time::Instant::now();
         let mut eligible = std::collections::HashSet::with_capacity(candidates.len());
         for &row_id in candidates {
             if let Some(context) = context {
                 context.consume(1)?;
             }
-            let mem = self.memtable.get_version_at(row_id, lookup_snapshot);
-            let mutable = self.mutable_run.get_version_at(row_id, lookup_snapshot);
-            let overlay = match (mem, mutable) {
-                (Some(left), Some(right)) => Some(
-                    if Snapshot::version_is_newer(
-                        left.1.committed_epoch,
-                        left.1.commit_ts,
-                        right.1.committed_epoch,
-                        right.1.commit_ts,
-                    ) {
-                        left
-                    } else {
-                        right
-                    },
-                ),
-                (Some(value), None) | (None, Some(value)) => Some(value),
-                (None, None) => None,
-            };
-            if let Some((_, row)) = overlay {
-                if !row.deleted && !self.row_expired_at(&row, now) {
-                    eligible.insert(row_id);
-                }
-                continue;
+            if read_ctx.resolve_live(row_id)? {
+                eligible.insert(row_id);
             }
-            // REM-001: keep the full version stamp across runs so the eligibility fold
-            // honors HLC authority when candidates are stamped. The legacy
-            // `(epoch, deleted, reader_index)` tuple dropped `commit_ts` and
-            // could admit a stale high-epoch row over an HLC-newer low-epoch
-            // candidate.
-            let mut best: Option<(crate::sorted_run::VersionVisibility, usize)> = None;
-            for (index, reader) in readers.iter_mut().enumerate() {
-                if let Some(visibility) =
-                    reader.get_version_visibility_full_at(row_id, lookup_snapshot)?
-                {
-                    if best
-                        .as_ref()
-                        .map(|(current, _)| visibility.stamp.is_newer_than(current.stamp))
-                        .unwrap_or(true)
-                    {
-                        best = Some((visibility, index));
-                    }
-                }
-            }
-            let Some((visibility, reader_index)) = best else {
-                continue;
-            };
-            if visibility.deleted {
-                continue;
-            }
-            if let Some(ttl) = self.ttl {
-                if let Some(ttl_value) = readers[reader_index].get_version_column_full_at(
-                    row_id,
-                    lookup_snapshot,
-                    ttl.column_id,
-                )? {
-                    if let Some(Value::Int64(timestamp)) = ttl_value.value {
-                        if timestamp.saturating_add(ttl.duration_nanos as i64) <= now {
-                            continue;
-                        }
-                    }
-                }
-            }
-            eligible.insert(row_id);
         }
+        crate::trace::QueryTrace::record(|trace| {
+            trace.visibility_nanos = trace
+                .visibility_nanos
+                .saturating_add(started.elapsed().as_nanos() as u64);
+        });
         Ok(eligible)
     }
 
-    fn eligible_and_authorized_candidate_ids(
+    fn eligible_and_authorized_candidate_ids_with_ctx(
         &self,
         candidates: &[RowId],
         column_id: u16,
         snapshot: Snapshot,
         authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
+        read_ctx: &mut SearchReadContext<'_>,
     ) -> Result<std::collections::HashSet<RowId>> {
-        let eligible = self.eligible_candidate_ids(candidates, column_id, snapshot, context)?;
+        let eligible =
+            self.eligible_candidate_ids_with_ctx(candidates, column_id, context, read_ctx)?;
         let Some(authorization) = authorization else {
             return Ok(eligible);
         };
         let candidates: Vec<_> = eligible.into_iter().collect();
-        self.policy_allowed_candidate_ids(&candidates, snapshot, authorization, context)
+        self.policy_allowed_candidate_ids_with_ctx(
+            &candidates,
+            snapshot,
+            authorization,
+            context,
+            read_ctx,
+        )
     }
 
     fn policy_allowed_candidate_ids(
@@ -8995,6 +9587,25 @@ impl Table {
         snapshot: Snapshot,
         authorization: &crate::security::CandidateAuthorization<'_>,
         context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<std::collections::HashSet<RowId>> {
+        let query_now = context.map_or_else(unix_nanos_now, |context| context.query_time_nanos());
+        let mut read_ctx = SearchReadContext::new(self, snapshot, query_now);
+        self.policy_allowed_candidate_ids_with_ctx(
+            candidates,
+            snapshot,
+            authorization,
+            context,
+            &mut read_ctx,
+        )
+    }
+
+    fn policy_allowed_candidate_ids_with_ctx(
+        &self,
+        candidates: &[RowId],
+        snapshot: Snapshot,
+        authorization: &crate::security::CandidateAuthorization<'_>,
+        context: Option<&crate::query::AiExecutionContext>,
+        read_ctx: &mut SearchReadContext<'_>,
     ) -> Result<std::collections::HashSet<RowId>> {
         let started = std::time::Instant::now();
         if candidates.is_empty()
@@ -9006,33 +9617,41 @@ impl Table {
         if let Some(context) = context {
             context.checkpoint()?;
         }
-        let row_ids: Vec<_> = candidates.iter().map(|row_id| row_id.0).collect();
-        let mut rows: std::collections::HashMap<RowId, Row> = candidates
-            .iter()
-            .map(|row_id| {
-                (
-                    *row_id,
+        let mut live_candidates: Vec<RowId> = Vec::with_capacity(candidates.len());
+        let mut rows: std::collections::HashMap<RowId, Row> =
+            std::collections::HashMap::with_capacity(candidates.len());
+        for (idx, &row_id) in candidates.iter().enumerate() {
+            if idx & 255 == 0 {
+                if let Some(context) = context {
+                    context.checkpoint()?;
+                }
+            }
+            if read_ctx.resolve_live(row_id)? {
+                live_candidates.push(row_id);
+                rows.insert(
+                    row_id,
                     Row {
-                        row_id: *row_id,
+                        row_id,
                         committed_epoch: snapshot.epoch,
                         columns: std::collections::HashMap::new(),
                         deleted: false,
                         commit_ts: None,
                     },
-                )
-            })
-            .collect();
+                );
+            }
+        }
         let columns = authorization
             .security
             .select_policy_columns(authorization.table, authorization.principal);
-        let query_now = context.map_or_else(unix_nanos_now, |context| context.query_time_nanos());
         let mut decoded = 0usize;
         for column_id in &columns {
             if let Some(context) = context {
                 context.checkpoint()?;
             }
-            for (row_id, value) in self.values_for_rids_batch_at_with_context(
-                &row_ids, *column_id, snapshot, query_now, context,
+            for (row_id, value) in read_ctx.gather_column_for_rids_with_context(
+                &live_candidates,
+                *column_id,
+                context,
             )? {
                 if let Some(row) = rows.get_mut(&row_id) {
                     row.columns.insert(*column_id, value);
@@ -9334,6 +9953,28 @@ impl Table {
         let constant = match request.fusion {
             Fusion::ReciprocalRank { constant } => constant,
         };
+        let query_now = context.map_or_else(unix_nanos_now, |context| context.query_time_nanos());
+        let mut read_ctx = SearchReadContext::new(self, snapshot, query_now);
+
+        if request.retrievers.len() == 1 && request.rerank.is_none() && !force_generic_search_path()
+        {
+            return self.search_single_retriever(
+                &request.retrievers[0],
+                constant,
+                request.limit,
+                &projection,
+                snapshot,
+                hard_filter.as_ref(),
+                authorized,
+                candidate_authorization,
+                context,
+                after,
+                rank_offset,
+                total_started,
+                &mut read_ctx,
+            );
+        }
+
         let mut retrievers: Vec<_> = request.retrievers.iter().collect();
         retrievers.sort_by(|a, b| a.name.cmp(&b.name));
         let mut fusion_nanos = 0u64;
@@ -9346,13 +9987,14 @@ impl Table {
             if let Some(context) = context {
                 context.checkpoint()?;
             }
-            let hits = self.retrieve_filtered(
+            let hits = self.retrieve_filtered_with_ctx(
                 &named.retriever,
                 snapshot,
                 hard_filter.as_ref(),
                 authorized,
                 candidate_authorization,
                 context,
+                &mut read_ctx,
             )?;
             let retriever_name: std::sync::Arc<str> = named.name.as_str().into();
             let fusion_started = std::time::Instant::now();
@@ -9445,18 +10087,14 @@ impl Table {
             ranked.sort_by(fused_order);
             fusion_nanos =
                 fusion_nanos.saturating_add(selection_started.elapsed().as_nanos() as u64);
-            let row_ids: Vec<_> = ranked.iter().map(|(row_id, ..)| row_id.0).collect();
+            let row_ids: Vec<RowId> = ranked.iter().map(|(row_id, ..)| *row_id).collect();
             if let Some(context) = context {
                 context.consume(row_ids.len())?;
             }
-            let query_now =
-                context.map_or_else(unix_nanos_now, |context| context.query_time_nanos());
             let gather_started = std::time::Instant::now();
-            let vectors = self.values_for_rids_batch_at_with_context(
+            let vectors = read_ctx.gather_column_for_rids_with_context(
                 &row_ids,
                 *embedding_column,
-                snapshot,
-                query_now,
                 context,
             )?;
             let gather_nanos = gather_started.elapsed().as_nanos() as u64;
@@ -9575,7 +10213,6 @@ impl Table {
             .first()
             .copied()
             .or_else(|| self.schema.columns.first().map(|column| column.id));
-        let query_now = context.map_or_else(unix_nanos_now, |context| context.query_time_nanos());
         let mut out = Vec::with_capacity(request.limit.min(ranked.len()));
         let mut projection_rows = 0usize;
         let mut projection_cells = 0usize;
@@ -9598,7 +10235,7 @@ impl Table {
             ranked.sort_by(order);
             fusion_nanos =
                 fusion_nanos.saturating_add(selection_started.elapsed().as_nanos() as u64);
-            let row_ids: Vec<_> = ranked.iter().map(|(row_id, ..)| row_id.0).collect();
+            let row_ids: Vec<RowId> = ranked.iter().map(|(row_id, ..)| *row_id).collect();
             let gathered_columns = projection.len().max(usize::from(sentinel.is_some()));
             if let Some(context) = context {
                 context.consume(row_ids.len().saturating_mul(gathered_columns))?;
@@ -9606,44 +10243,20 @@ impl Table {
             projection_rows = projection_rows.saturating_add(row_ids.len());
             projection_cells =
                 projection_cells.saturating_add(row_ids.len().saturating_mul(gathered_columns));
-            let mut cells: std::collections::HashMap<RowId, std::collections::HashMap<u16, Value>> =
-                std::collections::HashMap::new();
-            if let Some(column_id) = sentinel {
-                for (row_id, value) in self.values_for_rids_batch_at_with_context(
-                    &row_ids, column_id, snapshot, query_now, context,
-                )? {
-                    cells.entry(row_id).or_default().insert(column_id, value);
-                }
-            }
-            for &column_id in &projection {
-                if Some(column_id) == sentinel {
-                    continue;
-                }
-                for (row_id, value) in self.values_for_rids_batch_at_with_context(
-                    &row_ids, column_id, snapshot, query_now, context,
-                )? {
-                    cells.entry(row_id).or_default().insert(column_id, value);
-                }
-            }
-            for (row_id, fused_score, mut components, exact_rerank_score, final_score) in
-                ranked.drain(..)
+            let hydrated = read_ctx.hydrate_window(&row_ids, &projection, context)?;
+            for (
+                (row_id, fused_score, mut components, exact_rerank_score, final_score),
+                maybe_cells,
+            ) in ranked.drain(..).zip(hydrated)
             {
-                let Some(row_cells) = cells.remove(&row_id) else {
+                let Some(cells) = maybe_cells else {
                     continue;
                 };
                 components.sort_by(|a, b| a.retriever_name.cmp(&b.retriever_name));
                 let final_rank = rank_offset.saturating_add(out.len()).saturating_add(1);
                 out.push(SearchHit {
                     row_id,
-                    cells: projection
-                        .iter()
-                        .filter_map(|column_id| {
-                            row_cells
-                                .get(column_id)
-                                .cloned()
-                                .map(|value| (*column_id, value))
-                        })
-                        .collect(),
+                    cells,
                     components,
                     fused_score,
                     exact_rerank_score,
@@ -9657,6 +10270,170 @@ impl Table {
             ranked.append(&mut remainder);
         }
         crate::trace::QueryTrace::record(|trace| {
+            trace.union_size = union_size;
+            trace.fusion_nanos = trace.fusion_nanos.saturating_add(fusion_nanos);
+            trace.projection_nanos = trace
+                .projection_nanos
+                .saturating_add(projection_started.elapsed().as_nanos() as u64);
+            trace.total_nanos = trace
+                .total_nanos
+                .saturating_add(total_started.elapsed().as_nanos() as u64);
+            trace.projection_rows = trace.projection_rows.saturating_add(projection_rows);
+            trace.projection_cells = trace.projection_cells.saturating_add(projection_cells);
+            if let Some(context) = context {
+                trace.work_consumed = trace.work_consumed.saturating_add(context.consumed_work());
+            }
+        });
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn search_single_retriever(
+        &self,
+        named: &crate::query::NamedRetriever,
+        constant: u32,
+        limit: usize,
+        projection: &[u16],
+        snapshot: Snapshot,
+        hard_filter: Option<&RowIdSet>,
+        authorized: Option<&std::collections::HashSet<RowId>>,
+        candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
+        context: Option<&crate::query::AiExecutionContext>,
+        after: Option<crate::query::SearchAfter>,
+        rank_offset: usize,
+        total_started: std::time::Instant,
+        read_ctx: &mut SearchReadContext<'_>,
+    ) -> Result<Vec<crate::query::SearchHit>> {
+        use crate::query::{ComponentScore, SearchHit};
+
+        let mut fusion_nanos = 0u64;
+        if named.weight == 0.0 {
+            crate::trace::QueryTrace::record(|trace| {
+                trace.single_retriever_fast_path = true;
+                trace.union_size = 0;
+                trace.total_nanos = trace
+                    .total_nanos
+                    .saturating_add(total_started.elapsed().as_nanos() as u64);
+                if let Some(context) = context {
+                    trace.work_consumed =
+                        trace.work_consumed.saturating_add(context.consumed_work());
+                }
+            });
+            return Ok(Vec::new());
+        }
+        if let Some(context) = context {
+            context.checkpoint()?;
+        }
+        let hits = self.retrieve_filtered_with_ctx(
+            &named.retriever,
+            snapshot,
+            hard_filter,
+            authorized,
+            candidate_authorization,
+            context,
+            read_ctx,
+        )?;
+        let fusion_started = std::time::Instant::now();
+        let retriever_name: std::sync::Arc<str> = named.name.as_str().into();
+        let max_fused_candidates = context.map_or(
+            crate::query::MAX_FUSED_CANDIDATES,
+            crate::query::AiExecutionContext::max_fused_candidates,
+        );
+        let mut ranked: Vec<(RowId, f64, ComponentScore)> = Vec::with_capacity(hits.len());
+        for hit in hits {
+            if let Some(context) = context {
+                context.consume(1)?;
+            }
+            let contribution = named.weight / (constant as f64 + hit.rank as f64);
+            if !contribution.is_finite() {
+                return Err(MongrelError::InvalidArgument(
+                    "retriever contribution must be finite".into(),
+                ));
+            }
+            if ranked.len() >= max_fused_candidates {
+                return Err(MongrelError::WorkBudgetExceeded);
+            }
+            ranked.push((
+                hit.row_id,
+                contribution,
+                ComponentScore {
+                    retriever_name: retriever_name.clone(),
+                    rank: hit.rank,
+                    raw_score: hit.score,
+                    contribution,
+                },
+            ));
+        }
+        let union_size = ranked.len();
+        // Hits arrive in ascending rank (non-increasing contribution), so only
+        // equal-score floating-point ties can be out of ascending `RowId` order.
+        if ranked.windows(2).any(|w| {
+            let cmp = w[1].1.total_cmp(&w[0].1);
+            cmp.is_gt() || (cmp.is_eq() && w[1].0 < w[0].0)
+        }) {
+            ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        }
+        if let Some(after) = after {
+            ranked.retain(|(row_id, final_score, _)| {
+                final_score.total_cmp(&after.final_score).is_lt()
+                    || (final_score.total_cmp(&after.final_score).is_eq() && *row_id > after.row_id)
+            });
+        }
+        fusion_nanos = fusion_nanos.saturating_add(fusion_started.elapsed().as_nanos() as u64);
+
+        let projection_started = std::time::Instant::now();
+        let sentinel = projection
+            .first()
+            .copied()
+            .or_else(|| self.schema.columns.first().map(|column| column.id));
+        let mut out = Vec::with_capacity(limit.min(ranked.len()));
+        let mut projection_rows = 0usize;
+        let mut projection_cells = 0usize;
+        let mut cursor = 0usize;
+        while out.len() < limit && cursor < ranked.len() {
+            let remaining = ranked.len() - cursor;
+            if let Some(context) = context {
+                context.checkpoint()?;
+                context.consume(remaining)?;
+            }
+            let needed = limit - out.len();
+            let window_size = remaining.min(needed.saturating_mul(2).max(needed.saturating_add(8)));
+            let end = cursor + window_size;
+            let row_ids: Vec<RowId> = ranked[cursor..end]
+                .iter()
+                .map(|(row_id, ..)| *row_id)
+                .collect();
+            let gathered_columns = projection.len().max(usize::from(sentinel.is_some()));
+            if let Some(context) = context {
+                context.consume(row_ids.len().saturating_mul(gathered_columns))?;
+            }
+            projection_rows = projection_rows.saturating_add(row_ids.len());
+            projection_cells =
+                projection_cells.saturating_add(row_ids.len().saturating_mul(gathered_columns));
+            let hydrated = read_ctx.hydrate_window(&row_ids, projection, context)?;
+            for (slot_idx, maybe_cells) in hydrated.into_iter().enumerate() {
+                let Some(cells) = maybe_cells else {
+                    continue;
+                };
+                let (row_id, score, ref component) = ranked[cursor + slot_idx];
+                let final_rank = rank_offset.saturating_add(out.len()).saturating_add(1);
+                out.push(SearchHit {
+                    row_id,
+                    cells,
+                    components: vec![component.clone()],
+                    fused_score: score,
+                    exact_rerank_score: None,
+                    final_score: score,
+                    final_rank,
+                });
+                if out.len() == limit {
+                    break;
+                }
+            }
+            cursor = end;
+        }
+        crate::trace::QueryTrace::record(|trace| {
+            trace.single_retriever_fast_path = true;
             trace.union_size = union_size;
             trace.fusion_nanos = trace.fusion_nanos.saturating_add(fusion_nanos);
             trace.projection_nanos = trace
@@ -10351,7 +11128,40 @@ impl Table {
         ttl_now: i64,
         control: Option<&crate::ExecutionControl>,
     ) -> Result<Vec<Row>> {
+        self.rows_for_rids_projected_at_time(rids, snapshot, ttl_now, None, control)
+    }
+
+    fn rows_for_rids_projected_at_time(
+        &self,
+        rids: &[u64],
+        snapshot: Snapshot,
+        ttl_now: i64,
+        projection: Option<&[u16]>,
+        control: Option<&crate::ExecutionControl>,
+    ) -> Result<Vec<Row>> {
         use std::collections::HashMap;
+        // Include TTL column internally during run hydration if TTL is active
+        // and the caller's projection omitted it, then drop it after expiry check.
+        let fetch_cols_owned: Option<Vec<u16>>;
+        let mut strip_ttl_col: Option<u16> = None;
+        let run_cols: Option<&[u16]> = match projection {
+            Some(proj) => {
+                if let Some(ttl) = self.ttl {
+                    if !proj.contains(&ttl.column_id) {
+                        let mut cols = proj.to_vec();
+                        cols.push(ttl.column_id);
+                        fetch_cols_owned = Some(cols);
+                        strip_ttl_col = Some(ttl.column_id);
+                        fetch_cols_owned.as_deref()
+                    } else {
+                        Some(proj)
+                    }
+                } else {
+                    Some(proj)
+                }
+            }
+            None => None,
+        };
         let mut rows = Vec::with_capacity(rids.len());
         // Overlay (memtable + mutable-run) newest visible version per rid —
         // these shadow any stale version stored in a run. Prefer HLC order via
@@ -10464,13 +11274,20 @@ impl Table {
                         }
                         continue;
                     }
-                    if let Some((_, row)) = reader.get_version_at(RowId(rid), snapshot)? {
+                    if let Some((_, row)) =
+                        reader.get_version_columns_at(RowId(rid), snapshot, run_cols)?
+                    {
                         if !row.deleted {
                             rows.push(row);
                         }
                     }
                 }
                 rows.retain(|row| !self.row_expired_at(row, ttl_now));
+                if let Some(ttl_col) = strip_ttl_col {
+                    for row in &mut rows {
+                        row.columns.remove(&ttl_col);
+                    }
+                }
                 return Ok(rows);
             }
             // Phase 16.3b: decode the system columns ONCE (via the clean-run-
@@ -10508,7 +11325,7 @@ impl Table {
                     Err(_) => { /* not found — omitted from output */ }
                 }
             }
-            let fetched = reader.materialize_batch(&fetch)?;
+            let fetched = reader.materialize_batch_columns(&fetch, run_cols)?;
             let mut fetched_iter = fetched.into_iter();
             for (index, (rid, src)) in rids.iter().zip(plan).enumerate() {
                 if index & 255 == 0 {
@@ -10534,6 +11351,11 @@ impl Table {
                 }
             }
             rows.retain(|row| !self.row_expired_at(row, ttl_now));
+            if let Some(ttl_col) = strip_ttl_col {
+                for row in &mut rows {
+                    row.columns.remove(&ttl_col);
+                }
+            }
             return Ok(rows);
         }
         // Multi-run: one reader per run; newest visible version across all runs
@@ -10562,7 +11384,9 @@ impl Table {
             // run silently outrank an HLC-newer run).
             let mut best: Option<(VersionStamp, Row)> = None;
             for reader in readers.iter_mut() {
-                if let Ok(Some((stamp, row))) = reader.get_version_stamp_at(RowId(*rid), snapshot) {
+                if let Some((stamp, row)) =
+                    reader.get_version_stamp_columns_at(RowId(*rid), snapshot, run_cols)?
+                {
                     if best
                         .as_ref()
                         .map(|(current, _)| stamp.is_newer_than(*current))
@@ -10579,6 +11403,11 @@ impl Table {
             }
         }
         rows.retain(|row| !self.row_expired_at(row, ttl_now));
+        if let Some(ttl_col) = strip_ttl_col {
+            for row in &mut rows {
+                row.columns.remove(&ttl_col);
+            }
+        }
         Ok(rows)
     }
 
@@ -10909,13 +11738,12 @@ impl Table {
                     RowIdSet::empty()
                 }
             }
-            Condition::FmContains { column_id, pattern } => self
-                .fm
-                .get(column_id)
-                .map(|f| {
-                    RowIdSet::from_unsorted(f.locate(pattern).into_iter().map(|r| r.0).collect())
-                })
-                .unwrap_or_else(RowIdSet::empty),
+            Condition::FmContains { column_id, pattern } => match self.fm.get(column_id) {
+                Some(f) => RowIdSet::from_unsorted(
+                    f.try_locate(pattern)?.into_iter().map(|r| r.0).collect(),
+                ),
+                None => RowIdSet::empty(),
+            },
             Condition::FmContainsAll {
                 column_id,
                 patterns,
@@ -10923,14 +11751,12 @@ impl Table {
                 // Multi-segment intersection (Priority 12): resolve each segment
                 // via FM and intersect — much tighter than the single longest.
                 if let Some(f) = self.fm.get(column_id) {
-                    let sets: Vec<RowIdSet> = patterns
-                        .iter()
-                        .map(|pat| {
-                            RowIdSet::from_unsorted(
-                                f.locate(pat).into_iter().map(|r| r.0).collect(),
-                            )
-                        })
-                        .collect();
+                    let mut sets = Vec::with_capacity(patterns.len());
+                    for pat in patterns {
+                        sets.push(RowIdSet::from_unsorted(
+                            f.try_locate(pat)?.into_iter().map(|r| r.0).collect(),
+                        ));
+                    }
                     RowIdSet::intersect_many(sets)
                 } else {
                     RowIdSet::empty()
@@ -13399,28 +14225,23 @@ impl Table {
                         RowIdSet::empty()
                     }
                 }
-                Condition::FmContains { column_id, pattern } => self
-                    .fm
-                    .get(column_id)
-                    .map(|f| {
-                        RowIdSet::from_unsorted(
-                            f.locate(pattern).into_iter().map(|r| r.0).collect(),
-                        )
-                    })
-                    .unwrap_or_else(RowIdSet::empty),
+                Condition::FmContains { column_id, pattern } => match self.fm.get(column_id) {
+                    Some(f) => RowIdSet::from_unsorted(
+                        f.try_locate(pattern)?.into_iter().map(|r| r.0).collect(),
+                    ),
+                    None => RowIdSet::empty(),
+                },
                 Condition::FmContainsAll {
                     column_id,
                     patterns,
                 } => {
                     if let Some(f) = self.fm.get(column_id) {
-                        let sets: Vec<RowIdSet> = patterns
-                            .iter()
-                            .map(|pat| {
-                                RowIdSet::from_unsorted(
-                                    f.locate(pat).into_iter().map(|r| r.0).collect(),
-                                )
-                            })
-                            .collect();
+                        let mut sets = Vec::with_capacity(patterns.len());
+                        for pat in patterns {
+                            sets.push(RowIdSet::from_unsorted(
+                                f.try_locate(pat)?.into_iter().map(|r| r.0).collect(),
+                            ));
+                        }
                         RowIdSet::intersect_many(sets)
                     } else {
                         RowIdSet::empty()
@@ -14851,9 +15672,36 @@ impl Table {
         });
     }
 
-    /// Physically delete retired run files whose `retire_epoch` no pinned reader
-    /// can still need (`min_active >= retire_epoch`), drop them from the queue,
-    /// and persist the manifest if anything changed. Returns the count reaped.
+    /// Whether a retired run file may be physically unlinked now.
+    ///
+    /// Compaction does not advance the data epoch, so a run can be retired at
+    /// the exact same epoch `E` that an active reader or `TableReadGeneration`
+    /// pinned (`self.min_active_snapshot() == Some(floor)` with `floor <= E`).
+    /// Distinguish an active pin from the absence of any pin:
+    /// - Any explicit `backup_pinned` run is never reaped.
+    /// - Never reap past the caller's `min_active` watermark.
+    /// - When ANY pin is active (`Some(pin_floor)`), only runs retired strictly
+    ///   before `pin_floor` (`retire_epoch < pin_floor.0`) may be unlinked.
+    /// - When NO pin is active (`None`), runs retired at or below `min_active`
+    ///   (`retire_epoch <= min_active.0`) may be unlinked.
+    fn is_retiring_run_reapable(
+        &self,
+        run: &crate::manifest::RetiredRun,
+        min_active: Epoch,
+        backup_pinned: &std::collections::HashSet<u128>,
+    ) -> bool {
+        if backup_pinned.contains(&run.run_id) || run.retire_epoch > min_active.0 {
+            return false;
+        }
+        match self.min_active_snapshot() {
+            Some(pin_floor) => run.retire_epoch < pin_floor.0,
+            None => true,
+        }
+    }
+
+    /// Physically delete retired run files that no active pin or snapshot can
+    /// still reference, drop them from the queue, and persist the manifest if
+    /// anything changed. Returns the count reaped.
     pub(crate) fn reap_retiring(
         &mut self,
         min_active: Epoch,
@@ -14869,8 +15717,9 @@ impl Table {
         // `retiring`; the next `reap_retiring` re-issues `remove_file` (the
         // error is ignored) and `check()` excludes `retiring` ids from orphan
         // detection, so the lingering entries are harmless until then.
-        for r in std::mem::take(&mut self.retiring) {
-            if min_active.0 >= r.retire_epoch && !backup_pinned.contains(&r.run_id) {
+        let retiring = std::mem::take(&mut self.retiring);
+        for r in retiring {
+            if self.is_retiring_run_reapable(&r, min_active, backup_pinned) {
                 let _ = self.remove_run_entry(Path::new(&format!("r-{}.sr", r.run_id)));
                 reaped += 1;
             } else {
@@ -14891,7 +15740,7 @@ impl Table {
     ) -> bool {
         self.retiring
             .iter()
-            .any(|run| min_active.0 >= run.retire_epoch && !backup_pinned.contains(&run.run_id))
+            .any(|run| self.is_retiring_run_reapable(run, min_active, backup_pinned))
     }
 
     pub(crate) fn recover_spilled_run(&mut self, run_ref: crate::manifest::RunRef) -> bool {
@@ -14940,6 +15789,10 @@ impl Table {
             .ok()
     }
 
+    pub(crate) fn is_poisoned(&self) -> bool {
+        self.durable_commit_failed
+    }
+
     pub(crate) fn open_reader(&self, run_id: u128) -> Result<RunReader> {
         let mut reader = match self.runs_root.as_deref() {
             Some(root) => RunReader::open_file_with_cache(
@@ -14950,6 +15803,7 @@ impl Table {
                 Some(self.decoded_cache.clone()),
                 self.table_id,
                 Some(&self.verified_runs),
+                Some(run_id),
                 None,
             )?,
             None => RunReader::open_with_cache(
@@ -14960,6 +15814,7 @@ impl Table {
                 Some(self.decoded_cache.clone()),
                 self.table_id,
                 Some(&self.verified_runs),
+                Some(run_id),
             )?,
         };
         // Overlay the real commit epoch for uniform-epoch (large-txn spill) runs:
@@ -16841,5 +17696,465 @@ mod rebuild_indexes_determinism_tests {
             "rebuild_indexes must index winners in a canonical order so the \
              ANN graph is reproducible for identical table state"
         );
+    }
+
+    #[test]
+    fn single_retriever_sparse_fast_path_matches_generic_reference() {
+        use crate::query::{
+            Condition, Fusion, NamedRetriever, Query, Retriever, SearchAfter, SearchRequest,
+        };
+        use crate::schema::{ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema};
+        use crate::security::{ColumnMask, MaskStrategy, PolicyCommand, RowPolicy, SecurityExpr};
+
+        let dir = tempdir().unwrap();
+        let db = crate::Database::create(dir.path()).unwrap();
+        let schema = Schema {
+            schema_id: 0,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "bucket".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 3,
+                    name: "sparse".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 4,
+                    name: "secret".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 5,
+                    name: "ts".into(),
+                    ty: TypeId::TimestampNanos,
+                    flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![
+                IndexDef {
+                    name: "idx_bucket".into(),
+                    column_id: 2,
+                    kind: IndexKind::Bitmap,
+                    predicate: None,
+                    options: IndexOptions::default(),
+                },
+                IndexDef {
+                    name: "idx_sparse".into(),
+                    column_id: 3,
+                    kind: IndexKind::Sparse,
+                    predicate: None,
+                    options: IndexOptions::default(),
+                },
+            ],
+            colocation: vec![],
+            constraints: Default::default(),
+            clustered: false,
+        };
+        db.create_table("docs", schema).unwrap();
+        let handle = db.table("docs").unwrap();
+
+        let enc_sparse = |terms: &[(u32, f32)]| bincode::serialize(&terms.to_vec()).unwrap();
+        let now_ns = unix_nanos_now();
+
+        // Populate across 2 flushed runs + live memtable overlay + deletes + nulls + TTL.
+        {
+            let mut t = handle.lock();
+            for i in 0..60i64 {
+                let mut terms = vec![(1, 1.0), (2, ((i % 7) as f32) * 0.5)];
+                if i % 3 == 0 {
+                    terms.push((3, 2.5));
+                }
+                if i % 11 == 0 {
+                    terms.push((4, -1.0)); // negative weight
+                }
+                t.put(vec![
+                    (1, Value::Int64(i)),
+                    (2, Value::Int64(i % 10)),
+                    (3, Value::Bytes(enc_sparse(&terms))),
+                    (
+                        4,
+                        if i % 9 == 0 {
+                            Value::Null
+                        } else {
+                            Value::Bytes(format!("sec_{i}").into_bytes())
+                        },
+                    ),
+                    (
+                        5,
+                        Value::Int64(if i % 13 == 0 {
+                            now_ns - 10_000_000_000 // expired under 1s TTL
+                        } else {
+                            now_ns + 60_000_000_000
+                        }),
+                    ),
+                ])
+                .unwrap();
+            }
+            t.commit().unwrap();
+            t.force_flush().unwrap();
+
+            // Second run with updates + new rows.
+            for i in 60..90i64 {
+                let terms = vec![(1, 1.0), (2, ((i % 5) as f32) * 0.75), (3, 1.0)];
+                t.put(vec![
+                    (1, Value::Int64(i)),
+                    (2, Value::Int64(i % 10)),
+                    (3, Value::Bytes(enc_sparse(&terms))),
+                    (4, Value::Bytes(format!("sec_{i}").into_bytes())),
+                    (5, Value::Int64(now_ns + 60_000_000_000)),
+                ])
+                .unwrap();
+            }
+            // Delete several rows in run 2.
+            for rid in [1u64, 5, 10, 15, 20] {
+                t.delete(RowId(rid)).unwrap();
+            }
+            t.commit().unwrap();
+            t.force_flush().unwrap();
+
+            // Live memtable overlay rows + one replacement.
+            t.put(vec![
+                (1, Value::Int64(95)),
+                (2, Value::Int64(0)),
+                (3, Value::Bytes(enc_sparse(&[(1, 3.0), (2, 2.0)]))),
+                (4, Value::Bytes(b"sec_overlay".to_vec())),
+                (5, Value::Int64(now_ns + 60_000_000_000)),
+            ])
+            .unwrap();
+            t.commit().unwrap();
+        }
+
+        let assert_parity = |table: &mut Table,
+                             req: &SearchRequest,
+                             snap: Snapshot,
+                             after: Option<SearchAfter>,
+                             label: &str| {
+            let (fast, fast_trace) = crate::trace::QueryTrace::capture(|| {
+                table.search_at_with_filters_and_context(req, snap, None, None, None, after)
+            });
+            let (generic, generic_trace) = crate::trace::QueryTrace::capture(|| {
+                with_forced_generic_search_path(|| {
+                    table.search_at_with_filters_and_context(req, snap, None, None, None, after)
+                })
+            });
+            let fast = fast.unwrap_or_else(|e| panic!("{label}: fast failed: {e}"));
+            let generic = generic.unwrap_or_else(|e| panic!("{label}: generic failed: {e}"));
+            assert_eq!(
+                fast_trace.single_retriever_fast_path,
+                !label.ends_with("_999"),
+                "{label}: single_retriever_fast_path mismatch"
+            );
+            assert!(
+                !generic_trace.single_retriever_fast_path,
+                "{label}: generic unexpectedly took fast path"
+            );
+            assert_eq!(fast.len(), generic.len(), "{label}: hit count mismatch");
+            for (i, (a, b)) in fast.iter().zip(generic.iter()).enumerate() {
+                assert_eq!(a.row_id, b.row_id, "{label}[{i}]: row_id");
+                assert_eq!(a.cells, b.cells, "{label}[{i}]: cells");
+                assert_eq!(
+                    a.fused_score.to_bits(),
+                    b.fused_score.to_bits(),
+                    "{label}[{i}]: fused_score"
+                );
+                assert_eq!(
+                    a.final_score.to_bits(),
+                    b.final_score.to_bits(),
+                    "{label}[{i}]: final_score"
+                );
+                assert_eq!(a.final_rank, b.final_rank, "{label}[{i}]: final_rank");
+                assert_eq!(
+                    a.components.len(),
+                    b.components.len(),
+                    "{label}[{i}]: components len"
+                );
+                for (ca, cb) in a.components.iter().zip(b.components.iter()) {
+                    assert_eq!(ca.retriever_name, cb.retriever_name);
+                    assert_eq!(ca.rank, cb.rank);
+                    assert_eq!(ca.contribution.to_bits(), cb.contribution.to_bits());
+                }
+            }
+            (fast, fast_trace)
+        };
+
+        {
+            let mut t = handle.lock();
+            let snap = t.snapshot();
+            // 1. Unfiltered, k=1, 10, 100, duplicate query tokens, missing token, various projections.
+            for k in [1usize, 10, 100] {
+                for (proj_name, proj) in [
+                    ("id_only", Some(vec![1])),
+                    ("empty", Some(vec![])),
+                    ("reordered", Some(vec![4, 1])),
+                    ("duplicate", Some(vec![1, 4, 1])),
+                    ("full", None),
+                ] {
+                    let req = SearchRequest {
+                        must: vec![],
+                        retrievers: vec![NamedRetriever {
+                            name: "sp".into(),
+                            weight: 1.0,
+                            retriever: Retriever::Sparse {
+                                column_id: 3,
+                                query: vec![(1, 1.0), (2, 1.0), (2, 0.5), (4, 1.0), (999, 5.0)],
+                                k,
+                            },
+                        }],
+                        fusion: Fusion::ReciprocalRank { constant: 60 },
+                        rerank: None,
+                        limit: k.min(25),
+                        projection: proj,
+                    };
+                    let (_, trace) =
+                        assert_parity(&mut t, &req, snap, None, &format!("k={k}_{proj_name}"));
+                    assert_eq!(trace.sparse_scoring_passes, 1);
+                }
+            }
+
+            // 2. Selective hard filters forcing multi-step widening — MUST still score postings ONCE!
+            for bucket in [0i64, 7, 999] {
+                let req = SearchRequest {
+                    must: vec![Condition::BitmapEq {
+                        column_id: 2,
+                        value: Value::Int64(bucket).encode_key(),
+                    }],
+                    retrievers: vec![NamedRetriever {
+                        name: "sp".into(),
+                        weight: 1.5,
+                        retriever: Retriever::Sparse {
+                            column_id: 3,
+                            query: vec![(1, 1.0), (2, 1.0), (3, 1.0)],
+                            k: 8,
+                        },
+                    }],
+                    fusion: Fusion::ReciprocalRank { constant: 60 },
+                    rerank: None,
+                    limit: 8,
+                    projection: Some(vec![1, 2]),
+                };
+                let (_, trace) =
+                    assert_parity(&mut t, &req, snap, None, &format!("filter_bucket_{bucket}"));
+                if bucket != 999 {
+                    assert_eq!(
+                        trace.sparse_scoring_passes, 1,
+                        "widening must not rescan postings"
+                    );
+                }
+            }
+
+            // 3. Zero retriever weight & floating-point tie-breaking (tiny weight / huge constant).
+            let zero_req = SearchRequest {
+                must: vec![],
+                retrievers: vec![NamedRetriever {
+                    name: "sp".into(),
+                    weight: 0.0,
+                    retriever: Retriever::Sparse {
+                        column_id: 3,
+                        query: vec![(1, 1.0)],
+                        k: 10,
+                    },
+                }],
+                fusion: Fusion::ReciprocalRank { constant: 60 },
+                rerank: None,
+                limit: 10,
+                projection: Some(vec![1]),
+            };
+            let (zero_hits, _) = assert_parity(&mut t, &zero_req, snap, None, "zero_weight");
+            assert!(zero_hits.is_empty());
+
+            // 4. Cursor pagination (`search_after`) across 3 pages.
+            let page_req = SearchRequest {
+                must: vec![],
+                retrievers: vec![NamedRetriever {
+                    name: "sp".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Sparse {
+                        column_id: 3,
+                        query: vec![(1, 1.0), (2, 1.0)],
+                        k: 30,
+                    },
+                }],
+                fusion: Fusion::ReciprocalRank { constant: 60 },
+                rerank: None,
+                limit: 5,
+                projection: Some(vec![1, 4]),
+            };
+            let (p1, _) = assert_parity(&mut t, &page_req, snap, None, "page1");
+            assert_eq!(p1.len(), 5);
+            let after1 = SearchAfter {
+                final_score: p1.last().unwrap().final_score,
+                row_id: p1.last().unwrap().row_id,
+                returned_count: 5,
+            };
+            let (p2, _) = assert_parity(&mut t, &page_req, snap, Some(after1), "page2");
+            assert_eq!(p2.len(), 5);
+            assert_ne!(p1[0].row_id, p2[0].row_id);
+
+            // 5. TTL expiration enforcement matches generic path.
+            t.set_ttl("ts", 1_000_000_000).unwrap();
+            let ttl_req = SearchRequest {
+                must: vec![],
+                retrievers: vec![NamedRetriever {
+                    name: "sp".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Sparse {
+                        column_id: 3,
+                        query: vec![(1, 1.0), (3, 1.0)],
+                        k: 20,
+                    },
+                }],
+                fusion: Fusion::ReciprocalRank { constant: 60 },
+                rerank: None,
+                limit: 20,
+                projection: Some(vec![1]),
+            };
+            let (ttl_hits, _) = assert_parity(&mut t, &ttl_req, snap, None, "ttl_active");
+            for hit in &ttl_hits {
+                let Some((_, Value::Int64(id))) = hit.cells.first() else {
+                    panic!("expected id cell");
+                };
+                assert!(id % 13 != 0 || *id >= 60, "expired row {id} leaked");
+            }
+            t.clear_ttl().unwrap();
+        }
+
+        // 6. Database-level RLS + column mask + duplicate projection column masking!
+        db.enable_auth("admin", "admin-pw").unwrap();
+        db.create_user("alice", "alice-pw").unwrap();
+        db.create_role("reader").unwrap();
+        db.grant_permission(
+            "reader",
+            crate::auth::Permission::Select {
+                table: "docs".into(),
+            },
+        )
+        .unwrap();
+        db.grant_role("alice", "reader").unwrap();
+        db.set_security_catalog(crate::security::SecurityCatalog {
+            rls_tables: vec!["docs".into()],
+            policies: vec![RowPolicy {
+                name: "bucket_zero".into(),
+                table: "docs".into(),
+                command: PolicyCommand::Select,
+                subjects: vec!["reader".into()],
+                permissive: true,
+                using: Some(SecurityExpr::ColumnEqValue {
+                    column: 2,
+                    value: Value::Int64(0),
+                }),
+                with_check: None,
+            }],
+            masks: vec![ColumnMask {
+                name: "mask_secret".into(),
+                table: "docs".into(),
+                column: 4,
+                strategy: MaskStrategy::Redact {
+                    replacement: "***".into(),
+                },
+                exempt_subjects: vec![],
+            }],
+        })
+        .unwrap();
+
+        let alice = db
+            .authenticate_principal("alice", "alice-pw")
+            .unwrap()
+            .expect("alice principal");
+        // Policy column (2) is NOT in projection [1, 4, 4] (duplicate masked column 4!).
+        let rls_req = SearchRequest {
+            must: vec![],
+            retrievers: vec![NamedRetriever {
+                name: "sp".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: 3,
+                    query: vec![(1, 1.0), (2, 1.0)],
+                    k: 10,
+                },
+            }],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: None,
+            limit: 10,
+            projection: Some(vec![1, 4, 4]),
+        };
+        let rls_hits = db
+            .search_for_principal_with_context("docs", &rls_req, Some(&alice), None)
+            .unwrap();
+        assert!(
+            !rls_hits.is_empty(),
+            "RLS should admit bucket==0 rows even when col 2 is unprojected"
+        );
+        let mut checked_non_null_mask = 0usize;
+        for hit in &rls_hits {
+            let Value::Int64(id) = hit.cells[0].1 else {
+                panic!("expected id");
+            };
+            assert!(id % 10 == 0 || id == 95, "RLS leaked row {id}");
+            if id == 0 {
+                // Row 0 had Value::Null in column 4; projected NULL cells are
+                // preserved explicitly and MaskStrategy::Redact keeps NULL as NULL.
+                assert_eq!(hit.cells.len(), 3);
+                assert_eq!(hit.cells[1], (4, Value::Null));
+                assert_eq!(hit.cells[2], (4, Value::Null));
+            } else {
+                // BOTH occurrences of duplicate masked column 4 must be redacted!
+                assert_eq!(hit.cells.len(), 3);
+                assert_eq!(hit.cells[1].0, 4);
+                assert_eq!(hit.cells[2].0, 4);
+                assert_eq!(hit.cells[1].1, Value::Bytes(b"***".to_vec()));
+                assert_eq!(hit.cells[2].1, Value::Bytes(b"***".to_vec()));
+                checked_non_null_mask += 1;
+            }
+        }
+        assert!(checked_non_null_mask > 0);
+
+        // Boolean projected query respects RLS + masks + projection without leaking unprojected columns.
+        drop(handle);
+        drop(db);
+        let alice_db =
+            crate::Database::open_with_credentials(dir.path(), "alice", "alice-pw").unwrap();
+        let q = Query::new().and(Condition::SparseMatch {
+            column_id: 3,
+            query: vec![(1, 1.0), (2, 1.0)],
+            k: 20,
+        });
+        let q_rows = alice_db
+            .query_for_current_principal("docs", &q, Some(&[1, 4]))
+            .unwrap();
+        assert!(!q_rows.is_empty());
+        for row in &q_rows {
+            assert!(row.columns.contains_key(&1));
+            assert!(!row.columns.contains_key(&2));
+            assert!(!row.columns.contains_key(&3));
+            let Some(&Value::Int64(id)) = row.columns.get(&1) else {
+                panic!("expected id");
+            };
+            assert!(id % 10 == 0 || id == 95, "Boolean RLS leaked row {id}");
+            if id != 0 {
+                assert_eq!(row.columns.get(&4), Some(&Value::Bytes(b"***".to_vec())));
+            }
+        }
     }
 }
