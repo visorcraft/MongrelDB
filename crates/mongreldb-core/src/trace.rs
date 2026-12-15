@@ -172,6 +172,9 @@ pub struct QueryTrace {
     pub survivor_count: Option<usize>,
     /// Whether `ensure_indexes_complete` rebuilt indexes during this query.
     pub index_rebuild: IndexRebuild,
+    /// How many times this trace rebuilt secondary indexes by scanning runs.
+    /// Stays zero when a checkpoint reuses indexes that were already complete.
+    pub index_rebuild_from_runs: u32,
     /// Whether the fast clean-run row-id→position arithmetic was used (avoids
     /// decoding + binary-searching the system row-id column).
     pub fast_row_id_map: bool,

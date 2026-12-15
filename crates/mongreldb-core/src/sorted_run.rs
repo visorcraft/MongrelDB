@@ -4086,6 +4086,7 @@ impl RunReader {
     /// Every row in the run (all versions), in `(RowId, Epoch)` order. Used by
     /// compaction, which must see every version to apply snapshot retention.
     pub fn all_rows(&mut self) -> Result<Vec<Row>> {
+        crate::trace::QueryTrace::record(|trace| trace.row_materialized = true);
         let n = self.row_count();
         let mut out = Vec::with_capacity(n);
         for i in 0..n {

@@ -2,7 +2,7 @@
 //!
 //! After checkpoint:
 //!   - All data is durable in sorted runs (no memtable data)
-//!   - Each table has exactly one sorted run (compacted)
+//!   - Ordinary tables compact to one run. Wide append-only payload tables may retain several.
 //!   - At most one WAL segment exists (the fresh active segment)
 //!   - The active WAL segment has 0 records (just the header)
 //!   - Reopening yields the same data

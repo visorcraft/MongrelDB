@@ -81,6 +81,7 @@ fn ttl_hides_rows_persists_and_compaction_reclaims() {
     table.clear_ttl().unwrap();
     assert_eq!(table.count(), 2, "expired row was physically reclaimed");
     assert!(table.get(expired_id, table.snapshot()).is_none());
+    assert_eq!(table.lookup_pk(&Value::Int64(1).encode_key()), None);
 }
 
 #[test]

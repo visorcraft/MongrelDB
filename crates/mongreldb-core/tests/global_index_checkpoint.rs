@@ -7,6 +7,7 @@
 use mongreldb_core::columnar::NativeColumn;
 use mongreldb_core::query::{Condition, Query};
 use mongreldb_core::schema::{ColumnDef, ColumnFlags, IndexDef, IndexKind, Schema, TypeId};
+use mongreldb_core::trace::QueryTrace;
 use mongreldb_core::{Table, Value};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -210,6 +211,189 @@ fn fallback_rebuilds_when_checkpoint_absent() {
     let q = Query::new().and(Condition::BitmapEq {
         column_id: 2,
         value: b"green".to_vec(),
+    });
+    assert_eq!(db.query(&q).unwrap().len(), 1);
+}
+
+fn payload_schema(payload_columns: u16) -> Schema {
+    let mut schema = schema();
+    schema.indexes.truncate(1); // Only the bitmap on color.
+    schema.columns.truncate(2);
+    schema
+        .columns
+        .extend((3..3 + payload_columns).map(|id| ColumnDef {
+            id,
+            name: format!("payload_{id}"),
+            ty: TypeId::Bytes,
+            flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+            default_value: None,
+            embedding_source: None,
+        }));
+    schema
+}
+
+#[test]
+fn checkpoint_appends_wide_payload_without_rescanning_runs() {
+    use mongreldb_core::{Database, OpenProfile};
+
+    let dir = tempdir().unwrap();
+    let red = Query::new().and(Condition::BitmapEq {
+        column_id: 2,
+        value: b"red".to_vec(),
+    });
+    let reopen = || {
+        let (db, profile) = OpenProfile::capture(|| {
+            Database::open_encrypted(dir.path(), "checkpoint-test").unwrap()
+        });
+        assert_eq!(profile.checkpoint_rejection_reason, None);
+        assert_eq!(profile.index_rebuild_from_runs_ns, 0);
+        db
+    };
+    // Eight rows of 32 base64-sized cells model a 128 KiB raw append.
+    let append = |db: &Database, batch: i64| {
+        db.transaction(|tx| {
+            for key in batch * 8..batch * 8 + 8 {
+                let mut row = vec![(1, Value::Int64(key)), (2, Value::Bytes(b"red".to_vec()))];
+                row.extend((3..35).map(|id| (id, Value::Bytes(vec![key as u8; 684]))));
+                tx.put("chunks", row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (_, trace) = QueryTrace::capture(|| db.checkpoint().unwrap());
+        assert_eq!(trace.index_rebuild_from_runs, 0);
+        trace
+    };
+
+    {
+        let db = Database::create_encrypted(dir.path(), "checkpoint-test").unwrap();
+        db.create_table("chunks", payload_schema(32)).unwrap();
+        let handle = db.table("chunks").unwrap();
+        append(&db, 0);
+        let first = handle.lock().run_ids()[0];
+        let second = append(&db, 1);
+        assert!(
+            !second.row_materialized,
+            "second checkpoint scanned payloads"
+        );
+        assert_eq!(handle.lock().run_ids()[0], first);
+    }
+    {
+        let db = reopen();
+        let handle = db.table("chunks").unwrap();
+        let (snap, _pin) = db.snapshot();
+        // Three equal batches compact together. The next three must merge
+        // independently without rewriting the first group.
+        append(&db, 2);
+        let base = handle.lock().run_ids();
+        assert_eq!(base.len(), 1);
+        for batch in 3..6 {
+            append(&db, batch);
+        }
+        let mut table = handle.lock();
+        assert_eq!(table.run_count(), 2);
+        assert_eq!(table.run_ids()[0], base[0]);
+        assert_eq!(
+            table.query_at_with_allowed(&red, snap, None).unwrap().len(),
+            16
+        );
+    }
+
+    let db = reopen();
+    let handle = db.table("chunks").unwrap();
+    let mut table = handle.lock();
+    assert_eq!(table.count(), 48);
+    assert_eq!(table.query(&red).unwrap().len(), 48);
+    for key in [0, 47] {
+        let rows = table.query(&Query::pk(enc_i64(key))).unwrap();
+        assert_eq!(rows[0].columns[&34], Value::Bytes(vec![key as u8; 684]));
+    }
+
+    // A tombstone can shadow a row in an older tier. Merge all runs and
+    // restore the pinned reader's historical bitmap membership.
+    let (snap, _pin) = db.snapshot();
+    let rid = table.lookup_pk(&enc_i64(0)).unwrap();
+    drop(table);
+    db.transaction(|tx| tx.delete("chunks", rid)).unwrap();
+    db.checkpoint().unwrap();
+    let mut table = handle.lock();
+    assert_eq!(table.run_count(), 1);
+    assert_eq!(
+        table.query_at_with_allowed(&red, snap, None).unwrap().len(),
+        48
+    );
+    assert_eq!(table.query(&red).unwrap().len(), 47);
+}
+
+#[test]
+fn compaction_reuses_complete_indexes() {
+    let schema = payload_schema(1);
+    let dir = tempdir().unwrap();
+    {
+        let mut db = Table::create(dir.path(), schema, 1).unwrap();
+        db.set_mutable_run_spill_bytes(1);
+        db.put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Bytes(b"red".to_vec())),
+            (3, Value::Bytes(vec![b'x'; 64 * 1024])),
+        ])
+        .unwrap();
+        db.flush().unwrap();
+        let payload_row = db
+            .put(vec![
+                (1, Value::Int64(2)),
+                (2, Value::Bytes(b"red".to_vec())),
+                (3, Value::Bytes(vec![b'y'; 64 * 1024])),
+            ])
+            .unwrap();
+        db.flush().unwrap();
+        assert!(db.indexes_complete());
+        let (_, trace) = QueryTrace::capture(|| db.compact().unwrap());
+        assert_eq!(
+            trace.index_rebuild_from_runs, 0,
+            "checkpoint compaction must not rescan rows to rebuild complete indexes"
+        );
+        let row = db.get(payload_row, db.snapshot()).unwrap();
+        assert_eq!(
+            row.columns.get(&3),
+            Some(&Value::Bytes(vec![b'y'; 64 * 1024]))
+        );
+    }
+    let mut db = Table::open(dir.path()).unwrap();
+    let q = Query::new().and(Condition::BitmapEq {
+        column_id: 2,
+        value: b"red".to_vec(),
+    });
+    assert_eq!(db.query(&q).unwrap().len(), 2);
+    let q = Query::pk(enc_i64(2));
+    assert_eq!(db.query(&q).unwrap().len(), 1);
+}
+
+#[test]
+fn compaction_still_rebuilds_incomplete_indexes() {
+    let dir = tempdir().unwrap();
+    let mut db = Table::create(dir.path(), schema(), 1).unwrap();
+    db.set_mutable_run_spill_bytes(1);
+    db.put(vec![
+        (1, Value::Int64(1)),
+        (2, Value::Bytes(b"red".to_vec())),
+        (4, Value::Int64(1)),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    db.put(vec![
+        (1, Value::Int64(2)),
+        (2, Value::Bytes(b"blue".to_vec())),
+        (4, Value::Int64(2)),
+    ])
+    .unwrap();
+    db.flush().unwrap();
+    db.set_indexes_incomplete_for_test();
+    let (_, trace) = QueryTrace::capture(|| db.compact().unwrap());
+    assert_eq!(trace.index_rebuild_from_runs, 1);
+    let q = Query::new().and(Condition::BitmapEq {
+        column_id: 2,
+        value: b"blue".to_vec(),
     });
     assert_eq!(db.query(&q).unwrap().len(), 1);
 }

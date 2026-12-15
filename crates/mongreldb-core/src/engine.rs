@@ -4810,6 +4810,10 @@ impl Table {
         &mut self,
         control: Option<&crate::ExecutionControl>,
     ) -> Result<()> {
+        crate::trace::QueryTrace::record(|trace| {
+            trace.index_rebuild = crate::trace::IndexRebuild::Rebuilt;
+            trace.index_rebuild_from_runs = trace.index_rebuild_from_runs.saturating_add(1);
+        });
         // Capture external reader/retention pins BEFORE taking our own
         // `OnlineIndexBuild` GC-prevention pin below; otherwise our own pin
         // would always trigger a full historical re-scan of every run.

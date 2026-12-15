@@ -16149,7 +16149,8 @@ impl Database {
     ///
     /// After `checkpoint()`:
     ///   - All pending writes are flushed to sorted runs (no memtable data).
-    ///   - Each table is compacted to a single sorted run (no run fragmentation).
+    ///   - Tables are compacted to one run, except wide append-only payload
+    ///     tables, which may retain a bounded set of immutable runs.
     ///   - All non-active WAL segments are deleted (data is durable in runs).
     ///   - The active WAL segment is rotated to a fresh empty segment.
     ///   - Dropped-table directories are removed.
@@ -16243,7 +16244,7 @@ impl Database {
         // skipped failure.
         for (_, table) in &mut tables {
             if table.run_count() >= 2 || table.should_compact() {
-                table.compact_with_options(options)?;
+                table.compact_for_checkpoint(options)?;
             }
             // Ensure secondary indexes are built and persisted in `_idx/global.idx`
             // so reopening after checkpoint never pays an unnecessary rebuild.

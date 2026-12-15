@@ -14,10 +14,11 @@
 //! currently drops `commit_ts` (no system column yet), so run-resident versions
 //! are retained under epoch rules only after spill.
 
-use crate::engine::Table;
+use crate::engine::{CheckpointOptions, RunCompression, Table};
 use crate::epoch::{Epoch, MaintenanceReceipt, Snapshot};
 use crate::manifest::RunRef;
 use crate::memtable::Row;
+use crate::schema::{ColumnFlags, IndexKind, TypeId};
 use crate::sorted_run::RunWriter;
 use crate::{ExecutionControl, MongrelError, Result};
 use std::collections::HashMap;
@@ -143,18 +144,74 @@ impl Table {
     /// still needs. No-op if there are fewer than two runs, unless a one-run
     /// TTL table has expired payloads to reclaim.
     pub fn compact(&mut self) -> Result<()> {
-        self.compact_with_options(crate::engine::CheckpointOptions::default())
+        self.compact_with_options(CheckpointOptions::default())
     }
 
     /// Merge all runs into a single level-1 run using the operation-scoped
     /// compression policy in `options`.
-    pub fn compact_with_options(
-        &mut self,
-        options: crate::engine::CheckpointOptions,
-    ) -> Result<()> {
+    pub fn compact_with_options(&mut self, options: CheckpointOptions) -> Result<()> {
         let control = ExecutionControl::new(None);
-        self.compact_controlled_with_receipt_and_options(&control, options, || true)
+        self.compact_controlled_with_receipt_and_options(&control, options, 0, || true)
             .map(|_| ())
+    }
+
+    fn has_only_bitmap_secondaries(&self) -> bool {
+        self.schema()
+            .indexes
+            .iter()
+            .all(|i| i.kind == IndexKind::Bitmap)
+    }
+
+    /// Called only after the strict checkpoint flush has drained both overlays.
+    /// Keep wide append-only payloads in size tiers. With one physical row per
+    /// live row there are no tombstones or superseded versions, so no version
+    /// group can straddle the merge boundary, even with pinned readers.
+    pub(crate) fn compact_for_checkpoint(&mut self, options: CheckpointOptions) -> Result<()> {
+        const MIN_PAYLOAD_COLUMNS: usize = 8;
+        let runs = self.run_refs();
+        let schema = self.schema();
+        let payload_columns = schema.columns.iter().filter(|c| {
+            c.ty == TypeId::Bytes
+                && !c.flags.contains(ColumnFlags::PRIMARY_KEY)
+                && !schema.indexes.iter().any(|i| i.column_id == c.id)
+        });
+        if runs.len() < 2
+            || runs.len() >= Self::MAX_L0_OVERLAPPING_RUNS
+            || options.compression != RunCompression::Default
+            || self.ttl().is_some()
+            || !self.indexes_complete()
+            || !self.has_only_bitmap_secondaries()
+            || payload_columns.count() < MIN_PAYLOAD_COLUMNS
+        {
+            return self.compact_with_options(options);
+        }
+
+        // Merge from the oldest run outweighed by its suffix. Each retained
+        // run then has at least as many rows as all newer runs together, so
+        // the run count grows at most logarithmically with the row count.
+        let mut first = runs.len();
+        let mut newer = 0u64;
+        for (i, run) in runs.iter().enumerate().rev() {
+            if newer > run.row_count {
+                first = i;
+            }
+            newer = newer
+                .checked_add(run.row_count)
+                .ok_or_else(|| MongrelError::Full("checkpoint row count exceeds u64".into()))?;
+        }
+        if newer != self.live_count {
+            return self.compact_with_options(options);
+        }
+        if first == runs.len() {
+            return Ok(());
+        }
+        self.compact_controlled_with_receipt_and_options(
+            &ExecutionControl::new(None),
+            options,
+            first,
+            || true,
+        )
+        .map(|_| ())
     }
 
     /// Build replacement output cooperatively. Live state is unchanged until
@@ -186,7 +243,8 @@ impl Table {
     {
         self.compact_controlled_with_receipt_and_options(
             control,
-            crate::engine::CheckpointOptions::default(),
+            CheckpointOptions::default(),
+            0,
             before_publish,
         )
     }
@@ -194,7 +252,8 @@ impl Table {
     fn compact_controlled_with_receipt_and_options<F>(
         &mut self,
         control: &ExecutionControl,
-        options: crate::engine::CheckpointOptions,
+        options: CheckpointOptions,
+        first_run: usize,
         before_publish: F,
     ) -> Result<(bool, Option<MaintenanceReceipt>)>
     where
@@ -227,7 +286,11 @@ impl Table {
             return Ok((false, None));
         }
         let min_active = self.min_active_snapshot();
-        let old_refs: Vec<RunRef> = self.run_refs().to_vec();
+        let mut retained = self.run_refs().to_vec();
+        let old_refs = retained.split_off(first_run);
+        // A partial merge can overlap the row-id range of an older L1 run.
+        // Keep its output at L0, where overlapping ranges are allowed.
+        let level = u8::from(first_run == 0);
         let now_nanos = crate::engine::unix_nanos_now();
         let mutable_rows = if !pending_uncommitted && self.mutable_run_len() > 0 {
             self.snapshot_mutable_run()
@@ -296,20 +359,12 @@ impl Table {
 
         let mut staged_run = None;
         if !rows.is_empty() {
-            // L1+ disjointness gate (TODO §1.2): the merged run is destined
-            // for L1, and L1+ runs must cover disjoint row-id ranges so the
-            // read path can binary-search the level. Runs being retired by
-            // this compaction (every L0 plus any L1 being replaced) are
-            // excluded from the check — the new L1 will atomically swap
-            // them out on publish. A self-overlap against a run we own is
-            // expected; a collision with a run we DON'T own means a prior
-            // compaction is still settling, so refuse and let the caller
-            // retry once the topology has calmed.
+            // L1+ ranges must remain disjoint after retiring the inputs.
             let retire: std::collections::HashSet<u128> =
                 old_refs.iter().map(|rr| rr.run_id).collect();
             let new_min = rows.first().map(|r| r.row_id.0).unwrap_or(0);
             let new_max = rows.last().map(|r| r.row_id.0).unwrap_or(0);
-            if self.l1_range_overlaps(new_min, new_max, &retire) {
+            if level == 1 && self.l1_range_overlaps(new_min, new_max, &retire) {
                 return Err(MongrelError::InvalidArgument(format!(
                     "compaction would publish an L1 run overlapping an existing L1+ \
                      range [{new_min}, {new_max}]; wait for prior compactions to retire"
@@ -327,9 +382,10 @@ impl Table {
                     .as_nanos()
             );
             let kek = self.kek();
-            let mut writer = RunWriter::new(self.schema(), run_id as u128, maintenance_epoch, 1)
-                .clean(min_active.is_none())
-                .with_compression(compression);
+            let mut writer =
+                RunWriter::new(self.schema(), run_id as u128, maintenance_epoch, level)
+                    .clean(min_active.is_none())
+                    .with_compression(compression);
             if let Some(k) = &kek {
                 writer = writer.with_encryption(k.as_ref(), self.indexable_column_specs());
             }
@@ -349,7 +405,7 @@ impl Table {
                 final_name,
                 RunRef {
                     run_id: run_id as u128,
-                    level: 1,
+                    level,
                     epoch_created: header.epoch_created,
                     row_count: header.row_count,
                 },
@@ -382,30 +438,30 @@ impl Table {
         if !pending_uncommitted && self.mutable_run_len() > 0 {
             self.drain_mutable_run();
         }
-        self.live_count = current_live_count;
-        let retire_epoch = maintenance_epoch.0;
-        if let Some(replacement_ref) = replacement_ref {
-            self.set_run_refs(vec![replacement_ref]);
-            for run in &old_refs {
-                self.retire_run(run.run_id, retire_epoch);
-            }
-        } else {
-            self.set_run_refs(Vec::new());
-            for run in &old_refs {
-                self.retire_run(run.run_id, retire_epoch);
-            }
+        self.live_count = current_live_count + retained.iter().map(|r| r.row_count).sum::<u64>();
+        retained.extend(replacement_ref);
+        self.set_run_refs(retained);
+        for run in &old_refs {
+            self.retire_run(run.run_id, maintenance_epoch.0);
         }
 
+        // One live winner per input row proves that no history, tombstone
+        // or TTL expiry needs index repair. Pins cannot need a different
+        // version in this case. Otherwise rebuild with pin-aware discovery.
+        // Keep pinned generations' lazy Sparse and FM layers independent:
+        // serializing shared layers would load the old reader's blocks.
+        let preserve_live_indexes = self.indexes_complete()
+            && !pending_uncommitted
+            && current_live_count == scanned as u64
+            && (min_active.is_none() || self.has_only_bitmap_secondaries());
         // The new manifest must explicitly reject the old global-index
         // checkpoint.  Compaction does not advance the data epoch, so leaving
         // the old epoch stamped here could make reopen accept indexes for the
         // superseded runs.
         self.prepare_indexes_for_run_replacement();
-        // The replacement run now carries every committed row at or below
-        // `maintenance_epoch` (the merge input above covers all runs, the
-        // drained mutable run, and the committed memtable rows drained at the
-        // start) — but only when no mutations were pending; otherwise the
-        // in-memory tiers stayed out of the merge and the gate must not move.
+        // The published run set includes all committed rows through
+        // `maintenance_epoch` unless pending mutations kept the in-memory
+        // tiers out of the merge. In that case the gate must stay put.
         // Advance the WAL replay gate past the merged content — before the
         // manifest makes the new topology durable — so reopen does not
         // re-apply and double-index rows that are already run-resident.
@@ -428,10 +484,20 @@ impl Table {
         // The replacement topology is durable.  Index rebuild failures do not
         // make row data uncertain: keep the indexes marked incomplete so the
         // next indexed operation or reopen rebuilds them from the new runs.
-        if let Err(error) = self
-            .rebuild_indexes_from_runs()
-            .and_then(|_| self.build_learned_ranges())
-        {
+        // Learned-range indexes are not maintained incrementally, so refresh
+        // them from the replacement run even when the other indexes are kept.
+        let reindex = if preserve_live_indexes {
+            crate::trace::QueryTrace::record(|trace| {
+                if trace.index_rebuild != crate::trace::IndexRebuild::Rebuilt {
+                    trace.index_rebuild = crate::trace::IndexRebuild::AlreadyComplete;
+                }
+            });
+            self.build_learned_ranges()
+        } else {
+            self.rebuild_indexes_from_runs()
+                .and_then(|_| self.build_learned_ranges())
+        };
+        if let Err(error) = reindex {
             return Err(MongrelError::DurableCommit {
                 epoch: maintenance_epoch.0,
                 message: format!("compaction committed but index rebuild failed: {error}"),
