@@ -18,7 +18,6 @@ use crate::engine::{CheckpointOptions, RunCompression, Table};
 use crate::epoch::{Epoch, MaintenanceReceipt, Snapshot};
 use crate::manifest::RunRef;
 use crate::memtable::Row;
-use crate::schema::{ColumnFlags, IndexKind, TypeId};
 use crate::sorted_run::RunWriter;
 use crate::{ExecutionControl, MongrelError, Result};
 use std::collections::HashMap;
@@ -155,63 +154,41 @@ impl Table {
             .map(|_| ())
     }
 
-    fn has_only_bitmap_secondaries(&self) -> bool {
-        self.schema()
-            .indexes
-            .iter()
-            .all(|i| i.kind == IndexKind::Bitmap)
-    }
-
     /// Called only after the strict checkpoint flush has drained both overlays.
-    /// Keep wide append-only payloads in size tiers. With one physical row per
-    /// live row there are no tombstones or superseded versions, so no version
-    /// group can straddle the merge boundary, even with pinned readers.
+    ///
+    /// An append-only table — one physical row per live row, no TTL, default
+    /// compression — keeps every flushed run. Merging would decode every
+    /// stored payload and, when a non-bitmap index or a reader pin blocked
+    /// `indexes_complete` reuse, rebuild every index from those payloads. Each
+    /// later checkpoint then costs proportional to all data ever written.
+    /// Runs stay put until the L0 overlap cap. Tombstones, superseded
+    /// versions, TTL expiry, a non-default compression policy, or that cap
+    /// still merge.
     pub(crate) fn compact_for_checkpoint(&mut self, options: CheckpointOptions) -> Result<()> {
-        const MIN_PAYLOAD_COLUMNS: usize = 8;
-        let runs = self.run_refs();
-        let schema = self.schema();
-        let payload_columns = schema.columns.iter().filter(|c| {
-            c.ty == TypeId::Bytes
-                && !c.flags.contains(ColumnFlags::PRIMARY_KEY)
-                && !schema.indexes.iter().any(|i| i.column_id == c.id)
-        });
-        if runs.len() < 2
-            || runs.len() >= Self::MAX_L0_OVERLAPPING_RUNS
-            || options.compression != RunCompression::Default
-            || self.ttl().is_some()
-            || !self.indexes_complete()
-            || !self.has_only_bitmap_secondaries()
-            || payload_columns.count() < MIN_PAYLOAD_COLUMNS
-        {
-            return self.compact_with_options(options);
-        }
-
-        // Merge from the oldest run outweighed by its suffix. Each retained
-        // run then has at least as many rows as all newer runs together, so
-        // the run count grows at most logarithmically with the row count.
-        let mut first = runs.len();
-        let mut newer = 0u64;
-        for (i, run) in runs.iter().enumerate().rev() {
-            if newer > run.row_count {
-                first = i;
-            }
-            newer = newer
-                .checked_add(run.row_count)
-                .ok_or_else(|| MongrelError::Full("checkpoint row count exceeds u64".into()))?;
-        }
-        if newer != self.live_count {
-            return self.compact_with_options(options);
-        }
-        if first == runs.len() {
+        if self.checkpoint_can_keep_runs(options) {
             return Ok(());
         }
-        self.compact_controlled_with_receipt_and_options(
-            &ExecutionControl::new(None),
-            options,
-            first,
-            || true,
-        )
-        .map(|_| ())
+        self.compact_with_options(options)
+    }
+
+    fn checkpoint_can_keep_runs(&self, options: CheckpointOptions) -> bool {
+        if options.compression != RunCompression::Default || self.ttl().is_some() {
+            return false;
+        }
+        if self.run_refs().len() >= Self::MAX_L0_OVERLAPPING_RUNS {
+            return false;
+        }
+        let mut physical = 0u64;
+        for run in self.run_refs() {
+            physical = match physical.checked_add(run.row_count) {
+                Some(sum) => sum,
+                None => return false,
+            };
+        }
+        // A tombstone or an older version makes the physical row count
+        // diverge from the live row count. Those have to be merged so
+        // retention and index membership stay exact.
+        physical == self.live_count
     }
 
     /// Build replacement output cooperatively. Live state is unchanged until
@@ -447,13 +424,12 @@ impl Table {
 
         // One live winner per input row proves that no history, tombstone
         // or TTL expiry needs index repair. Pins cannot need a different
-        // version in this case. Otherwise rebuild with pin-aware discovery.
-        // Keep pinned generations' lazy Sparse and FM layers independent:
-        // serializing shared layers would load the old reader's blocks.
-        let preserve_live_indexes = self.indexes_complete()
-            && !pending_uncommitted
-            && current_live_count == scanned as u64
-            && (min_active.is_none() || self.has_only_bitmap_secondaries());
+        // version in this case, for every index kind: membership is by row
+        // id, and no row id was dropped. Rebuilding would rescan every
+        // payload column. A dropped or superseded version still rebuilds
+        // with pin-aware discovery.
+        let preserve_live_indexes =
+            self.indexes_complete() && !pending_uncommitted && current_live_count == scanned as u64;
         // The new manifest must explicitly reject the old global-index
         // checkpoint.  Compaction does not advance the data epoch, so leaving
         // the old epoch stamped here could make reopen accept indexes for the

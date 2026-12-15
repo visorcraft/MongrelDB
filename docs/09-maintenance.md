@@ -180,17 +180,19 @@ also compacts and drops rotated WAL segments.
 
 1. Force-flush every table, including the mutable-run tier, to durable `.sr`
    runs.
-2. Compact tables to one run, with the append-only exception below.
+2. Leave append-only runs in place. Compact a table when it has tombstones or
+   superseded versions, a TTL expiry, a non-default compression policy, or at
+   least 64 overlapping L0 runs.
 3. Reap retired runs that no snapshot still pins.
 4. Publish a fresh empty active WAL and delete every older segment.
 5. Remove dropped-table directories that are past the retention horizon.
+6. Persist in-memory indexes for tables whose flushed epoch moved. Indexes
+   that are already complete are not rebuilt from stored payloads.
 
-With default compression, append-only tables with at least eight unindexed
-`Bytes` columns, no TTL, and only bitmap secondary indexes can retain multiple
-runs. Checkpoint merges an older run with newer runs once their combined row
-count exceeds its own. This bounds the number of runs logarithmically and
-avoids rewriting large payloads on every append. Updates that leave old
-versions, deletes, and explicit `compact()` still trigger a full merge.
+Checkpoint writes only the runs and index checkpoint of tables that changed.
+An append of a large payload does not rewrite earlier payloads or rebuild
+indexes on tables that were not part of the flush. Updates that leave old
+versions, deletes, TTL expiry, and explicit `compact()` still merge.
 
 The call takes the DDL lock and the replication barrier for the duration.
 Credential-enforced databases require the `Ddl` permission. A crash in the

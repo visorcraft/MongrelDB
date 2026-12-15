@@ -16149,8 +16149,9 @@ impl Database {
     ///
     /// After `checkpoint()`:
     ///   - All pending writes are flushed to sorted runs (no memtable data).
-    ///   - Tables are compacted to one run, except wide append-only payload
-    ///     tables, which may retain a bounded set of immutable runs.
+    ///   - Append-only tables keep their existing runs. Tables with tombstones,
+    ///     superseded versions, TTL expiry, a non-default compression policy,
+    ///     or at least 64 overlapping L0 runs are compacted.
     ///   - All non-active WAL segments are deleted (data is durable in runs).
     ///   - The active WAL segment is rotated to a fresh empty segment.
     ///   - Dropped-table directories are removed.
