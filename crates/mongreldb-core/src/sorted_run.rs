@@ -3489,6 +3489,13 @@ impl RunReader {
         Ok(self.col_cache.get(&column_id).unwrap().as_slice())
     }
 
+    /// Owned copy of one decoded column. Callers that only need a single
+    /// column (a primary-key probe) use this instead of materializing every
+    /// payload column in the run.
+    pub(crate) fn column_values(&mut self, column_id: u16) -> Result<Vec<Value>> {
+        Ok(self.column(column_id)?.to_vec())
+    }
+
     /// Newest version of `row_id` with `epoch <= snapshot`, including tombstones
     /// (returned as a `Row` with `deleted=true`). `None` if no such version.
     ///

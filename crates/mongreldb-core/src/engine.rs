@@ -4745,33 +4745,60 @@ impl Table {
                 return Ok((result, reason));
             }
         }
-        // Bytes / other PK types: linear visible scan of runs is expensive but
-        // correctness-first for rare HOT misses.
+        // Bytes / other PK types: a HOT miss still has to look at durable
+        // runs, but only the primary-key column. Materializing every payload
+        // column here makes a normal "key does not exist" probe (a new
+        // insert's duplicate check) rescan every stored blob.
         let mut found: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         let overlay = self.overlay_rid_set(snapshot);
+        let ttl_column = self.ttl.map(|policy| policy.column_id);
         let mut runs_considered = 0u64;
         for rr in &self.run_refs {
             runs_considered += 1;
             self.lookup_metrics
                 .hot_lookup_fallback_runs
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let mut reader = self.open_reader(rr.run_id)?;
-            for row in reader.visible_versions_at(snapshot)? {
-                if overlay.contains(&row.row_id.0) || row.deleted {
-                    if row.deleted {
-                        tombstone_hit = true;
+            // Reuse the table's reader so the primary-key column stays decoded
+            // across the many negative probes an insert batch performs.
+            let matched = self.with_run_reader(rr.run_id, |reader| -> Result<Vec<u64>> {
+                let (positions, row_ids) = reader.visible_positions_with_rids_at(snapshot)?;
+                let pk_column = if reader.has_column(pk_column_id) {
+                    reader.column_values(pk_column_id)?
+                } else {
+                    Vec::new()
+                };
+                let ttl_column_values = match ttl_column {
+                    Some(column_id) if reader.has_column(column_id) => {
+                        Some(reader.column_values(column_id)?)
                     }
-                    continue;
-                }
-                if self.row_expired_at(&row, now_nanos) {
-                    continue;
-                }
-                if let Some(pk_val) = row.columns.get(&pk_column_id) {
-                    if self.index_lookup_key(pk_column_id, pk_val) == lookup {
-                        found.insert(row.row_id.0);
+                    _ => None,
+                };
+                let mut matched = Vec::new();
+                for (position, row_id) in positions.into_iter().zip(row_ids) {
+                    let row_id = row_id as u64;
+                    if overlay.contains(&row_id) {
+                        continue;
+                    }
+                    if let Some(values) = ttl_column_values.as_ref() {
+                        if let Some(Value::Int64(timestamp)) = values.get(position) {
+                            if let Some(policy) = self.ttl {
+                                if timestamp.saturating_add(policy.duration_nanos as i64)
+                                    <= now_nanos
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(pk_val) = pk_column.get(position) {
+                        if self.index_lookup_key(pk_column_id, pk_val) == lookup {
+                            matched.push(row_id);
+                        }
                     }
                 }
-            }
+                Ok(matched)
+            })??;
+            found.extend(matched);
         }
         let reason = if tombstone_hit {
             crate::trace::HotFallbackReason::Tombstone
@@ -11594,6 +11621,15 @@ impl Table {
         // delegate straight to the scanner (which classifies the reason).
         let mapped = self.hot.get(lookup);
         let Some(r) = mapped else {
+            // A complete HOT index at the current snapshot lists every live
+            // key. A miss is a real absence. Scanning runs to confirm that
+            // re-reads every stored payload, and insert batches do this once
+            // per new key. Historical snapshots and incomplete indexes still
+            // scan, and they only decode the primary-key column.
+            if self.indexes_complete && snapshot.epoch.0 >= self.current_epoch().0 {
+                self.record_hot_fallback_reason(crate::trace::HotFallbackReason::MissingMapping);
+                return Ok(RowIdSet::empty());
+            }
             let (result, reason) = self.pk_equality_fallback(pk_column_id, lookup, snapshot)?;
             self.record_hot_fallback_reason(reason);
             return Ok(result);

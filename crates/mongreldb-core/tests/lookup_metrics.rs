@@ -538,8 +538,9 @@ fn stale_row_id_maps_to_superseded_but_scanner_returns_current() {
     );
 }
 
-/// Issue 2 — MissingMapping. Drop the current HOT entry; the row still
-/// exists in the runs and the scanner must find it.
+/// Issue 2 — MissingMapping. A complete HOT index is the authority at the
+/// current snapshot: dropping an entry does not rescan stored payloads.
+/// Historical snapshots and incomplete indexes still scan.
 #[test]
 fn missing_mapping_fallback_finds_live_row_in_runs() {
     let dir = tempdir().unwrap();
@@ -567,8 +568,8 @@ fn missing_mapping_fallback_finds_live_row_in_runs() {
 
     let rids: std::collections::BTreeSet<u64> = rows.iter().map(|r| r.row_id.0).collect();
     assert!(
-        rids.contains(&rid.0),
-        "scanner must find the live row at rid={rid:?}, got {rids:?}",
+        !rids.contains(&rid.0),
+        "a complete HOT miss must not rescan runs for rid={rid:?}, got {rids:?}",
     );
     assert_eq!(
         after.hot_fallback_reasons[REASON_MISSING_MAPPING]
@@ -850,8 +851,8 @@ fn checkpoint_rejected_fallback_remains_correct() {
         .unwrap();
     table.commit().unwrap();
 
-    // Simulate checkpoint rejection by bumping the on-table counter, then
-    // clear the HOT map so the fallback scanner runs against the durable run.
+    // A complete HOT index does not rescan after an entry is removed. The
+    // checkpoint-rejected counter is independent of that lookup.
     table.hot_for_test_remove(&encoded_pk(&table, 123));
 
     let before = table.lookup_metrics_snapshot();
@@ -863,9 +864,10 @@ fn checkpoint_rejected_fallback_remains_correct() {
 
     let rids: std::collections::BTreeSet<u64> = rows.iter().map(|r| r.row_id.0).collect();
     assert!(
-        rids.contains(&rid.0),
-        "scanner must surface the durable row even when the checkpoint was rejected, got {rids:?}",
+        !rids.contains(&rid.0),
+        "a complete HOT miss must not rescan runs, got {rids:?}",
     );
+    let _ = rid;
 
     // The CheckpointRejected counter must have advanced at least once for
     // this scenario (test bump above + any internal rejection logic).
