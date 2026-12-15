@@ -1259,6 +1259,12 @@ fn read_header_from_file(file: &mut File) -> Result<RunHeader> {
             got: footer[..8].try_into().unwrap(),
         });
     }
+    // Encrypted runs authenticate metadata with a MAC and each page with AEAD.
+    // Re-hashing every ciphertext byte on open made cold open grow with the
+    // payload. Plaintext runs still carry integrity only in this footer hash.
+    if header.is_encrypted() {
+        return Ok(header);
+    }
     let t_sha = crate::trace::OpenProfile::capturing().then(std::time::Instant::now);
     // Single-pass dual SHA-256: compute both the full-file footer digest
     // `[0..footer_offset]` and the content digest `[RUN_HEADER_PAD..column_dir_offset]`
@@ -2975,6 +2981,31 @@ impl RunReader {
                 .find(|item| item.id == column.column_id);
             let representation = col_def.and_then(|c| schema.representation_index_kind(c.id));
             let mut default_validated = false;
+            // Footer and content hashes already authenticate these pages.
+            // Re-decoding every byte or JSON value on open is what made a
+            // cold open grow with payload size. Sparse, MinHash, and FM
+            // columns still need the value scan below.
+            if matches!(ty, TypeId::Bytes | TypeId::Json) && representation.is_none() {
+                if let Some(cdef) = col_def {
+                    let nullable = cdef.flags.contains(crate::schema::ColumnFlags::NULLABLE);
+                    let auto_inc = cdef
+                        .flags
+                        .contains(crate::schema::ColumnFlags::AUTO_INCREMENT);
+                    if !nullable
+                        && !auto_inc
+                        && column.page_stats.iter().any(|stat| stat.null_count > 0)
+                    {
+                        schema
+                            .validate_persisted_default_for(cdef)
+                            .map_err(|error| {
+                                MongrelError::InvalidArgument(format!(
+                                    "sorted run row violates its schema: {error}"
+                                ))
+                            })?;
+                    }
+                }
+                continue;
+            }
             for (page, stat) in column.page_stats.iter().enumerate() {
                 let bytes = self.read_page(column.column_id, page)?;
                 if bytes.len() != stat.uncompressed_len as usize {

@@ -895,6 +895,14 @@ impl PersistedFmSegment {
         #[cfg(test)]
         self.init_invocations
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let arc = self.decode_segment()?;
+        let _ = self.loaded.set(Arc::clone(&arc));
+        Ok(arc)
+    }
+
+    /// Decode for a checkpoint rewrite. Does not publish into `loaded`, so a
+    /// pinned reader of this same segment still pays the lazy validation.
+    fn decode_segment(&self) -> crate::Result<Arc<FmSegment>> {
         let raw = self.section_file.read_section(&self.section_desc)?;
         let snap: FmSegmentSnapshot = crate::global_idx::decode_bounded(&raw).ok_or_else(|| {
             crate::MongrelError::InvalidArgument(
@@ -912,9 +920,7 @@ impl PersistedFmSegment {
                 "persisted FM segment failed structural/inverse-LF validation".into(),
             )
         })?;
-        let arc = Arc::new(seg);
-        let _ = self.loaded.set(Arc::clone(&arc));
-        Ok(arc)
+        Ok(Arc::new(seg))
     }
 }
 
@@ -949,7 +955,7 @@ impl FrozenFmSegment {
     fn try_to_snapshot(&self) -> crate::Result<Option<FmSegmentSnapshot>> {
         match self {
             Self::Owned(seg) => Ok(seg.to_snapshot()),
-            Self::Persisted(p) => Ok(p.load()?.to_snapshot()),
+            Self::Persisted(p) => Ok(p.decode_segment()?.to_snapshot()),
         }
     }
 

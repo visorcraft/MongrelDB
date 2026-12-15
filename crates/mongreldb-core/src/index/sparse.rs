@@ -283,25 +283,42 @@ impl PersistedSparse {
     }
 
     fn load_block(&self, block_idx: usize, expected_len: usize) -> Result<Arc<Vec<u8>>> {
-        if let Some(cached) = self.block_cache.lock().get(block_idx) {
-            if cached.len() != expected_len {
-                return Err(MongrelError::InvalidArgument(
-                    "persisted sparse posting block length mismatch".into(),
-                ));
+        self.read_block(block_idx, expected_len, true)
+    }
+
+    /// `cache == false` reads the block for a checkpoint rewrite without
+    /// warming the cache pinned readers share. Filling that cache here made
+    /// a later query on the old generation look like the block was already
+    /// resident.
+    fn read_block(
+        &self,
+        block_idx: usize,
+        expected_len: usize,
+        cache: bool,
+    ) -> Result<Arc<Vec<u8>>> {
+        if cache {
+            if let Some(cached) = self.block_cache.lock().get(block_idx) {
+                if cached.len() != expected_len {
+                    return Err(MongrelError::InvalidArgument(
+                        "persisted sparse posting block length mismatch".into(),
+                    ));
+                }
+                return Ok(cached);
             }
-            return Ok(cached);
         }
         let desc = self.posting_blocks.get(block_idx).ok_or_else(|| {
             MongrelError::InvalidArgument(format!(
                 "persisted sparse block {block_idx} out of bounds"
             ))
         })?;
-        crate::trace::OpenProfile::record(|p| {
-            p.sparse_posting_blocks_read = p.sparse_posting_blocks_read.saturating_add(1);
-        });
-        crate::trace::QueryTrace::record(|t| {
-            t.sparse_posting_blocks_read = t.sparse_posting_blocks_read.saturating_add(1);
-        });
+        if cache {
+            crate::trace::OpenProfile::record(|p| {
+                p.sparse_posting_blocks_read = p.sparse_posting_blocks_read.saturating_add(1);
+            });
+            crate::trace::QueryTrace::record(|t| {
+                t.sparse_posting_blocks_read = t.sparse_posting_blocks_read.saturating_add(1);
+            });
+        }
         let bytes = self.section_file.read_section(desc)?;
         if bytes.len() != expected_len {
             return Err(MongrelError::InvalidArgument(format!(
@@ -310,7 +327,9 @@ impl PersistedSparse {
             )));
         }
         let arc = Arc::new(bytes);
-        self.block_cache.lock().insert(block_idx, Arc::clone(&arc));
+        if cache {
+            self.block_cache.lock().insert(block_idx, Arc::clone(&arc));
+        }
         Ok(arc)
     }
 
@@ -319,6 +338,7 @@ impl PersistedSparse {
         dir: &DecodedTokenDir,
         entry: TokenDirEntry,
         context: Option<&crate::query::AiExecutionContext>,
+        cache: bool,
         visit: &mut impl FnMut(RowId, f32) -> Result<()>,
     ) -> Result<()> {
         let start = entry.stream_offset;
@@ -336,7 +356,7 @@ impl PersistedSparse {
             let block_stream_start = (b as u64) * block_bytes;
             let block_stream_end = (block_stream_start + block_bytes).min(dir.total_stream_bytes);
             let expected_block_len = (block_stream_end - block_stream_start) as usize;
-            let block = self.load_block(b, expected_block_len)?;
+            let block = self.read_block(b, expected_block_len, cache)?;
             let slice_lo = (start.max(block_stream_start) - block_stream_start) as usize;
             let slice_hi = (end.min(block_stream_end) - block_stream_start) as usize;
             let slice = &block[slice_lo..slice_hi];
@@ -372,7 +392,7 @@ impl PersistedSparse {
         else {
             return Ok(());
         };
-        self.visit_entry_postings(&dir, dir.entries[pos], context, visit)
+        self.visit_entry_postings(&dir, dir.entries[pos], context, true, visit)
     }
 
     pub(crate) fn try_all_entries(&self) -> Result<Vec<SparseTokenPostings>> {
@@ -394,7 +414,7 @@ impl PersistedSparse {
                     requested: prealloc,
                     limit: MAX_POSTING_LIST_PREALLOC,
                 })?;
-            self.visit_entry_postings(&dir, entry, None, &mut |rid, weight| {
+            self.visit_entry_postings(&dir, entry, None, false, &mut |rid, weight| {
                 list.push((rid, weight));
                 Ok(())
             })?;
