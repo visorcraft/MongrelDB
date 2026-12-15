@@ -2985,25 +2985,23 @@ impl RunReader {
             // Re-decoding every byte or JSON value on open is what made a
             // cold open grow with payload size. Sparse, MinHash, and FM
             // columns still need the value scan below.
-            if matches!(ty, TypeId::Bytes | TypeId::Json) && representation.is_none() {
-                if let Some(cdef) = col_def {
-                    let nullable = cdef.flags.contains(crate::schema::ColumnFlags::NULLABLE);
-                    let auto_inc = cdef
-                        .flags
-                        .contains(crate::schema::ColumnFlags::AUTO_INCREMENT);
-                    if !nullable
-                        && !auto_inc
-                        && column.page_stats.iter().any(|stat| stat.null_count > 0)
-                    {
-                        schema
-                            .validate_persisted_default_for(cdef)
-                            .map_err(|error| {
-                                MongrelError::InvalidArgument(format!(
-                                    "sorted run row violates its schema: {error}"
-                                ))
-                            })?;
-                    }
-                }
+            //
+            // A NOT NULL column that actually stores nulls cannot be judged
+            // from the page null count. Tombstones leave every user column
+            // NULL, and that is not a violation. Fall through to the live-row
+            // check, which skips deleted rows. Payload pages with no nulls
+            // stay on the fast path.
+            let nulls_need_live_check = col_def.is_some_and(|cdef| {
+                let nullable = cdef.flags.contains(crate::schema::ColumnFlags::NULLABLE);
+                let auto_inc = cdef
+                    .flags
+                    .contains(crate::schema::ColumnFlags::AUTO_INCREMENT);
+                !nullable && !auto_inc && column.page_stats.iter().any(|stat| stat.null_count > 0)
+            });
+            if matches!(ty, TypeId::Bytes | TypeId::Json)
+                && representation.is_none()
+                && !nulls_need_live_check
+            {
                 continue;
             }
             for (page, stat) in column.page_stats.iter().enumerate() {
@@ -5650,6 +5648,57 @@ mod tests {
         let back = read_header(&path).unwrap();
         assert_eq!(back.content_hash, header.content_hash);
         assert_eq!(read_column_dir(&path, &back).unwrap().len(), 1);
+    }
+
+    fn sequence_name_schema() -> Schema {
+        Schema {
+            schema_id: 1,
+            columns: vec![ColumnDef {
+                id: 1,
+                name: "sequence_name".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                default_value: None,
+                embedding_source: None,
+            }],
+            indexes: Vec::new(),
+            colocation: vec![],
+            constraints: Default::default(),
+            clustered: false,
+        }
+    }
+
+    #[test]
+    fn not_null_bytes_tombstone_null_is_allowed_and_live_null_is_not() {
+        let schema = sequence_name_schema();
+        let dir = tempdir().unwrap();
+
+        let tombstone_path = dir.path().join("r-tombstone.sr");
+        let mut tombstone = Row::new(RowId(2), Epoch(2));
+        tombstone.deleted = true;
+        RunWriter::new(&schema, 1, Epoch(2), 0)
+            .write(
+                &tombstone_path,
+                &[
+                    Row::new(RowId(1), Epoch(1)).with_column(1, Value::Bytes(b"accounts".to_vec())),
+                    tombstone,
+                ],
+            )
+            .unwrap();
+        let mut reader = RunReader::open(&tombstone_path, schema.clone(), None).unwrap();
+        reader.validate_all_pages().unwrap();
+
+        let violation_path = dir.path().join("r-violation.sr");
+        RunWriter::new(&schema, 2, Epoch(1), 0)
+            .write(&violation_path, &[Row::new(RowId(1), Epoch(1))])
+            .unwrap();
+        let mut reader = RunReader::open(&violation_path, schema, None).unwrap();
+        let err = reader.validate_all_pages().unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("sequence_name") && message.contains("NOT NULL"),
+            "live NULL in a NOT NULL bytes column must still fail, got {message}"
+        );
     }
 
     #[test]

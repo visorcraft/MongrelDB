@@ -116,6 +116,49 @@ fn checkpoint_produces_stable_directory() {
 }
 
 #[test]
+fn not_null_bytes_pk_tombstone_reopens_after_checkpoint() {
+    let dir = tempdir().unwrap();
+    let schema = Schema {
+        schema_id: 1,
+        columns: vec![ColumnDef {
+            id: 1,
+            name: "sequence_name".into(),
+            ty: TypeId::Bytes,
+            flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+            default_value: None,
+            embedding_source: None,
+        }],
+        indexes: vec![],
+        colocation: vec![],
+        constraints: Default::default(),
+        clustered: false,
+    };
+    {
+        let db = Database::create_encrypted(dir.path(), "tombstone-pass").unwrap();
+        db.create_table("sequences", schema).unwrap();
+        let (_, rids) = db
+            .transaction_with_row_ids(|txn| {
+                txn.put("sequences", vec![(1, Value::Bytes(b"accounts".to_vec()))])?;
+                Ok(())
+            })
+            .unwrap();
+        db.transaction(|txn| {
+            txn.delete("sequences", rids[0])?;
+            Ok(())
+        })
+        .unwrap();
+        db.checkpoint().unwrap();
+    }
+    let db = Database::open_encrypted(dir.path(), "tombstone-pass").unwrap();
+    let rows = db.rows_for("sequences", None).unwrap();
+    assert!(
+        rows.is_empty(),
+        "the deleted sequence must stay deleted after reopen, got {} rows",
+        rows.len()
+    );
+}
+
+#[test]
 fn checkpoint_preserves_data_after_reopen() {
     let dir = tempdir().unwrap();
 
