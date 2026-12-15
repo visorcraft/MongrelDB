@@ -381,20 +381,31 @@ fn same_epoch_read_generation_retains_retired_runs_across_compaction_and_checkpo
             .join("_runs");
 
         tbl.lock().set_mutable_run_spill_bytes(1);
-        for id in [1i64, 2i64] {
-            db.transaction(|t| {
-                t.put(
-                    "t",
-                    vec![
-                        (1, Value::Int64(id)),
-                        (2, encode_sparse(&[(10, id as f32)])),
-                    ],
-                )?;
+        // Two runs, but the second is a tombstone. Checkpoint still merges
+        // that. An append-only pair of runs is left in place, which would
+        // not retire anything for this pin to retain.
+        let (_, rids) = db
+            .transaction_with_row_ids(|t| {
+                for id in [1i64, 2, 3] {
+                    t.put(
+                        "t",
+                        vec![
+                            (1, Value::Int64(id)),
+                            (2, encode_sparse(&[(10, id as f32)])),
+                        ],
+                    )?;
+                }
                 Ok(())
             })
             .unwrap();
-            tbl.lock().flush().unwrap();
-        }
+        tbl.lock().flush().unwrap();
+        let rid3 = rids[2];
+        db.transaction(|t| {
+            t.delete("t", rid3)?;
+            Ok(())
+        })
+        .unwrap();
+        tbl.lock().flush().unwrap();
         assert_eq!(tbl.lock().run_count(), 2);
         assert_eq!(count_sr_files(&runs_dir), 2);
 

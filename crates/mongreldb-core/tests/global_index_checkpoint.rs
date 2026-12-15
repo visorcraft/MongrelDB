@@ -277,22 +277,25 @@ fn checkpoint_appends_wide_payload_without_rescanning_runs() {
             "second checkpoint scanned payloads"
         );
         assert_eq!(handle.lock().run_ids()[0], first);
+        assert_eq!(handle.lock().run_count(), 2);
     }
     {
         let db = reopen();
         let handle = db.table("chunks").unwrap();
         let (snap, _pin) = db.snapshot();
-        // Three equal batches compact together. The next three must merge
-        // independently without rewriting the first group.
-        append(&db, 2);
-        let base = handle.lock().run_ids();
-        assert_eq!(base.len(), 1);
-        for batch in 3..6 {
-            append(&db, batch);
+        // Later appends must not rewrite the first run, regardless of how
+        // many equal batches have accumulated.
+        let base = handle.lock().run_ids()[0];
+        for batch in 2..6 {
+            let trace = append(&db, batch);
+            assert!(
+                !trace.row_materialized,
+                "checkpoint {batch} scanned payloads"
+            );
         }
         let mut table = handle.lock();
-        assert_eq!(table.run_count(), 2);
-        assert_eq!(table.run_ids()[0], base[0]);
+        assert_eq!(table.run_count(), 6);
+        assert_eq!(table.run_ids()[0], base);
         assert_eq!(
             table.query_at_with_allowed(&red, snap, None).unwrap().len(),
             16
@@ -323,6 +326,215 @@ fn checkpoint_appends_wide_payload_without_rescanning_runs() {
         48
     );
     assert_eq!(table.query(&red).unwrap().len(), 47);
+}
+
+fn run_file_len(root: &std::path::Path, run_id: u128) -> u64 {
+    let name = format!("r-{run_id}.sr");
+    fn find(path: &std::path::Path, name: &str) -> Option<u64> {
+        for entry in std::fs::read_dir(path).ok()?.flatten() {
+            let child = entry.path();
+            if child.is_dir() {
+                if let Some(len) = find(&child, name) {
+                    return Some(len);
+                }
+            } else if child.file_name().and_then(|n| n.to_str()) == Some(name) {
+                return entry.metadata().ok().map(|meta| meta.len());
+            }
+        }
+        None
+    }
+    find(root, &name).unwrap_or(0)
+}
+
+/// Non-bitmap indexes used to force a full run rewrite on every checkpoint:
+/// `compact_for_checkpoint` only size-tiered tables whose secondaries were all
+/// bitmaps (and only when `indexes_complete` was set). An FM or learned-range
+/// index made every later checkpoint rescan and rewrite every stored payload.
+#[test]
+fn checkpoint_does_not_rewrite_payloads_with_non_bitmap_indexes() {
+    use mongreldb_core::{Database, OpenProfile};
+
+    let dir = tempdir().unwrap();
+    let chunks = Schema {
+        schema_id: 7,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "label".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 3,
+                name: "score".into(),
+                ty: TypeId::Int64,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 4,
+                name: "color".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 5,
+                name: "payload".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                default_value: None,
+                embedding_source: None,
+            },
+        ],
+        indexes: vec![
+            IndexDef {
+                name: "label_fm".into(),
+                column_id: 2,
+                kind: IndexKind::FmIndex,
+                predicate: None,
+                options: Default::default(),
+            },
+            IndexDef {
+                name: "score_lr".into(),
+                column_id: 3,
+                kind: IndexKind::LearnedRange,
+                predicate: None,
+                options: Default::default(),
+            },
+            IndexDef {
+                name: "color_bm".into(),
+                column_id: 4,
+                kind: IndexKind::Bitmap,
+                predicate: None,
+                options: Default::default(),
+            },
+        ],
+        colocation: vec![],
+        constraints: Default::default(),
+        clustered: false,
+    };
+
+    let payload = vec![0xA5u8; 64 * 1024];
+    let db = Database::create_encrypted(dir.path(), "checkpoint-test").unwrap();
+    db.create_table("facts", schema()).unwrap();
+    db.create_table("chunks", chunks).unwrap();
+    db.transaction(|tx| {
+        for key in 0..32 {
+            tx.put(
+                "facts",
+                vec![
+                    (1, Value::Int64(key)),
+                    (2, Value::Bytes(format!("fact-{key}").into_bytes())),
+                    (3, Value::Bytes(b"red".to_vec())),
+                    (4, Value::Int64(key)),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+    let facts_run = db.table("facts").unwrap().lock().run_ids();
+    let facts_len = run_file_len(dir.path(), facts_run[0]);
+    assert!(facts_len > 0);
+
+    let mut first_run = None;
+    let mut first_len = 0u64;
+    for batch in 0..4 {
+        db.transaction(|tx| {
+            for key in batch * 2..batch * 2 + 2 {
+                tx.put(
+                    "chunks",
+                    vec![
+                        (1, Value::Int64(key)),
+                        (2, Value::Bytes(format!("label-{key}").into_bytes())),
+                        (3, Value::Int64(key)),
+                        (4, Value::Bytes(b"red".to_vec())),
+                        (5, Value::Bytes(payload.clone())),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let (_, trace) = QueryTrace::capture(|| db.checkpoint().unwrap());
+        assert_eq!(
+            trace.index_rebuild_from_runs, 0,
+            "checkpoint {batch} rebuilt indexes from stored payloads"
+        );
+        assert!(
+            !trace.row_materialized,
+            "checkpoint {batch} materialized stored payloads"
+        );
+        let ids = db.table("chunks").unwrap().lock().run_ids();
+        assert_eq!(ids.len(), batch as usize + 1);
+        let oldest = ids[0];
+        let oldest_len = run_file_len(dir.path(), oldest);
+        if batch == 0 {
+            first_run = Some(oldest);
+            first_len = oldest_len;
+            assert!(first_len > 0, "first payload run was not written");
+        } else {
+            assert_eq!(oldest, first_run.unwrap());
+            assert_eq!(
+                oldest_len, first_len,
+                "checkpoint {batch} rewrote the first payload run ({oldest_len} bytes, was {first_len})"
+            );
+        }
+        assert_eq!(db.table("facts").unwrap().lock().run_ids(), facts_run);
+        assert_eq!(run_file_len(dir.path(), facts_run[0]), facts_len);
+    }
+    drop(db);
+
+    let (db, profile) =
+        OpenProfile::capture(|| Database::open_encrypted(dir.path(), "checkpoint-test").unwrap());
+    assert_eq!(profile.checkpoint_rejection_reason, None);
+    assert_eq!(profile.index_rebuild_from_runs_ns, 0);
+    let chunks_handle = db.table("chunks").unwrap();
+    let mut chunks = chunks_handle.lock();
+    assert_eq!(chunks.count(), 8);
+    assert_eq!(chunks.run_ids()[0], first_run.unwrap());
+    let fm = Query::new().and(Condition::FmContains {
+        column_id: 2,
+        pattern: b"label-3".to_vec(),
+    });
+    assert_eq!(chunks.query(&fm).unwrap().len(), 1);
+    let range = Query::new().and(Condition::Range {
+        column_id: 3,
+        lo: 6,
+        hi: 7,
+    });
+    assert_eq!(chunks.query(&range).unwrap().len(), 2);
+    let color = Query::new().and(Condition::BitmapEq {
+        column_id: 4,
+        value: b"red".to_vec(),
+    });
+    assert_eq!(chunks.query(&color).unwrap().len(), 8);
+    let row = chunks.query(&Query::pk(enc_i64(7))).unwrap();
+    assert_eq!(row[0].columns.get(&5), Some(&Value::Bytes(payload)));
+    drop(chunks);
+    assert_eq!(
+        db.table("facts")
+            .unwrap()
+            .lock()
+            .query(&Query::pk(enc_i64(31)))
+            .unwrap()
+            .len(),
+        1
+    );
 }
 
 #[test]

@@ -16149,8 +16149,9 @@ impl Database {
     ///
     /// After `checkpoint()`:
     ///   - All pending writes are flushed to sorted runs (no memtable data).
-    ///   - Tables are compacted to one run, except wide append-only payload
-    ///     tables, which may retain a bounded set of immutable runs.
+    ///   - Append-only tables keep their existing runs. Tables with tombstones,
+    ///     superseded versions, TTL expiry, a non-default compression policy,
+    ///     or at least 64 overlapping L0 runs are compacted.
     ///   - All non-active WAL segments are deleted (data is durable in runs).
     ///   - The active WAL segment is rotated to a fresh empty segment.
     ///   - Dropped-table directories are removed.
@@ -17122,6 +17123,43 @@ type PreloadedIndexMap = HashMap<u64, Option<crate::global_idx::LoadedIndexes>>;
 type PreverifiedRunsMap =
     HashMap<u64, HashMap<u128, (crate::sorted_run::VerifiedRunIdentity, (u64, u64))>>;
 
+fn verify_open_run(
+    file: std::fs::File,
+    schema: Schema,
+    kek: Option<Arc<crate::encryption::Kek>>,
+    table_id: u64,
+    run_id: u128,
+    level: u8,
+    epoch_created: u64,
+    row_count: u64,
+) -> Result<(crate::sorted_run::VerifiedRunIdentity, u64, u64, u64)> {
+    let schema_id = schema.schema_id;
+    let mut reader = crate::sorted_run::RunReader::open_file(file, schema, kek)?;
+    let header = reader.header();
+    let header_run_id = header.run_id;
+    let header_level = header.level;
+    let header_row_count = header.row_count;
+    let header_uniform = header.is_uniform_epoch();
+    let header_epoch = header.epoch_created;
+    let header_schema_id = header.schema_id;
+    let min_rid = header.min_row_id;
+    let max_rid = header.max_row_id;
+    if header_run_id != run_id
+        || header_level != level
+        || header_row_count != row_count
+        || !header_uniform && header_epoch != epoch_created
+        || header_uniform && header_epoch != 0
+        || header_schema_id > schema_id
+    {
+        return Err(MongrelError::InvalidArgument(format!(
+            "table {table_id} run {run_id} differs from its manifest: header=(id {header_run_id}, level {header_level}, rows {header_row_count}, epoch {header_epoch}, schema {header_schema_id}), manifest=(id {run_id}, level {level}, rows {row_count}, epoch {epoch_created}, schema <= {schema_id})"
+        )));
+    }
+    reader.validate_all_pages()?;
+    let identity = reader.verified_identity()?;
+    Ok((identity, min_rid, max_rid, header_row_count))
+}
+
 fn validate_shared_wal_recovery_plan(
     durable_root: &crate::durable_file::DurableRoot,
     catalog: &Catalog,
@@ -17193,45 +17231,21 @@ fn validate_shared_wal_recovery_plan(
                     .join(crate::engine::RUNS_DIR)
                     .join(format!("r-{}.sr", run.run_id as u64));
                 let file = durable_root.open_regular(&relative)?;
-                let mut reader = crate::sorted_run::RunReader::open_file(
+                let (identity, min_rid, max_rid, row_count) = verify_open_run(
                     file,
                     entry.schema.clone(),
                     kek.clone(),
+                    entry.table_id,
+                    run.run_id,
+                    run.level,
+                    run.epoch_created,
+                    run.row_count,
                 )?;
-                let header = reader.header();
-                if header.run_id != run.run_id
-                    || header.level != run.level
-                    || header.row_count != run.row_count
-                    || !header.is_uniform_epoch() && header.epoch_created != run.epoch_created
-                    || header.is_uniform_epoch() && header.epoch_created != 0
-                    || header.schema_id > entry.schema.schema_id
-                {
-                    return Err(MongrelError::InvalidArgument(format!(
-                        "table {} run {} differs from its manifest: header=(id {}, level {}, rows {}, epoch {}, schema {}), manifest=(id {}, level {}, rows {}, epoch {}, schema <= {})",
-                        entry.table_id,
-                        run.run_id,
-                        header.run_id,
-                        header.level,
-                        header.row_count,
-                        header.epoch_created,
-                        header.schema_id,
-                        run.run_id,
-                        run.level,
-                        run.row_count,
-                        run.epoch_created,
-                        entry.schema.schema_id,
-                    )));
+                if row_count != 0 {
+                    maximum_row_id =
+                        Some(maximum_row_id.map_or(max_rid, |value| value.max(max_rid)));
                 }
-                let (min_rid, max_rid) = (header.min_row_id, header.max_row_id);
-                if header.row_count != 0 {
-                    maximum_row_id = Some(
-                        maximum_row_id
-                            .map_or(header.max_row_id, |value| value.max(header.max_row_id)),
-                    );
-                }
-                reader.validate_all_pages()?;
-                let identity = reader.verified_identity()?;
-                table_verified_runs.insert(run.run_id, (identity, (min_rid, max_rid)));
+                table_verified_runs.insert(identity.run_id, (identity, (min_rid, max_rid)));
             }
             preverified_runs.insert(entry.table_id, table_verified_runs);
             if maximum_row_id.is_some_and(|maximum| manifest.next_row_id <= maximum) {

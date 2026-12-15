@@ -538,8 +538,10 @@ fn stale_row_id_maps_to_superseded_but_scanner_returns_current() {
     );
 }
 
-/// Issue 2 — MissingMapping. Drop the current HOT entry; the row still
-/// exists in the runs and the scanner must find it.
+/// Issue 2 — MissingMapping. A complete HOT index is the authority for
+/// durable runs: dropping an entry does not rescan stored payloads. An
+/// unflushed copy in the memtable is still visible. Historical snapshots
+/// and incomplete indexes still scan runs.
 #[test]
 fn missing_mapping_fallback_finds_live_row_in_runs() {
     let dir = tempdir().unwrap();
@@ -568,7 +570,12 @@ fn missing_mapping_fallback_finds_live_row_in_runs() {
     let rids: std::collections::BTreeSet<u64> = rows.iter().map(|r| r.row_id.0).collect();
     assert!(
         rids.contains(&rid.0),
-        "scanner must find the live row at rid={rid:?}, got {rids:?}",
+        "an unflushed row must stay visible after a HOT miss, got {rids:?}",
+    );
+    assert_eq!(
+        after.hot_lookup_fallback_runs - before.hot_lookup_fallback_runs,
+        0,
+        "a complete HOT miss must not rescan durable runs",
     );
     assert_eq!(
         after.hot_fallback_reasons[REASON_MISSING_MAPPING]
@@ -850,8 +857,9 @@ fn checkpoint_rejected_fallback_remains_correct() {
         .unwrap();
     table.commit().unwrap();
 
-    // Simulate checkpoint rejection by bumping the on-table counter, then
-    // clear the HOT map so the fallback scanner runs against the durable run.
+    // A complete HOT index does not rescan durable runs after an entry is
+    // removed. The unflushed row is still read from the memtable. The
+    // checkpoint-rejected counter is independent of that lookup.
     table.hot_for_test_remove(&encoded_pk(&table, 123));
 
     let before = table.lookup_metrics_snapshot();
@@ -864,7 +872,12 @@ fn checkpoint_rejected_fallback_remains_correct() {
     let rids: std::collections::BTreeSet<u64> = rows.iter().map(|r| r.row_id.0).collect();
     assert!(
         rids.contains(&rid.0),
-        "scanner must surface the durable row even when the checkpoint was rejected, got {rids:?}",
+        "an unflushed row must stay visible after a HOT miss, got {rids:?}",
+    );
+    assert_eq!(
+        after.hot_lookup_fallback_runs - before.hot_lookup_fallback_runs,
+        0,
+        "a complete HOT miss must not rescan durable runs",
     );
 
     // The CheckpointRejected counter must have advanced at least once for
