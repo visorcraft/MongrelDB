@@ -11170,6 +11170,11 @@ impl Table {
         projection: Option<&[u16]>,
         control: Option<&crate::ExecutionControl>,
     ) -> Result<Vec<Row>> {
+        // A primary-key miss resolves to zero row ids. Opening every run to
+        // hydrate nothing made each later insert pay for every flushed run.
+        if rids.is_empty() {
+            return Ok(Vec::new());
+        }
         use std::collections::HashMap;
         // Include TTL column internally during run hydration if TTL is active
         // and the caller's projection omitted it, then drop it after expiry check.
