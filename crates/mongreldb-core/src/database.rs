@@ -17128,11 +17128,12 @@ fn verify_open_run(
     schema: Schema,
     kek: Option<Arc<crate::encryption::Kek>>,
     table_id: u64,
-    run_id: u128,
-    level: u8,
-    epoch_created: u64,
-    row_count: u64,
+    run: &crate::manifest::RunRef,
 ) -> Result<(crate::sorted_run::VerifiedRunIdentity, u64, u64, u64)> {
+    let run_id = run.run_id;
+    let level = run.level;
+    let epoch_created = run.epoch_created;
+    let row_count = run.row_count;
     let schema_id = schema.schema_id;
     let mut reader = crate::sorted_run::RunReader::open_file(file, schema, kek)?;
     let header = reader.header();
@@ -17231,16 +17232,8 @@ fn validate_shared_wal_recovery_plan(
                     .join(crate::engine::RUNS_DIR)
                     .join(format!("r-{}.sr", run.run_id as u64));
                 let file = durable_root.open_regular(&relative)?;
-                let (identity, min_rid, max_rid, row_count) = verify_open_run(
-                    file,
-                    entry.schema.clone(),
-                    kek.clone(),
-                    entry.table_id,
-                    run.run_id,
-                    run.level,
-                    run.epoch_created,
-                    run.row_count,
-                )?;
+                let (identity, min_rid, max_rid, row_count) =
+                    verify_open_run(file, entry.schema.clone(), kek.clone(), entry.table_id, run)?;
                 if row_count != 0 {
                     maximum_row_id =
                         Some(maximum_row_id.map_or(max_rid, |value| value.max(max_rid)));

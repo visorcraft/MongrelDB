@@ -328,22 +328,13 @@ fn checkpoint_appends_wide_payload_without_rescanning_runs() {
     assert_eq!(table.query(&red).unwrap().len(), 47);
 }
 
-fn run_file_len(root: &std::path::Path, run_id: u128) -> u64 {
-    let name = format!("r-{run_id}.sr");
-    fn find(path: &std::path::Path, name: &str) -> Option<u64> {
-        for entry in std::fs::read_dir(path).ok()?.flatten() {
-            let child = entry.path();
-            if child.is_dir() {
-                if let Some(len) = find(&child, name) {
-                    return Some(len);
-                }
-            } else if child.file_name().and_then(|n| n.to_str()) == Some(name) {
-                return entry.metadata().ok().map(|meta| meta.len());
-            }
-        }
-        None
-    }
-    find(root, &name).unwrap_or(0)
+fn run_file_len(root: &std::path::Path, table_id: u64, run_id: u128) -> u64 {
+    let path = root
+        .join("tables")
+        .join(table_id.to_string())
+        .join("_runs")
+        .join(format!("r-{}.sr", run_id as u64));
+    std::fs::metadata(path).map(|meta| meta.len()).unwrap_or(0)
 }
 
 /// Non-bitmap indexes used to force a full run rewrite on every checkpoint:
@@ -447,8 +438,10 @@ fn checkpoint_does_not_rewrite_payloads_with_non_bitmap_indexes() {
     })
     .unwrap();
     db.checkpoint().unwrap();
+    let facts_id = db.table_id("facts").unwrap();
+    let chunks_id = db.table_id("chunks").unwrap();
     let facts_run = db.table("facts").unwrap().lock().run_ids();
-    let facts_len = run_file_len(dir.path(), facts_run[0]);
+    let facts_len = run_file_len(dir.path(), facts_id, facts_run[0]);
     assert!(facts_len > 0);
 
     let mut first_run = None;
@@ -482,7 +475,7 @@ fn checkpoint_does_not_rewrite_payloads_with_non_bitmap_indexes() {
         let ids = db.table("chunks").unwrap().lock().run_ids();
         assert_eq!(ids.len(), batch as usize + 1);
         let oldest = ids[0];
-        let oldest_len = run_file_len(dir.path(), oldest);
+        let oldest_len = run_file_len(dir.path(), chunks_id, oldest);
         if batch == 0 {
             first_run = Some(oldest);
             first_len = oldest_len;
@@ -495,7 +488,7 @@ fn checkpoint_does_not_rewrite_payloads_with_non_bitmap_indexes() {
             );
         }
         assert_eq!(db.table("facts").unwrap().lock().run_ids(), facts_run);
-        assert_eq!(run_file_len(dir.path(), facts_run[0]), facts_len);
+        assert_eq!(run_file_len(dir.path(), facts_id, facts_run[0]), facts_len);
     }
     drop(db);
 
