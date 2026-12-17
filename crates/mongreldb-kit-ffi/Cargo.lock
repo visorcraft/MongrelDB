@@ -2213,7 +2213,7 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-kit-ffi"
-version = "0.70.0"
+version = "0.70.1"
 dependencies = [
  "cc",
  "mongreldb-kit",
