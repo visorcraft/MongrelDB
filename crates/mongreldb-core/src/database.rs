@@ -16250,9 +16250,19 @@ impl Database {
             // Ensure secondary indexes are built and persisted in `_idx/global.idx`
             // so reopening after checkpoint never pays an unnecessary rebuild.
             table.ensure_indexes_complete()?;
+            let newest_run = table.newest_run_epoch();
+            if newest_run > table.flushed_epoch() {
+                // The run is already durable. Stamp the checkpoint at its
+                // epoch so the manifest does not call a freshly written
+                // index stale. Checkpoint replaces the WAL immediately after
+                // this loop.
+                table.set_flushed_epoch(Epoch(newest_run));
+            }
             let flushed = table.flushed_epoch();
             if flushed > 0
-                && (table.global_idx_epoch() < flushed || table.checkpoint_format_needs_upgrade())
+                && (table.global_idx_epoch() < flushed
+                    || table.checkpoint_format_needs_upgrade()
+                    || table.durable_global_index_needs_rewrite())
             {
                 table.build_learned_ranges()?;
                 table.checkpoint_indexes(Epoch(flushed));

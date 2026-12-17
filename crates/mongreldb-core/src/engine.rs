@@ -6397,6 +6397,17 @@ impl Table {
         self.flushed_epoch
     }
 
+    /// Highest `epoch_created` among active runs. A spill can stamp a run
+    /// ahead of `flushed_epoch`; the index checkpoint has to cover that run
+    /// or open treats it as stale and rebuilds.
+    pub(crate) fn newest_run_epoch(&self) -> u64 {
+        self.run_refs
+            .iter()
+            .map(|run| run.epoch_created)
+            .max()
+            .unwrap_or(0)
+    }
+
     /// Highest epoch covered by the durable `_idx/global.idx` checkpoint.
     pub(crate) fn global_idx_epoch(&self) -> u64 {
         self.global_idx_epoch
@@ -6406,6 +6417,40 @@ impl Table {
     /// v7) and should be rewritten in current format v8 on the next checkpoint.
     pub(crate) fn checkpoint_format_needs_upgrade(&self) -> bool {
         self.checkpoint_format_needs_upgrade
+    }
+
+    /// True when the on-disk global index is missing, rejected, or not the
+    /// checkpoint open would trust. A matching manifest epoch is not enough:
+    /// a file that fails verification leaves the epoch stamped while open
+    /// rebuilds indexes only in memory, so the next checkpoint must rewrite it.
+    pub(crate) fn durable_global_index_needs_rewrite(&self) -> bool {
+        let dek = self.idx_dek();
+        match crate::global_idx::verify_exhaustive(
+            &self.dir,
+            self.table_id,
+            &self.schema,
+            dek.as_deref(),
+        ) {
+            Ok(Some(loaded)) => {
+                let newest_run_epoch = self
+                    .run_refs
+                    .iter()
+                    .map(|run| run.epoch_created)
+                    .max()
+                    .unwrap_or(0);
+                let endorsement = crate::global_idx::evaluate_endorsement(
+                    self.global_idx_epoch,
+                    newest_run_epoch,
+                    Some(loaded.epoch_built),
+                );
+                !matches!(
+                    endorsement,
+                    crate::global_idx::CheckpointEndorsement::Accepted
+                        | crate::global_idx::CheckpointEndorsement::NotEndorsed
+                ) || loaded.format_version < crate::global_idx::IDX_VERSION
+            }
+            Ok(None) | Err(_) => true,
+        }
     }
 
     pub(crate) fn set_flushed_epoch(&mut self, epoch: Epoch) {
