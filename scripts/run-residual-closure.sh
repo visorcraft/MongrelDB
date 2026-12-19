@@ -191,10 +191,24 @@ parse_test_summary() {
 harvest_jsonl() {
   local log_path="$1"
   [[ -f "$log_path" ]] || return 0
-  # Match lines containing the JSONL envelope `{"test":...`. Lines always
-  # start with the literal `{` but we use `.+` so any non-newline prefix
-  # is accepted (handles ugrep/BSD-grep variants uniformly).
-  /usr/bin/grep -E '^.+"test":' "$log_path" || true
+  # Cargo prints `test <name> ... ` without a newline, so a parallel test can
+  # glue its JSON record onto that status line. Keep only a parseable JSON
+  # object: the whole line when it is already JSON, otherwise the suffix that
+  # starts at the first `{`.
+  local line json
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    [[ "$line" == *'"test":'* ]] || continue
+    if jq -ce . >/dev/null 2>&1 <<<"$line"; then
+      printf '%s\n' "$line"
+      continue
+    fi
+    json="${line#*\{}"
+    [[ "$json" != "$line" ]] || continue
+    json="{$json"
+    if jq -ce . >/dev/null 2>&1 <<<"$json"; then
+      printf '%s\n' "$json"
+    fi
+  done < "$log_path"
 }
 
 # --------------------------------------------------------------------------
@@ -827,6 +841,30 @@ EOF
   else
     echo "  [FAIL] harvest_jsonl_extracts_records (lines=$lines)" >&2
     failures+=("harvest_jsonl_extracts_records")
+  fi
+
+  # 8b. A cargo status prefix must not leak into the harvested JSONL.
+  cat > "$SELF_TEST_DIR/harvest-prefixed.log" <<'EOF'
+test index_incomplete_does_not_break_pk_fallback ... {"metric":1,"test":"lookup_metrics::missing_mapping_fallback_finds_live_row_in_runs","unit":"count"}
+{"test":"beta","metric":2}
+EOF
+  harvested="$(harvest_jsonl "$SELF_TEST_DIR/harvest-prefixed.log")"
+  local prefixed_ok=1
+  local harvested_line
+  while IFS= read -r harvested_line; do
+    [[ -z "$harvested_line" ]] && continue
+    if ! jq -ce . >/dev/null 2>&1 <<<"$harvested_line"; then
+      prefixed_ok=0
+    fi
+  done <<<"$harvested"
+  if [[ "$prefixed_ok" -eq 1 ]] \
+    && printf '%s\n' "$harvested" | /usr/bin/grep -q '"test":"lookup_metrics::missing_mapping_fallback_finds_live_row_in_runs"' \
+    && printf '%s\n' "$harvested" | /usr/bin/grep -q '"test":"beta"'; then
+    echo "  [ OK ] harvest_jsonl_strips_cargo_status_prefix"
+    passed=$((passed + 1))
+  else
+    echo "  [FAIL] harvest_jsonl_strips_cargo_status_prefix" >&2
+    failures+=("harvest_jsonl_strips_cargo_status_prefix")
   fi
 
   # 9. closure-status.json: well-formed status manifest must parse and
