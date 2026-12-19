@@ -954,6 +954,144 @@ fn exact_vector_rerank_does_not_overwhelm_rrf() {
 }
 
 #[test]
+fn exact_vector_rerank_preserves_unembedded_rows() {
+    let dir = tempdir().unwrap();
+    let mut nullable_schema = schema();
+    nullable_schema.columns[1].flags = nullable_schema.columns[1].flags.with(ColumnFlags::NULLABLE);
+    let mut table = Table::create(dir.path(), nullable_schema, 1).unwrap();
+    let mut query = vec![0.0; 8];
+    query[0] = 1.0;
+    for row in [
+        vec![
+            (1, Value::Int64(1)),
+            (2, Value::Embedding(query.clone())),
+            (
+                3,
+                Value::Bytes(bincode::serialize(&vec![(1, 1.0f32)]).unwrap()),
+            ),
+            (4, members(&["a"])),
+        ],
+        vec![
+            (1, Value::Int64(2)),
+            (2, Value::Null),
+            (
+                3,
+                Value::Bytes(bincode::serialize(&vec![(2, 1.0f32)]).unwrap()),
+            ),
+            (4, members(&["b"])),
+        ],
+    ] {
+        table.put(row).unwrap();
+    }
+    table.commit().unwrap();
+
+    let hits = table
+        .search(&SearchRequest {
+            must: vec![],
+            retrievers: vec![
+                NamedRetriever {
+                    name: "dense".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Ann {
+                        column_id: 2,
+                        query: query.clone(),
+                        k: 1,
+                    },
+                },
+                NamedRetriever {
+                    name: "sparse".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Sparse {
+                        column_id: 3,
+                        query: vec![(2, 1.0)],
+                        k: 1,
+                    },
+                },
+            ],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: Some(Rerank::ExactVector {
+                embedding_column: 2,
+                query,
+                metric: VectorMetric::Cosine,
+                candidate_limit: 2,
+                weight: 1.0,
+            }),
+            limit: 2,
+            projection: Some(vec![1]),
+        })
+        .unwrap();
+
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[1].cells, vec![(1, Value::Int64(2))]);
+    assert_eq!(hits[1].exact_rerank_score, None);
+    assert_eq!(hits[1].final_score, hits[1].fused_score);
+}
+
+#[test]
+fn exact_vector_euclidean_rerank_preserves_unscored_baseline() {
+    let dir = tempdir().unwrap();
+    let mut nullable_schema = schema();
+    nullable_schema.columns[1].flags = nullable_schema.columns[1].flags.with(ColumnFlags::NULLABLE);
+    let mut table = Table::create(dir.path(), nullable_schema, 1).unwrap();
+    let mut near = vec![0.0; 8];
+    near[0] = 1.0;
+    let mut far = vec![0.0; 8];
+    far[0] = 2.0;
+    for (id, embedding, sparse_weight) in [
+        (1, Value::Embedding(near), 3.0f32),
+        (2, Value::Null, 2.0f32),
+        (3, Value::Embedding(far), 1.0f32),
+    ] {
+        table
+            .put(vec![
+                (1, Value::Int64(id)),
+                (2, embedding),
+                (
+                    3,
+                    Value::Bytes(bincode::serialize(&vec![(1, sparse_weight)]).unwrap()),
+                ),
+                (4, members(&[])),
+            ])
+            .unwrap();
+    }
+    table.commit().unwrap();
+
+    let hits = table
+        .search(&SearchRequest {
+            must: vec![],
+            retrievers: vec![NamedRetriever {
+                name: "sparse".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: 3,
+                    query: vec![(1, 1.0)],
+                    k: 3,
+                },
+            }],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: Some(Rerank::ExactVector {
+                embedding_column: 2,
+                query: vec![0.0; 8],
+                metric: VectorMetric::Euclidean,
+                candidate_limit: 3,
+                weight: 1.0,
+            }),
+            limit: 3,
+            projection: Some(vec![1]),
+        })
+        .unwrap();
+
+    assert_eq!(
+        hits.iter().map(|hit| hit.row_id.0).collect::<Vec<_>>(),
+        vec![0, 1, 2]
+    );
+    assert_eq!(hits[1].exact_rerank_score, None);
+    for (hit, expected) in hits.iter().zip([2.0 / 61.0, 1.0 / 62.0, 1.0 / 63.0]) {
+        assert!((hit.final_score - expected).abs() < 1e-6);
+    }
+}
+
+#[test]
 fn search_projects_small_candidate_set_from_single_run() {
     let dir = tempdir().unwrap();
     let mut table = Table::create(dir.path(), schema(), 1).unwrap();

@@ -10283,13 +10283,19 @@ impl Table {
                 }
                 scores.insert(row_id, score as f32);
             }
+            let max_euclidean_distance = scores.values().copied().reduce(f32::max);
             let mut reranked = Vec::with_capacity(ranked.len());
             for (row_id, fused_score, components, _, _) in ranked.drain(..) {
                 let Some(score) = scores.get(&row_id).copied() else {
+                    reranked.push((row_id, fused_score, components, None, fused_score));
                     continue;
                 };
                 let ordering_score = match metric {
-                    crate::query::VectorMetric::Euclidean => -f64::from(score),
+                    crate::query::VectorMetric::Euclidean => f64::from(
+                        max_euclidean_distance
+                            .expect("Euclidean score requires a maximum distance")
+                            - score,
+                    ),
                     crate::query::VectorMetric::Cosine | crate::query::VectorMetric::DotProduct => {
                         f64::from(score)
                     }

@@ -1141,9 +1141,11 @@ pub fn fuse_distributed_hits(
 /// When the search requests [`Rerank::ExactVector`] or hits already carry
 /// `exact_rerank_score`, final score becomes
 /// `fused + weight * exact / (RRF constant + 1)` (weight defaults to 1.0 when
-/// only payload scores are present). Candidates without an exact score keep
-/// their fused score. Ordering is final_score desc, tablet id asc, row id asc —
-/// matching the local search path.
+/// only payload scores are present). For Euclidean metrics, `exact` is
+/// `max_distance - distance`, giving unscored and farthest candidates the same
+/// baseline. Candidates without an exact score keep their fused score.
+/// Ordering is final_score desc, tablet id asc, row id asc — matching the local
+/// search path.
 fn apply_exact_global_rerank(
     candidates: &mut Vec<MergedCandidate>,
     hits: &[AiTabletHit],
@@ -1154,10 +1156,11 @@ fn apply_exact_global_rerank(
     if !has_scores {
         return Ok(());
     }
-    let (weight, candidate_limit) = match &search.rerank {
+    let (weight, candidate_limit, metric) = match &search.rerank {
         Some(Rerank::ExactVector {
             candidate_limit,
             weight,
+            metric,
             ..
         }) => {
             if !weight.is_finite() || *weight < 0.0 {
@@ -1165,10 +1168,10 @@ fn apply_exact_global_rerank(
                     "exact rerank weight must be finite and non-negative".to_owned(),
                 ));
             }
-            (*weight, (*candidate_limit).max(1))
+            (*weight, (*candidate_limit).max(1), Some(*metric))
         }
         // Tablet workers already applied exact scoring; re-order globally.
-        _ => (1.0, candidates.len().max(1)),
+        _ => (1.0, candidates.len().max(1), None),
     };
     if candidates.len() > candidate_limit {
         candidates.truncate(candidate_limit);
@@ -1203,16 +1206,33 @@ fn apply_exact_global_rerank(
             })
             .or_insert(score);
     }
-    for candidate in candidates.iter_mut() {
-        let exact = by_key
+    let exact_for = |candidate: &MergedCandidate| {
+        by_key
             .get(&(candidate.tablet_id, candidate.row_id))
-            .or_else(|| by_row.get(&candidate.row_id));
+            .or_else(|| by_row.get(&candidate.row_id))
+    };
+    let max_euclidean_distance =
+        if matches!(metric, Some(mongreldb_core::query::VectorMetric::Euclidean)) {
+            candidates
+                .iter()
+                .filter_map(|candidate| exact_for(candidate).copied())
+                .reduce(f32::max)
+        } else {
+            None
+        };
+    for candidate in candidates.iter_mut() {
+        let exact = exact_for(candidate);
         if let Some(score) = exact {
+            let ordering_score = if let Some(max_distance) = max_euclidean_distance {
+                f64::from(max_distance - *score)
+            } else {
+                f64::from(*score)
+            };
             let constant = match search.fusion {
                 Fusion::ReciprocalRank { constant } => constant,
             };
             let blended =
-                candidate.final_score + weight * f64::from(*score) / (f64::from(constant) + 1.0);
+                candidate.final_score + weight * ordering_score / (f64::from(constant) + 1.0);
             if !blended.is_finite() {
                 return Err(AiRetrievalError::Protocol(
                     "exact-reranked final_score must be finite".to_owned(),
@@ -2407,6 +2427,74 @@ mod tests {
 
         assert_eq!(fused[0].row_id, RowId(2));
         assert!((fused[0].final_score - 2.5 / 61.0).abs() < 1e-12);
+    }
+
+    #[test]
+    fn exact_global_euclidean_rerank_preserves_unscored_baseline() {
+        let hits = vec![
+            AiTabletHit {
+                candidate: cand(1, 1, 0.9, 1),
+                cells: vec![],
+                exact_rerank_score: Some(1.0),
+                consistency: None,
+                contributions: vec![contrib(1, 1, "sparse", 1, 0.9)],
+                metadata: TabletAiResponseMetadata::default(),
+            },
+            AiTabletHit {
+                candidate: cand(1, 2, 0.8, 2),
+                cells: vec![],
+                exact_rerank_score: None,
+                consistency: None,
+                contributions: vec![contrib(1, 2, "sparse", 2, 0.8)],
+                metadata: TabletAiResponseMetadata::default(),
+            },
+            AiTabletHit {
+                candidate: cand(1, 3, 0.7, 3),
+                cells: vec![],
+                exact_rerank_score: Some(2.0),
+                consistency: None,
+                contributions: vec![contrib(1, 3, "sparse", 3, 0.7)],
+                metadata: TabletAiResponseMetadata::default(),
+            },
+        ];
+        let search = SearchRequest {
+            must: Vec::new(),
+            retrievers: vec![mongreldb_core::query::NamedRetriever {
+                name: "sparse".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: 1,
+                    query: vec![(1, 1.0)],
+                    k: 3,
+                },
+            }],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: Some(Rerank::ExactVector {
+                embedding_column: 1,
+                query: vec![0.0],
+                metric: mongreldb_core::query::VectorMetric::Euclidean,
+                candidate_limit: 3,
+                weight: 1.0,
+            }),
+            limit: 3,
+            projection: None,
+        };
+
+        let fused = fuse_distributed_hits(
+            &hits,
+            &search,
+            FusionMethod::Rrf { k: 60 },
+            &AiWorkBudget::default(),
+        )
+        .unwrap();
+
+        assert_eq!(
+            fused.iter().map(|hit| hit.row_id).collect::<Vec<_>>(),
+            vec![RowId(1), RowId(2), RowId(3)]
+        );
+        for (hit, expected) in fused.iter().zip([2.0 / 61.0, 1.0 / 62.0, 1.0 / 63.0]) {
+            assert!((hit.final_score - expected).abs() < 1e-12);
+        }
     }
 
     #[test]
