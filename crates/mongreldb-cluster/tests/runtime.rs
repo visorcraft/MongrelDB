@@ -83,6 +83,14 @@ fn free_addr() -> String {
     listener.local_addr().unwrap().to_string()
 }
 
+fn addr_in_use(error: &RuntimeError) -> bool {
+    matches!(
+        error,
+        RuntimeError::Transport(mongreldb_cluster::network::TransportError::Io(io))
+            if io.kind() == std::io::ErrorKind::AddrInUse
+    )
+}
+
 fn fast_timing() -> GroupTiming {
     GroupTiming {
         heartbeat_interval: Duration::from_millis(100),
@@ -387,6 +395,20 @@ async fn serial_cluster_lock() -> tokio::sync::MutexGuard<'static, ()> {
 #[tokio::test]
 async fn three_node_runtime_cluster_end_to_end() {
     let _serial = serial_cluster_lock().await;
+    // `free_addr` releases the port before the runtime binds it, so a
+    // parallel process can take that port. Retry the boot on AddrInUse.
+    let mut last = None;
+    for _ in 0..5 {
+        match three_node_runtime_cluster_end_to_end_once().await {
+            Ok(()) => return,
+            Err(error) if addr_in_use(&error) => last = Some(error),
+            Err(error) => panic!("cluster boot failed: {error}"),
+        }
+    }
+    panic!("cluster ports stayed busy: {last:?}");
+}
+
+async fn three_node_runtime_cluster_end_to_end_once() -> Result<(), RuntimeError> {
     let tmp = TempDir::new().unwrap();
     let dirs: Vec<PathBuf> = (1..=3)
         .map(|index| tmp.path().join(format!("node-{index}")))
@@ -417,8 +439,7 @@ async fn three_node_runtime_cluster_end_to_end() {
             bootstrap_voters: Some(vec![(identities[0].node_id, addrs[0].clone())]),
         }),
     ))
-    .await
-    .unwrap();
+    .await?;
     let mut node2 = NodeRuntime::start(runtime_config(
         dirs[1].clone(),
         &addrs[1],
@@ -428,8 +449,7 @@ async fn three_node_runtime_cluster_end_to_end() {
             bootstrap_voters: None,
         }),
     ))
-    .await
-    .unwrap();
+    .await?;
     let mut node3 = NodeRuntime::start(runtime_config(
         dirs[2].clone(),
         &addrs[2],
@@ -439,8 +459,7 @@ async fn three_node_runtime_cluster_end_to_end() {
             bootstrap_voters: None,
         }),
     ))
-    .await
-    .unwrap();
+    .await?;
 
     let control = ExecutionControl::default();
     {
@@ -590,6 +609,7 @@ async fn three_node_runtime_cluster_end_to_end() {
 
     node1.shutdown().await.unwrap();
     survivor.shutdown().await.unwrap();
+    Ok(())
 }
 
 #[tokio::test]
@@ -953,14 +973,10 @@ impl ClusterFixture {
 
     /// Starts every node: node 1 bootstraps the meta group, the rest join
     /// through the membership workflow.
-    async fn start_all(&self) -> Vec<NodeRuntime> {
+    async fn try_start_all(&self) -> Result<Vec<NodeRuntime>, RuntimeError> {
         let mut nodes = Vec::new();
         for index in 0..self.dirs.len() {
-            nodes.push(
-                NodeRuntime::start(self.config(index, index == 0))
-                    .await
-                    .unwrap(),
-            );
+            nodes.push(NodeRuntime::start(self.config(index, index == 0)).await?);
         }
         let control = ExecutionControl::default();
         let meta = nodes[0].meta_group().unwrap();
@@ -1001,13 +1017,26 @@ impl ClusterFixture {
                 }
             }
         }
-        nodes
+        Ok(nodes)
     }
 
     /// Restarts one node from its durable state (no bootstrap).
     async fn restart(&self, index: usize) -> NodeRuntime {
         NodeRuntime::start(self.config(index, false)).await.unwrap()
     }
+}
+
+async fn boot_cluster(count: usize) -> (ClusterFixture, Vec<NodeRuntime>) {
+    let mut last = None;
+    for _ in 0..5 {
+        let fixture = ClusterFixture::new(count);
+        match fixture.try_start_all().await {
+            Ok(nodes) => return (fixture, nodes),
+            Err(error) if addr_in_use(&error) => last = Some(error),
+            Err(error) => panic!("cluster boot failed: {error}"),
+        }
+    }
+    panic!("cluster ports stayed busy: {last:?}");
 }
 
 /// The index of the node currently leading the meta group (all nodes agree).
@@ -1268,8 +1297,7 @@ fn row_map(rows: &[(&[u8], &[u8])]) -> BTreeMap<Key, Vec<u8>> {
 #[tokio::test]
 async fn split_end_to_end_on_three_node_cluster() {
     let _serial = serial_cluster_lock().await;
-    let fixture = ClusterFixture::new(3);
-    let mut nodes = fixture.start_all().await;
+    let (fixture, mut nodes) = boot_cluster(3).await;
     let control = ExecutionControl::default();
     let database_id = DatabaseId::new_random();
     let table_id = TableId::new(1);
@@ -1674,8 +1702,7 @@ async fn split_crash_at_each_phase_resumes_via_the_runtime() {
         SplitPhase::CaughtUp,
         SplitPhase::Published,
     ] {
-        let fixture = ClusterFixture::new(3);
-        let mut nodes = fixture.start_all().await;
+        let (fixture, mut nodes) = boot_cluster(3).await;
         let control = ExecutionControl::default();
         let database_id = DatabaseId::new_random();
         let table_id = TableId::new(1);
@@ -1748,8 +1775,7 @@ async fn split_crash_at_each_phase_resumes_via_the_runtime() {
 #[tokio::test]
 async fn split_abort_mid_split_restores_the_source() {
     let _serial = serial_cluster_lock().await;
-    let fixture = ClusterFixture::new(3);
-    let mut nodes = fixture.start_all().await;
+    let (fixture, mut nodes) = boot_cluster(3).await;
     let control = ExecutionControl::default();
     let database_id = DatabaseId::new_random();
     let table_id = TableId::new(1);
@@ -1876,8 +1902,7 @@ async fn split_abort_mid_split_restores_the_source() {
 #[tokio::test]
 async fn merge_end_to_end_on_three_node_cluster() {
     let _serial = serial_cluster_lock().await;
-    let fixture = ClusterFixture::new(3);
-    let mut nodes = fixture.start_all().await;
+    let (_fixture, mut nodes) = boot_cluster(3).await;
     let control = ExecutionControl::default();
     let database_id = DatabaseId::new_random();
     let table_id = TableId::new(1);
