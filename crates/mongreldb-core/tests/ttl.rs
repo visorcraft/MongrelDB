@@ -191,3 +191,58 @@ fn rebuild_under_active_ttl_keeps_expired_rows_replaceable() {
         .collect();
     assert_eq!(live, vec![new_rid.0]);
 }
+
+#[test]
+fn bitmap_eq_hides_ttl_expired_rows() {
+    use mongreldb_core::query::{Condition, Query};
+    use mongreldb_core::schema::{IndexDef, IndexKind};
+
+    let dir = tempdir().unwrap();
+    let now = now_nanos();
+    let mut schema = schema();
+    schema.columns.push(mongreldb_core::ColumnDef {
+        id: 3,
+        name: "status".into(),
+        ty: TypeId::Bytes,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    schema.indexes.push(IndexDef {
+        name: "status".into(),
+        column_id: 3,
+        kind: IndexKind::Bitmap,
+        predicate: None,
+        options: Default::default(),
+    });
+    let mut table = Table::create(dir.path(), schema, 1).unwrap();
+    table.set_ttl("created_at", 1_000_000_000).unwrap();
+    table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Int64(now - 2_000_000_000)),
+            (3, Value::Bytes(b"live".to_vec())),
+        ])
+        .unwrap();
+    table
+        .put(vec![
+            (1, Value::Int64(2)),
+            (2, Value::Int64(now + 60_000_000_000)),
+            (3, Value::Bytes(b"live".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    table.flush().unwrap();
+
+    let query = Query::new().and(Condition::BitmapEq {
+        column_id: 3,
+        value: Value::Bytes(b"live".to_vec()).encode_key(),
+    });
+    let rows = table.query(&query).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].columns.get(&1), Some(&Value::Int64(2)));
+    let count = table
+        .count_conditions(&query.conditions, table.snapshot())
+        .unwrap();
+    assert_eq!(count, Some(1));
+}
