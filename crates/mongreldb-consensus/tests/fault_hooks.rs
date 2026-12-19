@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use mongreldb_consensus::error::ConsensusError;
 use mongreldb_consensus::group::{ConsensusGroup, GroupConfig};
 use mongreldb_consensus::identity::CommandKind;
 use mongreldb_consensus::network::InMemoryTransport;
@@ -107,15 +108,25 @@ async fn injected_faults_surface_and_recover() {
         // Two firings consumed the budget; later evaluations pass through and
         // still count as hits, so assert the floor only.
         assert!(mongreldb_fault::hits("raft.net.vote.before") >= 2);
-        let leader_group = if leader == 2 { &n1 } else { &n2 };
-        leader_group
-            .propose(
-                CommandKind::Transaction,
-                envelope(7),
-                &ExecutionControl::default(),
-            )
-            .await
-            .unwrap();
+        let mut leader_group = if leader == 2 { &n1 } else { &n2 };
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            match leader_group
+                .propose(
+                    CommandKind::Transaction,
+                    envelope(7),
+                    &ExecutionControl::default(),
+                )
+                .await
+            {
+                Ok(_) => break,
+                Err(ConsensusError::NotLeader { .. }) if std::time::Instant::now() < deadline => {
+                    let leader = n1.wait_leader(Duration::from_secs(10)).await.unwrap();
+                    leader_group = if leader == 2 { &n1 } else { &n2 };
+                }
+                Err(error) => panic!("proposal after recovered election failed: {error:?}"),
+            }
+        }
     }
     n1.shutdown().await.unwrap();
     n2.shutdown().await.unwrap();
