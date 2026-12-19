@@ -188,26 +188,38 @@ parse_test_summary() {
 # Helper: harvest every `{"test":...}` JSONL line emitted by tests using
 # the helper macros (`emit_metric`, `emit_oracle_metric`, etc).
 # --------------------------------------------------------------------------
+metric_json_object() {
+  # Exactly one JSON object with a string `test` field. Arrays, streams, and
+  # truncated objects fail closed.
+  jq -cse 'length == 1 and (.[0] | type == "object" and (.test | type == "string"))' \
+    >/dev/null 2>&1 <<<"$1"
+}
+
 harvest_jsonl() {
   local log_path="$1"
   [[ -f "$log_path" ]] || return 0
   # Cargo prints `test <name> ... ` without a newline, so a parallel test can
-  # glue its JSON record onto that status line. Keep only a parseable JSON
-  # object: the whole line when it is already JSON, otherwise the suffix that
-  # starts at the first `{`.
-  local line json
+  # glue its JSON record onto that status line. Keep only one metric object.
+  # Search `{` from the right so a `{{closure}}` prefix does not hide the
+  # record that follows it.
+  local line candidate i
   while IFS= read -r line || [[ -n "$line" ]]; do
     [[ "$line" == *'"test":'* ]] || continue
-    if jq -ce . >/dev/null 2>&1 <<<"$line"; then
+    if metric_json_object "$line"; then
       printf '%s\n' "$line"
       continue
     fi
-    json="${line#*\{}"
-    [[ "$json" != "$line" ]] || continue
-    json="{$json"
-    if jq -ce . >/dev/null 2>&1 <<<"$json"; then
-      printf '%s\n' "$json"
-    fi
+    for ((i = ${#line} - 1; i >= 0; i--)); do
+      [[ "${line:i:1}" == "{" ]] || continue
+      candidate="${line:i}"
+      # A cargo status prefix does not contain `"test":`. A second JSON
+      # value before the suffix does, and that line is not one record.
+      [[ "${line:0:i}" != *'"test":'* ]] || break
+      if metric_json_object "$candidate"; then
+        printf '%s\n' "$candidate"
+        break
+      fi
+    done
   done < "$log_path"
 }
 
@@ -846,6 +858,7 @@ EOF
   # 8b. A cargo status prefix must not leak into the harvested JSONL.
   cat > "$SELF_TEST_DIR/harvest-prefixed.log" <<'EOF'
 test index_incomplete_does_not_break_pk_fallback ... {"metric":1,"test":"lookup_metrics::missing_mapping_fallback_finds_live_row_in_runs","unit":"count"}
+test mod::tests::{{closure}} ... {"test":"closure_prefix","metric":3}
 {"test":"beta","metric":2}
 EOF
   harvested="$(harvest_jsonl "$SELF_TEST_DIR/harvest-prefixed.log")"
@@ -853,18 +866,35 @@ EOF
   local harvested_line
   while IFS= read -r harvested_line; do
     [[ -z "$harvested_line" ]] && continue
-    if ! jq -ce . >/dev/null 2>&1 <<<"$harvested_line"; then
+    if ! metric_json_object "$harvested_line"; then
       prefixed_ok=0
     fi
   done <<<"$harvested"
   if [[ "$prefixed_ok" -eq 1 ]] \
     && printf '%s\n' "$harvested" | /usr/bin/grep -q '"test":"lookup_metrics::missing_mapping_fallback_finds_live_row_in_runs"' \
+    && printf '%s\n' "$harvested" | /usr/bin/grep -q '"test":"closure_prefix"' \
     && printf '%s\n' "$harvested" | /usr/bin/grep -q '"test":"beta"'; then
     echo "  [ OK ] harvest_jsonl_strips_cargo_status_prefix"
     passed=$((passed + 1))
   else
     echo "  [FAIL] harvest_jsonl_strips_cargo_status_prefix" >&2
     failures+=("harvest_jsonl_strips_cargo_status_prefix")
+  fi
+
+  # 8c. Malformed or non-object records must not be harvested.
+  cat > "$SELF_TEST_DIR/harvest-reject.log" <<'EOF'
+test foo ... {"test":"broken"
+[{"test":"array","metric":1}]
+{"test":"a"}{"test":"b"}
+test mod::tests::{{closure}} ... {"test":
+EOF
+  harvested="$(harvest_jsonl "$SELF_TEST_DIR/harvest-reject.log")"
+  if [[ -z "$harvested" ]]; then
+    echo "  [ OK ] harvest_jsonl_rejects_malformed_records"
+    passed=$((passed + 1))
+  else
+    echo "  [FAIL] harvest_jsonl_rejects_malformed_records ($harvested)" >&2
+    failures+=("harvest_jsonl_rejects_malformed_records")
   fi
 
   # 9. closure-status.json: well-formed status manifest must parse and
