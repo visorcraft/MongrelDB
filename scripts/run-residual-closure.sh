@@ -212,9 +212,9 @@ harvest_jsonl() {
     for ((i = ${#line} - 1; i >= 0; i--)); do
       [[ "${line:i:1}" == "{" ]] || continue
       candidate="${line:i}"
-      # A cargo status prefix does not contain `"test":`. A second JSON
-      # value before the suffix does, and that line is not one record.
-      [[ "${line:0:i}" != *'"test":'* ]] || break
+      # A cargo status prefix does not contain `"test":`. An inner object
+      # does, so keep scanning left until the outer record starts.
+      [[ "${line:0:i}" != *'"test":'* ]] || continue
       if metric_json_object "$candidate"; then
         printf '%s\n' "$candidate"
         break
@@ -859,6 +859,7 @@ EOF
   cat > "$SELF_TEST_DIR/harvest-prefixed.log" <<'EOF'
 test index_incomplete_does_not_break_pk_fallback ... {"metric":1,"test":"lookup_metrics::missing_mapping_fallback_finds_live_row_in_runs","unit":"count"}
 test mod::tests::{{closure}} ... {"test":"closure_prefix","metric":3}
+test nested ... {"test":"nested_metric","metric":{"status":"pass"}}
 {"test":"beta","metric":2}
 EOF
   harvested="$(harvest_jsonl "$SELF_TEST_DIR/harvest-prefixed.log")"
@@ -873,6 +874,7 @@ EOF
   if [[ "$prefixed_ok" -eq 1 ]] \
     && printf '%s\n' "$harvested" | /usr/bin/grep -q '"test":"lookup_metrics::missing_mapping_fallback_finds_live_row_in_runs"' \
     && printf '%s\n' "$harvested" | /usr/bin/grep -q '"test":"closure_prefix"' \
+    && printf '%s\n' "$harvested" | /usr/bin/grep -q '"test":"nested_metric"' \
     && printf '%s\n' "$harvested" | /usr/bin/grep -q '"test":"beta"'; then
     echo "  [ OK ] harvest_jsonl_strips_cargo_status_prefix"
     passed=$((passed + 1))
