@@ -6855,71 +6855,6 @@ impl Table {
         self.overlay_tombstoned_rids(Snapshot::at(self.pending_epoch()))
     }
 
-    fn retain_visible_bitmap_keys(
-        &self,
-        set: &mut RowIdSet,
-        column_id: u16,
-        keys: &[Vec<u8>],
-        snapshot: Snapshot,
-        context: Option<&crate::query::AiExecutionContext>,
-    ) -> Result<()> {
-        if set.is_empty() {
-            return Ok(());
-        }
-        let lookups: std::collections::HashSet<Vec<u8>> = keys
-            .iter()
-            .map(|key| self.index_lookup_key_bytes(column_id, key))
-            .collect();
-        let candidates: Vec<RowId> = set.to_sorted_vec().into_iter().map(RowId).collect();
-        if let Some(context) = context {
-            context.consume(candidates.len().max(1))?;
-        }
-        let mut read_ctx = SearchReadContext::new(self, snapshot, self.range_query_time_nanos());
-        let gathered =
-            read_ctx.gather_column_for_rids_with_context(&candidates, column_id, context)?;
-        let kept: Vec<u64> = gathered
-            .into_iter()
-            .filter(|(_, cell)| {
-                let lookup = self.index_lookup_key_bytes(column_id, &cell.encode_key());
-                lookups.contains(&lookup)
-            })
-            .map(|(row_id, _)| row_id.0)
-            .collect();
-        *set = RowIdSet::from_unsorted(kept);
-        Ok(())
-    }
-
-    fn retain_visible_bytes_prefix(
-        &self,
-        set: &mut RowIdSet,
-        column_id: u16,
-        prefix: &[u8],
-        snapshot: Snapshot,
-        context: Option<&crate::query::AiExecutionContext>,
-    ) -> Result<()> {
-        if set.is_empty() {
-            return Ok(());
-        }
-        let lookup_prefix = self.index_lookup_key_bytes(column_id, prefix);
-        let candidates: Vec<RowId> = set.to_sorted_vec().into_iter().map(RowId).collect();
-        if let Some(context) = context {
-            context.consume(candidates.len().max(1))?;
-        }
-        let mut read_ctx = SearchReadContext::new(self, snapshot, self.range_query_time_nanos());
-        let gathered =
-            read_ctx.gather_column_for_rids_with_context(&candidates, column_id, context)?;
-        let kept: Vec<u64> = gathered
-            .into_iter()
-            .filter(|(_, cell)| {
-                self.index_lookup_key_bytes(column_id, &cell.encode_key())
-                    .starts_with(&lookup_prefix)
-            })
-            .map(|(row_id, _)| row_id.0)
-            .collect();
-        *set = RowIdSet::from_unsorted(kept);
-        Ok(())
-    }
-
     fn ann_partial_predicate_allows(
         &self,
         column_id: u16,
@@ -12692,27 +12627,23 @@ impl Table {
                             context,
                         )?
                     } else {
+                        // Current snapshots read the live bitmap. Deletes leave
+                        // membership in place for historical pins; materialize
+                        // and count paths already drop those tombstones. Gathering
+                        // every matching cell here made a 50k-row equality filter
+                        // dominate the hybrid retrieval benchmark.
                         let lookup = self.index_lookup_key_bytes(*column_id, value);
-                        let mut set = self
-                            .bitmap
+                        self.bitmap
                             .get(column_id)
                             .map(|b| b.get_row_id_set(&lookup))
-                            .unwrap_or_else(RowIdSet::empty);
-                        self.retain_visible_bitmap_keys(
-                            &mut set,
-                            *column_id,
-                            std::slice::from_ref(value),
-                            snapshot,
-                            context,
-                        )?;
-                        set
+                            .unwrap_or_else(RowIdSet::empty)
                     }
                 }
                 Condition::BitmapIn { column_id, values } => {
                     if self.bitmap_needs_snapshot_scan(snapshot, context)? {
                         self.scan_visible_bitmap_keys(*column_id, values, snapshot, context)?
                     } else {
-                        let mut set = if let Some(b) = self.bitmap.get(column_id) {
+                        if let Some(b) = self.bitmap.get(column_id) {
                             let lookups: Vec<Vec<u8>> = values
                                 .iter()
                                 .map(|v| self.index_lookup_key_bytes(*column_id, v))
@@ -12720,11 +12651,7 @@ impl Table {
                             b.union_keys_row_id_set(lookups.iter().map(Vec::as_slice))
                         } else {
                             RowIdSet::empty()
-                        };
-                        self.retain_visible_bitmap_keys(
-                            &mut set, *column_id, values, snapshot, context,
-                        )?;
-                        set
+                        }
                     }
                 }
                 Condition::BytesPrefix { column_id, prefix } => {
@@ -12734,22 +12661,16 @@ impl Table {
                     // column has a bitmap index.
                     if self.bitmap_needs_snapshot_scan(snapshot, context)? {
                         self.scan_visible_bytes_prefix(*column_id, prefix, snapshot, context)?
+                    } else if let Some(b) = self.bitmap.get(column_id) {
+                        let lookup_prefix = self.index_lookup_key_bytes(*column_id, prefix);
+                        let matching: Vec<Vec<u8>> = b
+                            .keys()
+                            .into_iter()
+                            .filter(|key| key.starts_with(&lookup_prefix))
+                            .collect();
+                        b.union_keys_row_id_set(matching.iter().map(Vec::as_slice))
                     } else {
-                        let mut set = if let Some(b) = self.bitmap.get(column_id) {
-                            let lookup_prefix = self.index_lookup_key_bytes(*column_id, prefix);
-                            let matching: Vec<Vec<u8>> = b
-                                .keys()
-                                .into_iter()
-                                .filter(|key| key.starts_with(&lookup_prefix))
-                                .collect();
-                            b.union_keys_row_id_set(matching.iter().map(Vec::as_slice))
-                        } else {
-                            RowIdSet::empty()
-                        };
-                        self.retain_visible_bytes_prefix(
-                            &mut set, *column_id, prefix, snapshot, context,
-                        )?;
-                        set
+                        RowIdSet::empty()
                     }
                 }
                 Condition::FmContains { column_id, pattern } => match self.fm.get(column_id) {
@@ -15306,59 +15227,38 @@ impl Table {
                         )?
                     } else {
                         let lookup = self.index_lookup_key_bytes(*column_id, value);
-                        let mut set = self
-                            .bitmap
+                        self.bitmap
                             .get(column_id)
                             .map(|b| b.get_row_id_set(&lookup))
-                            .unwrap_or_else(RowIdSet::empty);
-                        self.retain_visible_bitmap_keys(
-                            &mut set,
-                            *column_id,
-                            std::slice::from_ref(value),
-                            snapshot,
-                            None,
-                        )?;
-                        set
+                            .unwrap_or_else(RowIdSet::empty)
                     }
                 }
                 Condition::BitmapIn { column_id, values } => {
                     if self.bitmap_needs_snapshot_scan(snapshot, None)? {
                         self.scan_visible_bitmap_keys(*column_id, values, snapshot, None)?
+                    } else if let Some(b) = self.bitmap.get(column_id) {
+                        let lookups: Vec<Vec<u8>> = values
+                            .iter()
+                            .map(|v| self.index_lookup_key_bytes(*column_id, v))
+                            .collect();
+                        b.union_keys_row_id_set(lookups.iter().map(Vec::as_slice))
                     } else {
-                        let mut set = if let Some(b) = self.bitmap.get(column_id) {
-                            let lookups: Vec<Vec<u8>> = values
-                                .iter()
-                                .map(|v| self.index_lookup_key_bytes(*column_id, v))
-                                .collect();
-                            b.union_keys_row_id_set(lookups.iter().map(Vec::as_slice))
-                        } else {
-                            RowIdSet::empty()
-                        };
-                        self.retain_visible_bitmap_keys(
-                            &mut set, *column_id, values, snapshot, None,
-                        )?;
-                        set
+                        RowIdSet::empty()
                     }
                 }
                 Condition::BytesPrefix { column_id, prefix } => {
                     if self.bitmap_needs_snapshot_scan(snapshot, None)? {
                         self.scan_visible_bytes_prefix(*column_id, prefix, snapshot, None)?
+                    } else if let Some(b) = self.bitmap.get(column_id) {
+                        let lookup_prefix = self.index_lookup_key_bytes(*column_id, prefix);
+                        let matching: Vec<Vec<u8>> = b
+                            .keys()
+                            .into_iter()
+                            .filter(|key| key.starts_with(&lookup_prefix))
+                            .collect();
+                        b.union_keys_row_id_set(matching.iter().map(Vec::as_slice))
                     } else {
-                        let mut set = if let Some(b) = self.bitmap.get(column_id) {
-                            let lookup_prefix = self.index_lookup_key_bytes(*column_id, prefix);
-                            let matching: Vec<Vec<u8>> = b
-                                .keys()
-                                .into_iter()
-                                .filter(|key| key.starts_with(&lookup_prefix))
-                                .collect();
-                            b.union_keys_row_id_set(matching.iter().map(Vec::as_slice))
-                        } else {
-                            RowIdSet::empty()
-                        };
-                        self.retain_visible_bytes_prefix(
-                            &mut set, *column_id, prefix, snapshot, None,
-                        )?;
-                        set
+                        RowIdSet::empty()
                     }
                 }
                 Condition::FmContains { column_id, pattern } => match self.fm.get(column_id) {
