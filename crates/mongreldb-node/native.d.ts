@@ -798,8 +798,10 @@ export declare class TableHandle {
    */
   putBatch(rows: Array<Array<Cell>>): Array<PutResult>
   /**
-   * Fastest ingest path: bulk-load typed columns (Int64/Float64/Bool) in one
-   * shot, bypassing the per-cell `Value` enum. Returns the commit epoch.
+   * Coordinated bulk load from typed columns (Int64/Float64/Bool) in a single
+   * durable transaction. Materializes per-row cells and routes through
+   * `Database::bulk_load` so constraints, triggers, clustered keys, and
+   * replication/PITR logging stay enforced. Returns the commit epoch.
    * Bytes/Embedding columns are not supported here — use `putBatch`.
    */
   bulkLoadTyped(columns: Array<TypedColumn>): bigint
