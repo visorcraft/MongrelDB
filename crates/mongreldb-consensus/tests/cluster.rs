@@ -311,15 +311,28 @@ async fn leader_kill_triggers_new_election() {
     };
     assert_ne!(new_leader, leader);
 
-    cluster
-        .group(new_leader)
-        .propose(
-            CommandKind::Transaction,
-            envelope(2),
-            &ExecutionControl::default(),
-        )
-        .await
-        .unwrap();
+    // openraft 0.10 publishes `current_leader` before the new leader's write
+    // lease is valid. The first proposal then comes back as
+    // `NotLeader { leader: None }`. The election is done once the new leader
+    // accepts a write, not on the first try.
+    let deadline = Instant::now() + LEADER_TIMEOUT;
+    loop {
+        match cluster
+            .group(new_leader)
+            .propose(
+                CommandKind::Transaction,
+                envelope(2),
+                &ExecutionControl::default(),
+            )
+            .await
+        {
+            Ok(_) => break,
+            Err(ConsensusError::NotLeader { .. }) if Instant::now() < deadline => {
+                tokio::time::sleep(FAST).await;
+            }
+            Err(error) => panic!("post-election propose failed: {error}"),
+        }
+    }
     let last = cluster.group(new_leader).metrics().last_log_index.unwrap();
     for &id in &survivors {
         cluster.wait_applied(id, last).await;

@@ -191,8 +191,14 @@ fn ann_filtered_subset_smaller_than_k_no_full_scan_and_exact_recall() {
     );
     assert!(!trace.ann_candidate_cap_hit);
     assert!(!trace.candidate_cap_hit);
+    // Exact subset scoring considers only the filtered rows. A widened HNSW
+    // walk or a full-index scan would record a larger candidate set.
+    assert_eq!(trace.unique_candidates, expected.len());
+    assert_eq!(trace.raw_candidates, expected.len());
+    // Debug CI runners have measured just under 6 ms for this query. Keep a
+    // coarse ceiling that still fails the multi-second widening storm.
     assert!(
-        elapsed < Duration::from_millis(5),
+        elapsed < Duration::from_millis(50),
         "selective filtered ANN took {elapsed:?}"
     );
 }
