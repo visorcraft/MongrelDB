@@ -287,6 +287,10 @@ impl AnnBackend for IvfBackend {
         self.vector_for(row_id).is_some()
     }
 
+    fn prepare_lookups(&self, context: Option<&AiExecutionContext>) -> Result<()> {
+        self.rebuild_row_to_vector(context)
+    }
+
     fn is_empty(&self) -> bool {
         self.lists.values().all(|l| l.is_empty()) && self.pending.is_empty()
     }

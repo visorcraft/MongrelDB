@@ -346,6 +346,10 @@ impl AnnBackend for DiskAnnBackend {
         self.latest_node(row_id).is_some()
     }
 
+    fn prepare_lookups(&self, context: Option<&AiExecutionContext>) -> Result<()> {
+        self.rebuild_latest_nodes(context)
+    }
+
     fn insert_validated(
         &mut self,
         vec: &[f32],

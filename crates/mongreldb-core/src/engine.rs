@@ -7044,18 +7044,33 @@ impl Table {
             .iter()
             .map(|key| self.index_lookup_key_bytes(column_id, key))
             .collect();
-        let rows = self.visible_rows_at_time(snapshot, self.range_query_time_nanos())?;
-        let kept: Vec<u64> = rows
+        let candidates = self.snapshot_visible_row_ids(snapshot, context)?;
+        let mut read_ctx = SearchReadContext::new(self, snapshot, self.range_query_time_nanos());
+        let gathered =
+            read_ctx.gather_column_for_rids_with_context(&candidates, column_id, context)?;
+        let predicate_column = self.bitmap_predicate_column(column_id);
+        let predicate_values = if let Some(pred_column) = predicate_column {
+            read_ctx.gather_column_for_rids_with_context(&candidates, pred_column, context)?
+        } else {
+            Vec::new()
+        };
+        let kept: Vec<u64> = gathered
             .into_iter()
-            .filter(|row| {
-                if !self.bitmap_partial_predicate_allows(column_id, row) {
-                    return false;
+            .filter(|(row_id, cell)| {
+                if let Some(pred_column) = predicate_column {
+                    let pred = predicate_values
+                        .iter()
+                        .find(|(id, _)| id == row_id)
+                        .map(|(_, value)| value)
+                        .unwrap_or(&Value::Null);
+                    if !self.bitmap_predicate_value_allows(column_id, pred_column, pred) {
+                        return false;
+                    }
                 }
-                let cell = row.columns.get(&column_id).cloned().unwrap_or(Value::Null);
                 let lookup = self.index_lookup_key_bytes(column_id, &cell.encode_key());
                 lookups.contains(&lookup)
             })
-            .map(|row| row.row_id.0)
+            .map(|(row_id, _)| row_id.0)
             .collect();
         Ok(RowIdSet::from_unsorted(kept))
     }
@@ -7072,20 +7087,112 @@ impl Table {
             context.consume(self.historical_scan_work_estimate())?;
         }
         let lookup_prefix = self.index_lookup_key_bytes(column_id, prefix);
-        let rows = self.visible_rows_at_time(snapshot, self.range_query_time_nanos())?;
-        let kept: Vec<u64> = rows
+        let candidates = self.snapshot_visible_row_ids(snapshot, context)?;
+        let mut read_ctx = SearchReadContext::new(self, snapshot, self.range_query_time_nanos());
+        let gathered =
+            read_ctx.gather_column_for_rids_with_context(&candidates, column_id, context)?;
+        let predicate_column = self.bitmap_predicate_column(column_id);
+        let predicate_values = if let Some(pred_column) = predicate_column {
+            read_ctx.gather_column_for_rids_with_context(&candidates, pred_column, context)?
+        } else {
+            Vec::new()
+        };
+        let kept: Vec<u64> = gathered
             .into_iter()
-            .filter(|row| {
-                if !self.bitmap_partial_predicate_allows(column_id, row) {
-                    return false;
+            .filter(|(row_id, cell)| {
+                if let Some(pred_column) = predicate_column {
+                    let pred = predicate_values
+                        .iter()
+                        .find(|(id, _)| id == row_id)
+                        .map(|(_, value)| value)
+                        .unwrap_or(&Value::Null);
+                    if !self.bitmap_predicate_value_allows(column_id, pred_column, pred) {
+                        return false;
+                    }
                 }
-                let cell = row.columns.get(&column_id).cloned().unwrap_or(Value::Null);
                 self.index_lookup_key_bytes(column_id, &cell.encode_key())
                     .starts_with(&lookup_prefix)
             })
-            .map(|row| row.row_id.0)
+            .map(|(row_id, _)| row_id.0)
             .collect();
         Ok(RowIdSet::from_unsorted(kept))
+    }
+
+    fn snapshot_visible_row_ids(
+        &self,
+        snapshot: Snapshot,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Vec<RowId>> {
+        let mut ids = std::collections::HashSet::new();
+        for rr in &self.run_refs {
+            let mut reader = self.open_reader(rr.run_id)?;
+            let (_positions, rids) = reader.visible_positions_with_rids_at(snapshot)?;
+            ids.extend(rids.into_iter().map(|rid| rid as u64));
+        }
+        for row in self.memtable.visible_versions_at(snapshot) {
+            ids.insert(row.row_id.0);
+        }
+        for row in self.mutable_run.visible_versions_at(snapshot) {
+            ids.insert(row.row_id.0);
+        }
+        let mut candidates: Vec<RowId> = ids.into_iter().map(RowId).collect();
+        candidates.sort_unstable();
+        let mut read_ctx = SearchReadContext::new(self, snapshot, self.range_query_time_nanos());
+        let mut live = Vec::with_capacity(candidates.len());
+        for row_id in candidates {
+            if let Some(context) = context {
+                context.consume(1)?;
+            }
+            if read_ctx.resolve_live(row_id)? {
+                live.push(row_id);
+            }
+        }
+        Ok(live)
+    }
+
+    fn bitmap_predicate_column(&self, column_id: u16) -> Option<u16> {
+        let predicate = self.schema.indexes.iter().find_map(|index| {
+            (index.kind == crate::schema::IndexKind::Bitmap && index.column_id == column_id)
+                .then_some(index.predicate.as_deref())
+                .flatten()
+        })?;
+        let lower = predicate.trim().to_ascii_lowercase();
+        let column_name = lower
+            .strip_suffix(" is not null")
+            .or_else(|| lower.strip_suffix(" is null"))
+            .map(str::trim)?;
+        self.schema
+            .columns
+            .iter()
+            .find(|column| column.name.eq_ignore_ascii_case(column_name))
+            .map(|column| column.id)
+    }
+
+    fn bitmap_predicate_value_allows(
+        &self,
+        column_id: u16,
+        pred_column: u16,
+        value: &Value,
+    ) -> bool {
+        let Some(predicate) = self.schema.indexes.iter().find_map(|index| {
+            (index.kind == crate::schema::IndexKind::Bitmap && index.column_id == column_id)
+                .then_some(index.predicate.as_deref())
+                .flatten()
+        }) else {
+            return true;
+        };
+        let names = HashMap::from([("", pred_column)]);
+        let columns = HashMap::from([(pred_column, value)]);
+        let _ = names;
+        let pred_name = self
+            .schema
+            .columns
+            .iter()
+            .find(|column| column.id == pred_column)
+            .map(|column| column.name.to_ascii_lowercase())
+            .unwrap_or_default();
+        let names = HashMap::from([(pred_name.as_str(), pred_column)]);
+        eval_partial_predicate(predicate, &columns, &names)
     }
 
     fn historical_scan_work_estimate(&self) -> usize {
@@ -7095,25 +7202,6 @@ impl Table {
             .map(|run| run.row_count as usize)
             .sum::<usize>();
         run_rows.saturating_add(self.live_count as usize).max(1)
-    }
-
-    fn bitmap_partial_predicate_allows(&self, column_id: u16, row: &Row) -> bool {
-        let Some(predicate) = self.schema.indexes.iter().find_map(|index| {
-            (index.kind == crate::schema::IndexKind::Bitmap && index.column_id == column_id)
-                .then_some(index.predicate.as_deref())
-                .flatten()
-        }) else {
-            return true;
-        };
-        let names: HashMap<&str, u16> = self
-            .schema
-            .columns
-            .iter()
-            .map(|column| (column.name.as_str(), column.id))
-            .collect();
-        let columns: HashMap<u16, &Value> =
-            row.columns.iter().map(|(id, value)| (*id, value)).collect();
-        eval_partial_predicate(predicate, &columns, &names)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -9984,6 +10072,26 @@ impl Table {
                             .copied()
                             .filter(|row_id| eligible.contains(row_id))
                             .collect();
+                        if needs_visible
+                            || matches!(
+                                index.quantization(),
+                                crate::schema::AnnQuantization::Product { .. }
+                            )
+                        {
+                            let gathered = read_ctx.gather_column_for_rids_with_context(
+                                &eligible_vec,
+                                *column_id,
+                                context,
+                            )?;
+                            eligible_vec = gathered
+                                .into_iter()
+                                .filter(|(_, value)| value.as_embedding().is_some())
+                                .map(|(row_id, _)| row_id)
+                                .collect();
+                        } else {
+                            index.warm_lookups(context)?;
+                            eligible_vec.retain(|row_id| index.contains_row(*row_id));
+                        }
                         let cap_limited = eligible_vec.len() > cap;
                         eligible_vec.truncate(cap);
                         let score_k = effective_k.min(cap);

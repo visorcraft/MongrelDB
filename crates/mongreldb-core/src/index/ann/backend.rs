@@ -104,6 +104,11 @@ pub(crate) trait AnnBackend: Send + Sync {
         self.entries().iter().any(|(_, id)| *id == row_id)
     }
 
+    /// Build any lazy lookup tables under the AI work budget.
+    fn prepare_lookups(&self, _context: Option<&AiExecutionContext>) -> Result<()> {
+        Ok(())
+    }
+
     /// Whether the backend holds no rows.
     fn is_empty(&self) -> bool {
         self.len() == 0

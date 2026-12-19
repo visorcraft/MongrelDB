@@ -479,6 +479,18 @@ impl AnnIndex {
             || self.frozen.iter().any(|graph| graph.contains_row(row_id))
     }
 
+    pub fn warm_lookups(&self, context: Option<&crate::query::AiExecutionContext>) -> Result<()> {
+        for graph in self
+            .frozen
+            .iter()
+            .map(|layer| layer.as_ref())
+            .chain(std::iter::once(self.active.as_ref()))
+        {
+            graph.prepare_lookups(context)?;
+        }
+        Ok(())
+    }
+
     pub fn len(&self) -> usize {
         self.active.len() + self.frozen.iter().map(|graph| graph.len()).sum::<usize>()
     }
