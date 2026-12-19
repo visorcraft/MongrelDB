@@ -170,6 +170,10 @@ impl AnnBackend for PqBackend {
         self.codes.len() + self.pending.len()
     }
 
+    fn contains_row(&self, row_id: RowId) -> bool {
+        self.pending.contains_key(&row_id) || self.codes.contains_key(&row_id)
+    }
+
     fn is_empty(&self) -> bool {
         self.codes.is_empty() && self.pending.is_empty()
     }
@@ -306,6 +310,60 @@ impl AnnBackend for PqBackend {
             .take(k)
             .map(|(dist, row_id)| (row_id, f64::from(dist)))
             .collect())
+    }
+
+    fn score_subset(
+        &self,
+        query: &[f32],
+        row_ids: &[RowId],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+    ) -> Result<Vec<(RowId, f64)>> {
+        if k == 0 || row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if query.len() != self.dim {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "PQ query length {} does not match index dim {}",
+                query.len(),
+                self.dim
+            )));
+        }
+        let mut scored = Vec::with_capacity(row_ids.len());
+        for (index, &row_id) in row_ids.iter().enumerate() {
+            if index.is_multiple_of(64) {
+                if let Some(context) = context {
+                    context.checkpoint()?;
+                }
+            }
+            if let Some(vector) = self.pending.get(&row_id) {
+                if let Some(context) = context {
+                    context.consume(crate::query::work_units(
+                        self.dim,
+                        crate::query::FLOAT_WORK_QUANTUM,
+                    ))?;
+                }
+                scored.push((row_id, f64::from(squared_l2(query, vector))));
+            } else if let (Some(quantizer), Some(code)) =
+                (self.quantizer.as_ref(), self.codes.get(&row_id))
+            {
+                if let Some(context) = context {
+                    context.consume(crate::query::work_units(
+                        self.dim,
+                        crate::query::FLOAT_WORK_QUANTUM,
+                    ))?;
+                }
+                let reconstructed = quantizer.reconstruct(code);
+                scored.push((row_id, f64::from(squared_l2(query, &reconstructed))));
+            }
+        }
+        scored.sort_by(|left, right| {
+            left.1
+                .total_cmp(&right.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        scored.truncate(k);
+        Ok(scored)
     }
 
     fn entries(&self) -> Vec<(Vec<u8>, RowId)> {

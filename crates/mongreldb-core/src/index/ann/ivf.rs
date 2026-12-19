@@ -29,7 +29,7 @@ use crate::Result;
 use std::collections::BTreeMap;
 
 /// One IVF backend: trained centroids + per-centroid inverted lists.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct IvfBackend {
     dim: usize,
     nlist: usize,
@@ -46,6 +46,9 @@ pub(crate) struct IvfBackend {
     /// Buffered vectors for the active delta, keyed by RowId. Drained at freeze.
     pending: BTreeMap<RowId, Vec<f32>>,
     seed: u64,
+    /// Latest stored vector for each `RowId`.
+    #[serde(skip)]
+    row_to_vector: std::sync::Arc<parking_lot::Mutex<BTreeMap<RowId, Vec<f32>>>>,
 }
 
 /// Trained centroids + per-cell lists produced by [`IvfBackend::freeze_active`].
@@ -62,7 +65,110 @@ impl IvfBackend {
             lists: BTreeMap::new(),
             pending: BTreeMap::new(),
             seed,
+            row_to_vector: std::sync::Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
         }
+    }
+
+    fn rebuild_row_to_vector(&self, context: Option<&AiExecutionContext>) -> Result<()> {
+        {
+            let map = self.row_to_vector.lock();
+            if !map.is_empty()
+                || (self.pending.is_empty() && self.lists.values().all(Vec::is_empty))
+            {
+                return Ok(());
+            }
+        }
+        // Cold rebuild after deserialize/clone-from-checkpoint. Build off to
+        // the side so a cancelled scan cannot publish a partial lookup map.
+        let mut built = BTreeMap::new();
+        let clone_units = crate::query::work_units(self.dim, crate::query::FLOAT_WORK_QUANTUM);
+        let mut scanned = 0usize;
+        for list in self.lists.values() {
+            for (row_id, vector) in list {
+                if scanned.is_multiple_of(64) {
+                    if let Some(context) = context {
+                        context.checkpoint()?;
+                        context.consume(clone_units.saturating_mul(64).max(1))?;
+                    }
+                }
+                scanned = scanned.saturating_add(1);
+                built.entry(*row_id).or_insert_with(|| vector.clone());
+            }
+        }
+        for (row_id, vector) in &self.pending {
+            if scanned.is_multiple_of(64) {
+                if let Some(context) = context {
+                    context.checkpoint()?;
+                    context.consume(clone_units.saturating_mul(64).max(1))?;
+                }
+            }
+            scanned = scanned.saturating_add(1);
+            built.insert(*row_id, vector.clone());
+        }
+        let mut map = self.row_to_vector.lock();
+        if map.is_empty() {
+            *map = built;
+        }
+        Ok(())
+    }
+
+    fn vector_for(&self, row_id: RowId) -> Option<Vec<f32>> {
+        if let Some(vector) = self.pending.get(&row_id) {
+            return Some(vector.clone());
+        }
+        let _ = self.rebuild_row_to_vector(None);
+        self.row_to_vector.lock().get(&row_id).cloned()
+    }
+
+    fn vectors_for_subset(
+        &self,
+        row_ids: &[RowId],
+        context: Option<&AiExecutionContext>,
+    ) -> Result<std::collections::HashMap<RowId, Vec<f32>>> {
+        if !self.row_to_vector.lock().is_empty() {
+            let map = self.row_to_vector.lock();
+            return Ok(row_ids
+                .iter()
+                .filter_map(|row_id| {
+                    self.pending
+                        .get(row_id)
+                        .cloned()
+                        .or_else(|| map.get(row_id).cloned())
+                        .map(|vector| (*row_id, vector))
+                })
+                .collect());
+        }
+        let wanted: std::collections::HashSet<RowId> = row_ids.iter().copied().collect();
+        let mut found = std::collections::HashMap::new();
+        let mut scanned = 0usize;
+        for list in self.lists.values() {
+            for (row_id, vector) in list {
+                if scanned.is_multiple_of(64) {
+                    if let Some(context) = context {
+                        context.checkpoint()?;
+                    }
+                }
+                scanned = scanned.saturating_add(1);
+                if wanted.contains(row_id) {
+                    found.entry(*row_id).or_insert_with(|| vector.clone());
+                }
+                if scanned.is_multiple_of(64) {
+                    if let Some(context) = context {
+                        context.consume(64)?;
+                    }
+                }
+            }
+        }
+        for (row_id, vector) in &self.pending {
+            if wanted.contains(row_id) {
+                found.insert(*row_id, vector.clone());
+            }
+        }
+        if let Some(context) = context {
+            context.consume((scanned % 64).max(1))?;
+        }
+        self.rebuild_row_to_vector(context)?;
+        Ok(found)
     }
 
     /// Train centroids from buffered vectors, assign each to its nearest
@@ -145,7 +251,26 @@ impl IvfBackend {
             lists,
             pending: BTreeMap::new(),
             seed,
+            row_to_vector: std::sync::Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
         })
+    }
+}
+
+impl Clone for IvfBackend {
+    fn clone(&self) -> Self {
+        Self {
+            dim: self.dim,
+            nlist: self.nlist,
+            nprobe: self.nprobe,
+            training_samples: self.training_samples,
+            centroids: self.centroids.clone(),
+            lists: self.lists.clone(),
+            pending: self.pending.clone(),
+            seed: self.seed,
+            row_to_vector: std::sync::Arc::new(parking_lot::Mutex::new(
+                self.row_to_vector.lock().clone(),
+            )),
+        }
     }
 }
 
@@ -156,6 +281,10 @@ impl AnnBackend for IvfBackend {
 
     fn len(&self) -> usize {
         self.lists.values().map(|l| l.len()).sum::<usize>() + self.pending.len()
+    }
+
+    fn contains_row(&self, row_id: RowId) -> bool {
+        self.vector_for(row_id).is_some()
     }
 
     fn is_empty(&self) -> bool {
@@ -173,8 +302,10 @@ impl AnnBackend for IvfBackend {
         if self.centroids.is_some() {
             self.centroids = None;
             self.lists.clear();
+            self.row_to_vector.lock().clear();
         }
         self.pending.insert(row_id, vec.to_vec());
+        self.row_to_vector.lock().insert(row_id, vec.to_vec());
         Ok(())
     }
 
@@ -253,6 +384,49 @@ impl AnnBackend for IvfBackend {
             .collect())
     }
 
+    fn score_subset(
+        &self,
+        query: &[f32],
+        row_ids: &[RowId],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+    ) -> Result<Vec<(RowId, f64)>> {
+        if k == 0 || row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if query.len() != self.dim || query.iter().any(|value| !value.is_finite()) {
+            return Err(crate::MongrelError::InvalidArgument(
+                "IVF subset query is invalid for this index".into(),
+            ));
+        }
+        let vectors = self.vectors_for_subset(row_ids, context)?;
+        let mut scored = Vec::with_capacity(row_ids.len());
+        for (index, &row_id) in row_ids.iter().enumerate() {
+            if index.is_multiple_of(64) {
+                if let Some(context) = context {
+                    context.checkpoint()?;
+                }
+            }
+            let Some(vector) = vectors.get(&row_id) else {
+                continue;
+            };
+            if let Some(context) = context {
+                context.consume(crate::query::work_units(
+                    self.dim,
+                    crate::query::FLOAT_WORK_QUANTUM,
+                ))?;
+            }
+            scored.push((row_id, f64::from(cosine_distance(query, vector))));
+        }
+        scored.sort_by(|left, right| {
+            left.1
+                .total_cmp(&right.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        scored.truncate(k);
+        Ok(scored)
+    }
+
     fn entries(&self) -> Vec<(Vec<u8>, RowId)> {
         let mut out: Vec<(Vec<u8>, RowId)> = Vec::new();
         for (row_id, vec) in &self.pending {
@@ -315,6 +489,7 @@ impl AnnBackend for IvfBackend {
             lists: BTreeMap::new(),
             pending,
             seed: self.seed,
+            row_to_vector: std::sync::Arc::new(parking_lot::Mutex::new(BTreeMap::new())),
         };
         if let Some((centroids, lists)) = rebuilt.freeze_active() {
             rebuilt.centroids = Some(centroids);

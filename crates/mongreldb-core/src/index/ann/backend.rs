@@ -99,6 +99,11 @@ pub(crate) trait AnnBackend: Send + Sync {
     /// Number of indexed rows.
     fn len(&self) -> usize;
 
+    /// True when this backend currently stores a vector for `row_id`.
+    fn contains_row(&self, row_id: RowId) -> bool {
+        self.entries().iter().any(|(_, id)| *id == row_id)
+    }
+
     /// Whether the backend holds no rows.
     fn is_empty(&self) -> bool {
         self.len() == 0
@@ -131,6 +136,86 @@ pub(crate) trait AnnBackend: Send + Sync {
         ef: usize,
         context: Option<&AiExecutionContext>,
     ) -> Result<Vec<(RowId, f64)>>;
+
+    /// Exact scores for `row_ids` using each row's latest stored vector.
+    /// Missing ids are skipped. The default walks `entries()` under the AI
+    /// work budget; concrete backends override this with O(1) lookups.
+    fn score_subset(
+        &self,
+        query: &[f32],
+        row_ids: &[RowId],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+    ) -> Result<Vec<(RowId, f64)>> {
+        if k == 0 || row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if let Some(context) = context {
+            context.checkpoint()?;
+        }
+        let wanted: std::collections::HashSet<RowId> = row_ids.iter().copied().collect();
+        let mut latest: std::collections::HashMap<RowId, Vec<u8>> =
+            std::collections::HashMap::new();
+        for (index, (bytes, row_id)) in self.entries().into_iter().enumerate() {
+            if index.is_multiple_of(64) {
+                if let Some(context) = context {
+                    context.checkpoint()?;
+                    context.consume(1)?;
+                }
+            }
+            if wanted.contains(&row_id) {
+                latest.insert(row_id, bytes);
+            }
+        }
+        let mut scored = Vec::with_capacity(latest.len());
+        for row_id in row_ids {
+            let Some(bytes) = latest.get(row_id) else {
+                continue;
+            };
+            let distance = match self.metric() {
+                BackendMetric::Hamming => {
+                    if let Some(context) = context {
+                        context.consume(crate::query::work_units(
+                            bytes.len(),
+                            crate::query::HAMMING_WORK_QUANTUM,
+                        ))?;
+                    }
+                    let query_bits = super::quantize_f32_to_binary_sign(query, bytes.len());
+                    f64::from(hamming_bytes(&query_bits, bytes))
+                }
+                BackendMetric::Cosine => {
+                    if bytes.len() != query.len().saturating_mul(4) {
+                        return Err(crate::MongrelError::InvalidArgument(format!(
+                            "ANN subset vector length {} does not match query dim {}",
+                            bytes.len(),
+                            query.len()
+                        )));
+                    }
+                    if let Some(context) = context {
+                        context.consume(crate::query::work_units(
+                            query.len(),
+                            crate::query::FLOAT_WORK_QUANTUM,
+                        ))?;
+                    }
+                    let vector = bytes
+                        .as_chunks::<4>()
+                        .0
+                        .iter()
+                        .map(|chunk| f32::from_le_bytes(*chunk))
+                        .collect::<Vec<_>>();
+                    f64::from(cosine_distance(query, &vector))
+                }
+            };
+            scored.push((*row_id, distance));
+        }
+        scored.sort_by(|left, right| {
+            left.1
+                .total_cmp(&right.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        scored.truncate(k);
+        Ok(scored)
+    }
 
     /// Iterate `(native_bytes, row_id)` for every stored vector, in insertion
     /// order. Used by consolidation (rebuild a fresh base graph from the union
@@ -168,6 +253,10 @@ impl AnnBackend for Hnsw {
         Hnsw::len(self)
     }
 
+    fn contains_row(&self, row_id: RowId) -> bool {
+        Hnsw::contains_row(self, row_id)
+    }
+
     fn insert_validated(
         &mut self,
         vec: &[f32],
@@ -190,6 +279,21 @@ impl AnnBackend for Hnsw {
         let bits = super::quantize_f32_to_binary_sign(query, self.bytes_per_vec());
         Ok(self
             .search_with_context(&bits, k, ef, context)?
+            .into_iter()
+            .map(|(row_id, distance)| (row_id, f64::from(distance)))
+            .collect())
+    }
+
+    fn score_subset(
+        &self,
+        query: &[f32],
+        row_ids: &[RowId],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+    ) -> Result<Vec<(RowId, f64)>> {
+        let bits = super::quantize_f32_to_binary_sign(query, self.bytes_per_vec());
+        Ok(self
+            .score_subset_with_context(&bits, row_ids, k, context)?
             .into_iter()
             .map(|(row_id, distance)| (row_id, f64::from(distance)))
             .collect())
@@ -236,6 +340,10 @@ impl AnnBackend for DenseHnsw {
         DenseHnsw::len(self)
     }
 
+    fn contains_row(&self, row_id: RowId) -> bool {
+        DenseHnsw::contains_row(self, row_id)
+    }
+
     fn insert_validated(
         &mut self,
         vec: &[f32],
@@ -255,6 +363,20 @@ impl AnnBackend for DenseHnsw {
     ) -> Result<Vec<(RowId, f64)>> {
         Ok(self
             .search_with_context(query, k, ef, context)?
+            .into_iter()
+            .map(|(row_id, distance)| (row_id, f64::from(distance)))
+            .collect())
+    }
+
+    fn score_subset(
+        &self,
+        query: &[f32],
+        row_ids: &[RowId],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+    ) -> Result<Vec<(RowId, f64)>> {
+        Ok(self
+            .score_subset_with_context(query, row_ids, k, context)?
             .into_iter()
             .map(|(row_id, distance)| (row_id, f64::from(distance)))
             .collect())
@@ -290,6 +412,30 @@ impl AnnBackend for DenseHnsw {
     fn clone_box(&self) -> Box<dyn AnnBackend> {
         Box::new(self.clone())
     }
+}
+
+fn hamming_bytes(left: &[u8], right: &[u8]) -> u32 {
+    left.iter()
+        .zip(right.iter())
+        .map(|(a, b)| (a ^ b).count_ones())
+        .sum()
+}
+
+fn cosine_distance(left: &[f32], right: &[f32]) -> f32 {
+    let mut dot = 0.0f64;
+    let mut left_norm = 0.0f64;
+    let mut right_norm = 0.0f64;
+    for (a, b) in left.iter().zip(right.iter()) {
+        let a = f64::from(*a);
+        let b = f64::from(*b);
+        dot += a * b;
+        left_norm += a * a;
+        right_norm += b * b;
+    }
+    if left_norm == 0.0 || right_norm == 0.0 {
+        return 1.0;
+    }
+    (1.0 - (dot / (left_norm.sqrt() * right_norm.sqrt()))) as f32
 }
 
 fn vec_to_le_bytes(vec: &[f32]) -> Vec<u8> {

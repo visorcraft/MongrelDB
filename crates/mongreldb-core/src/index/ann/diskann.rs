@@ -44,7 +44,7 @@ pub(crate) const SEED: u64 = 0x9E37_79B9_7F4A_7C15;
 
 /// One DiskANN (Vamana) backend: a single-layer graph over full-precision
 /// Dense vectors.
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(crate) struct DiskAnnBackend {
     dim: usize,
     r: usize,
@@ -59,6 +59,9 @@ pub(crate) struct DiskAnnBackend {
     entry: Option<usize>,
     /// Fixed seed for deterministic entry-point selection.
     seed: u64,
+    /// Latest node for each `RowId`. Rebuilt lazily after deserialize/clone.
+    #[serde(skip)]
+    row_to_latest_node: std::sync::Arc<parking_lot::Mutex<std::collections::HashMap<RowId, usize>>>,
 }
 
 impl DiskAnnBackend {
@@ -74,7 +77,45 @@ impl DiskAnnBackend {
             graph: Vec::new(),
             entry: None,
             seed,
+            row_to_latest_node: std::sync::Arc::new(parking_lot::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
         }
+    }
+
+    fn latest_node(&self, row_id: RowId) -> Option<usize> {
+        {
+            let map = self.row_to_latest_node.lock();
+            if !map.is_empty() || self.row_ids.is_empty() {
+                return map.get(&row_id).copied();
+            }
+        }
+        let _ = self.rebuild_latest_nodes(None);
+        self.row_to_latest_node.lock().get(&row_id).copied()
+    }
+
+    fn rebuild_latest_nodes(&self, context: Option<&AiExecutionContext>) -> Result<()> {
+        {
+            let map = self.row_to_latest_node.lock();
+            if !map.is_empty() || self.row_ids.is_empty() {
+                return Ok(());
+            }
+        }
+        let mut built = std::collections::HashMap::with_capacity(self.row_ids.len());
+        for (index, id) in self.row_ids.iter().copied().enumerate() {
+            if index.is_multiple_of(64) {
+                if let Some(context) = context {
+                    context.checkpoint()?;
+                    context.consume(64.min(self.row_ids.len().saturating_sub(index)).max(1))?;
+                }
+            }
+            built.insert(id, index);
+        }
+        let mut map = self.row_to_latest_node.lock();
+        if map.is_empty() {
+            *map = built;
+        }
+        Ok(())
     }
 
     pub(crate) fn matches_checkpoint(&self, dim: usize, options: &DiskAnnOptions) -> bool {
@@ -181,6 +222,7 @@ impl DiskAnnBackend {
         let node = self.vectors.len();
         self.vectors.push(vec);
         self.row_ids.push(row_id);
+        self.row_to_latest_node.lock().insert(row_id, node);
         self.graph.push(Vec::new());
         if self.entry.is_none() {
             self.entry = Some(node);
@@ -271,6 +313,26 @@ impl Ord for DistF32 {
     }
 }
 
+impl Clone for DiskAnnBackend {
+    fn clone(&self) -> Self {
+        Self {
+            dim: self.dim,
+            r: self.r,
+            l: self.l,
+            beam_width: self.beam_width,
+            alpha: self.alpha,
+            vectors: self.vectors.clone(),
+            row_ids: self.row_ids.clone(),
+            graph: self.graph.clone(),
+            entry: self.entry,
+            seed: self.seed,
+            row_to_latest_node: std::sync::Arc::new(parking_lot::Mutex::new(
+                self.row_to_latest_node.lock().clone(),
+            )),
+        }
+    }
+}
+
 impl AnnBackend for DiskAnnBackend {
     fn metric(&self) -> BackendMetric {
         BackendMetric::Cosine
@@ -278,6 +340,10 @@ impl AnnBackend for DiskAnnBackend {
 
     fn len(&self) -> usize {
         self.vectors.len()
+    }
+
+    fn contains_row(&self, row_id: RowId) -> bool {
+        self.latest_node(row_id).is_some()
     }
 
     fn insert_validated(
@@ -305,6 +371,52 @@ impl AnnBackend for DiskAnnBackend {
             .take(k)
             .map(|(dist, node)| (self.row_ids[node], f64::from(dist)))
             .collect())
+    }
+
+    fn score_subset(
+        &self,
+        query: &[f32],
+        row_ids: &[RowId],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+    ) -> Result<Vec<(RowId, f64)>> {
+        if k == 0 || row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        if query.len() != self.dim || query.iter().any(|value| !value.is_finite()) {
+            return Err(crate::MongrelError::InvalidArgument(
+                "DiskANN subset query is invalid for this index".into(),
+            ));
+        }
+        self.rebuild_latest_nodes(context)?;
+        let mut scored = Vec::with_capacity(row_ids.len());
+        for (index, &row_id) in row_ids.iter().enumerate() {
+            if index.is_multiple_of(64) {
+                if let Some(context) = context {
+                    context.checkpoint()?;
+                }
+            }
+            let Some(node) = self.latest_node(row_id) else {
+                continue;
+            };
+            if let Some(context) = context {
+                context.consume(crate::query::work_units(
+                    self.dim,
+                    crate::query::FLOAT_WORK_QUANTUM,
+                ))?;
+            }
+            scored.push((
+                row_id,
+                f64::from(cosine_distance(query, &self.vectors[node])),
+            ));
+        }
+        scored.sort_by(|left, right| {
+            left.1
+                .total_cmp(&right.1)
+                .then_with(|| left.0.cmp(&right.0))
+        });
+        scored.truncate(k);
+        Ok(scored)
     }
 
     fn entries(&self) -> Vec<(Vec<u8>, RowId)> {

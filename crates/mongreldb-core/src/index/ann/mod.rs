@@ -76,7 +76,7 @@ impl PartialEq for AnnDistance {
 impl Eq for AnnDistance {}
 
 impl AnnDistance {
-    fn cmp_rank(&self, other: &Self) -> std::cmp::Ordering {
+    pub(crate) fn cmp_rank(&self, other: &Self) -> std::cmp::Ordering {
         match (self, other) {
             (Self::Hamming(a), Self::Hamming(b)) => a.cmp(b),
             (Self::Cosine(a), Self::Cosine(b)) => a.total_cmp(b),
@@ -399,6 +399,39 @@ impl AnnIndex {
         Ok(results)
     }
 
+    /// Exact scores for `row_ids` across frozen + active layers. A newer layer
+    /// supersedes an older vector for the same `RowId`.
+    pub fn score_subset_with_context(
+        &self,
+        query: &[f32],
+        row_ids: &[RowId],
+        k: usize,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Vec<(RowId, AnnDistance)>> {
+        self.validate_query(query)?;
+        if k == 0 || row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut best: HashMap<RowId, f64> = HashMap::new();
+        for graph in self
+            .frozen
+            .iter()
+            .map(|layer| layer.as_ref())
+            .chain(std::iter::once(self.active.as_ref()))
+        {
+            for (row_id, distance) in graph.score_subset(query, row_ids, row_ids.len(), context)? {
+                best.insert(row_id, distance);
+            }
+        }
+        let mut results: Vec<_> = best
+            .into_iter()
+            .map(|(row_id, d)| (row_id, self.distance_from_backend(d)))
+            .collect();
+        results.sort_by(|left, right| left.1.cmp_rank(&right.1).then_with(|| left.0.cmp(&right.0)));
+        results.truncate(k);
+        Ok(results)
+    }
+
     /// k-nearest among rows accepted by `visible` — the S1C-003
     /// visibility/tombstone filter applied across the base, frozen deltas,
     /// and active delta. Candidates are merged and ordered as in
@@ -439,6 +472,11 @@ impl AnnIndex {
         results.sort_by(|left, right| left.1.cmp_rank(&right.1).then_with(|| left.0.cmp(&right.0)));
         results.truncate(k);
         Ok(results)
+    }
+
+    pub fn contains_row(&self, row_id: RowId) -> bool {
+        self.active.contains_row(row_id)
+            || self.frozen.iter().any(|graph| graph.contains_row(row_id))
     }
 
     pub fn len(&self) -> usize {

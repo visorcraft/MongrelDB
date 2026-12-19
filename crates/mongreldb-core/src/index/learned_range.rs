@@ -150,6 +150,38 @@ impl ColumnLearnedRange {
         hits
     }
 
+    /// Same membership as [`Self::range`], without building a `HashSet`.
+    pub fn range_row_ids(&self, lo: i64, hi: i64) -> Vec<u64> {
+        if hi < lo || self.keys.is_empty() {
+            return Vec::new();
+        }
+        let lo_key = i64_key(lo);
+        let hi_key = i64_key(hi);
+        let start = self.lower_bound(lo_key);
+        let end = self.upper_bound(hi_key);
+        if start > end {
+            return self.linear_range_row_ids(lo_key, hi_key);
+        }
+        let hits = self.row_ids[start..end].to_vec();
+        if hits.is_empty() {
+            let fallback = self.linear_range_row_ids(lo_key, hi_key);
+            if !fallback.is_empty() {
+                return fallback;
+            }
+        }
+        hits
+    }
+
+    fn linear_range_row_ids(&self, lo_key: u64, hi_key: u64) -> Vec<u64> {
+        let mut hits = Vec::new();
+        for (k, rid) in self.keys.iter().zip(self.row_ids.iter()) {
+            if *k >= lo_key && *k <= hi_key {
+                hits.push(*rid);
+            }
+        }
+        hits
+    }
+
     /// Brute-force range scan over the sorted `(key, row_id)` arrays. Used
     /// only as a PGM-miss safety net from [`Self::range`]; the hot path is
     /// the PGM-seeded `lower_bound`/`upper_bound` window.
@@ -198,8 +230,16 @@ impl ColumnLearnedRange {
         // directly (it maps to the exact position). For exclusive bounds,
         // nudge inward by ±1 in key space (which is the next representable
         // value in the order-preserving encoding).
-        let lo_key = f64_key(lo);
-        let hi_key = f64_key(hi);
+        let lo_key = if lo == 0.0 && lo_inclusive {
+            f64_key(-0.0)
+        } else {
+            f64_key(lo)
+        };
+        let hi_key = if hi == 0.0 && hi_inclusive {
+            f64_key(0.0)
+        } else {
+            f64_key(hi)
+        };
         let (start, end) = if hi < lo {
             return HashSet::new();
         } else if lo_inclusive && hi_inclusive {

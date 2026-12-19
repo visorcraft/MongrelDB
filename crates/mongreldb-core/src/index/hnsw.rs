@@ -11,7 +11,7 @@ use crate::query::AiExecutionContext;
 use crate::rowid::RowId;
 use crate::Result;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashSet};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 
 type Dist = u32;
 
@@ -195,7 +195,7 @@ impl TryFrom<HnswSerde> for Hnsw {
         }
         let in_degree =
             validate_graph_and_compute_in_degree(&raw.graph, n, raw.entry, raw.max_level)?;
-        Ok(Self {
+        let mut graph = Self {
             bytes_per_vec: raw.bytes_per_vec,
             m: raw.m,
             ef_construction: raw.ef_construction,
@@ -207,7 +207,10 @@ impl TryFrom<HnswSerde> for Hnsw {
             rng_state: raw.rng_state,
             in_degree,
             scratch: BinaryInsertScratch::default(),
-        })
+            row_to_latest_node: HashMap::new(),
+        };
+        graph.rebuild_row_to_latest_node();
+        Ok(graph)
     }
 }
 
@@ -228,6 +231,10 @@ pub struct Hnsw {
     in_degree: Vec<Vec<u32>>, // in_degree[node][layer] = exact incoming edge count
     #[serde(skip)]
     scratch: BinaryInsertScratch,
+    /// Latest node index for each `RowId`. Rebuilt after deserialize; updated
+    /// on insert so subset scoring can fetch the current vector in O(1).
+    #[serde(skip)]
+    row_to_latest_node: HashMap<RowId, usize>,
 }
 
 impl Hnsw {
@@ -244,6 +251,7 @@ impl Hnsw {
             rng_state: 0x9E37_79B9_7F4A_7C15, // fixed seed for reproducibility
             in_degree: Vec::new(),
             scratch: BinaryInsertScratch::default(),
+            row_to_latest_node: HashMap::new(),
         }
     }
 
@@ -261,6 +269,18 @@ impl Hnsw {
 
     pub(crate) fn bytes_per_vec(&self) -> usize {
         self.bytes_per_vec
+    }
+
+    fn rebuild_row_to_latest_node(&mut self) {
+        self.row_to_latest_node.clear();
+        self.row_to_latest_node.reserve(self.row_ids.len());
+        for (node, row_id) in self.row_ids.iter().copied().enumerate() {
+            self.row_to_latest_node.insert(row_id, node);
+        }
+    }
+
+    pub(crate) fn contains_row(&self, row_id: RowId) -> bool {
+        self.row_to_latest_node.contains_key(&row_id)
     }
 
     pub(crate) fn entries(&self) -> impl Iterator<Item = (Vec<u8>, RowId)> + '_ {
@@ -297,6 +317,7 @@ impl Hnsw {
         let level = self.random_level();
         self.vectors.push(bits);
         self.row_ids.push(row_id);
+        self.row_to_latest_node.insert(row_id, node);
         self.graph.push((0..=level).map(|_| Vec::new()).collect());
         self.in_degree.push(vec![0u32; (level + 1) as usize]);
 
@@ -557,6 +578,42 @@ impl Hnsw {
             .take(k)
             .map(|(d, n)| (self.row_ids[n], d))
             .collect())
+    }
+
+    /// Exact Hamming scores for `row_ids`, using each row's latest vector.
+    pub fn score_subset_with_context(
+        &self,
+        query_bits: &[u8],
+        row_ids: &[RowId],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+    ) -> Result<Vec<(RowId, Dist)>> {
+        if query_bits.len() != self.bytes_per_vec {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "binary HNSW query length {} does not match index bytes_per_vec {}",
+                query_bits.len(),
+                self.bytes_per_vec
+            )));
+        }
+        if k == 0 || row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut scored = Vec::with_capacity(row_ids.len());
+        for &row_id in row_ids {
+            let Some(&node) = self.row_to_latest_node.get(&row_id) else {
+                continue;
+            };
+            if let Some(context) = context {
+                context.consume(crate::query::work_units(
+                    self.bytes_per_vec,
+                    crate::query::HAMMING_WORK_QUANTUM,
+                ))?;
+            }
+            scored.push((row_id, hamming(query_bits, &self.vectors[node])));
+        }
+        scored.sort_by_key(|(row_id, distance)| (*distance, *row_id));
+        scored.truncate(k);
+        Ok(scored)
     }
 
     /// Put `node`'s row into `beam`.
@@ -1057,7 +1114,7 @@ impl TryFrom<DenseHnswSerde> for DenseHnsw {
         let in_degree =
             validate_graph_and_compute_in_degree(&raw.graph, n, raw.entry, raw.max_level)?;
         let norms = raw.vectors.iter().map(|v| l2_norm(v)).collect();
-        Ok(Self {
+        let mut graph = Self {
             dim: raw.dim,
             m: raw.m,
             ef_construction: raw.ef_construction,
@@ -1070,7 +1127,10 @@ impl TryFrom<DenseHnswSerde> for DenseHnsw {
             norms,
             in_degree,
             scratch: DenseInsertScratch::default(),
-        })
+            row_to_latest_node: HashMap::new(),
+        };
+        graph.rebuild_row_to_latest_node();
+        Ok(graph)
     }
 }
 
@@ -1093,6 +1153,10 @@ pub struct DenseHnsw {
     in_degree: Vec<Vec<u32>>,
     #[serde(skip)]
     scratch: DenseInsertScratch,
+    /// Latest node index for each `RowId`. Rebuilt after deserialize; updated
+    /// on insert so subset scoring can fetch the current vector in O(1).
+    #[serde(skip)]
+    row_to_latest_node: HashMap<RowId, usize>,
 }
 
 impl DenseHnsw {
@@ -1110,7 +1174,20 @@ impl DenseHnsw {
             norms: Vec::new(),
             in_degree: Vec::new(),
             scratch: DenseInsertScratch::default(),
+            row_to_latest_node: HashMap::new(),
         }
+    }
+
+    fn rebuild_row_to_latest_node(&mut self) {
+        self.row_to_latest_node.clear();
+        self.row_to_latest_node.reserve(self.row_ids.len());
+        for (node, row_id) in self.row_ids.iter().copied().enumerate() {
+            self.row_to_latest_node.insert(row_id, node);
+        }
+    }
+
+    pub(crate) fn contains_row(&self, row_id: RowId) -> bool {
+        self.row_to_latest_node.contains_key(&row_id)
     }
 
     pub fn len(&self) -> usize {
@@ -1191,6 +1268,7 @@ impl DenseHnsw {
         self.vectors.push(vec);
         self.norms.push(norm);
         self.row_ids.push(row_id);
+        self.row_to_latest_node.insert(row_id, node);
         self.graph.push((0..=level).map(|_| Vec::new()).collect());
         self.in_degree.push(vec![0u32; (level + 1) as usize]);
 
@@ -1495,6 +1573,60 @@ impl DenseHnsw {
             .take(k)
             .map(|(d, n)| (self.row_ids[n], d))
             .collect())
+    }
+
+    /// Exact cosine scores for `row_ids`, using each row's latest vector.
+    pub fn score_subset_with_context(
+        &self,
+        query: &[f32],
+        row_ids: &[RowId],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+    ) -> Result<Vec<(RowId, f32)>> {
+        if query.len() != self.dim {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "dense query length {} does not match index dim {}",
+                query.len(),
+                self.dim
+            )));
+        }
+        if !query.iter().all(|x| x.is_finite()) {
+            return Err(crate::MongrelError::InvalidArgument(
+                "dense query contains non-finite value".into(),
+            ));
+        }
+        if k == 0 || row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let query_norm = l2_norm(query);
+        let mut scored = Vec::with_capacity(row_ids.len());
+        for &row_id in row_ids {
+            let Some(&node) = self.row_to_latest_node.get(&row_id) else {
+                continue;
+            };
+            if let Some(context) = context {
+                context.consume(crate::query::work_units(
+                    self.dim,
+                    crate::query::FLOAT_WORK_QUANTUM,
+                ))?;
+            }
+            scored.push((
+                row_id,
+                cosine_distance_with_norms(
+                    query,
+                    query_norm,
+                    &self.vectors[node],
+                    self.norms[node],
+                ),
+            ));
+        }
+        scored.sort_by(|(left_id, left_d), (right_id, right_d)| {
+            left_d
+                .total_cmp(right_d)
+                .then_with(|| left_id.cmp(right_id))
+        });
+        scored.truncate(k);
+        Ok(scored)
     }
 
     #[allow(clippy::too_many_arguments)]

@@ -3724,7 +3724,10 @@ impl RunReader {
                 None
             };
             for (i, &epoch_val) in epochs[lo..=hi].iter().enumerate() {
-                let epoch = epoch_val as u64;
+                let epoch = self
+                    .epoch_override
+                    .map(|epoch| epoch.0)
+                    .unwrap_or(epoch_val as u64);
                 let commit_ts = commit_ts_native
                     .as_ref()
                     .and_then(|col| decode_commit_ts_value(col.value_at(lo + i).as_ref()));
@@ -3931,7 +3934,13 @@ impl RunReader {
         let ty = self.resolve_type(column_id);
         if !matches!(
             ty,
-            TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
+            TypeId::Bool
+                | TypeId::Int64
+                | TypeId::TimestampNanos
+                | TypeId::Date64
+                | TypeId::Time64
+                | TypeId::Float64
+                | TypeId::Bytes
         ) {
             return self.decode_non_native_in_page(ty, column_id, page_seq, page_rows, local_index);
         }
@@ -4645,7 +4654,16 @@ impl RunReader {
                 .iter()
                 .map(|s| (s.null_count as usize, s.row_count as usize))
                 .collect(),
-            None => return Ok(RowIdSet::empty()),
+            None => {
+                // Schema-evolved runs omit later columns; those values are NULL.
+                if !want_nulls {
+                    return Ok(RowIdSet::empty());
+                }
+                let row_ids = self.column(SYS_ROW_ID)?.to_vec();
+                return Ok(RowIdSet::from_unsorted(
+                    (0..row_ids.len()).map(|i| int_at(&row_ids, i)).collect(),
+                ));
+            }
         };
         let ty = self.resolve_type(column_id);
         let clean_contiguous = self.clean_contiguous_row_ids();
@@ -4933,7 +4951,15 @@ impl RunReader {
                 .iter()
                 .map(|st| (st.null_count as usize, st.row_count as usize))
                 .collect(),
-            None => return Ok(Vec::new()),
+            None => {
+                // Schema-evolved runs omit later columns; those values are NULL.
+                let (_positions, rids) = self.visible_positions_with_rids_at(snapshot)?;
+                return Ok(if want_nulls {
+                    rids.into_iter().map(|rid| rid as u64).collect()
+                } else {
+                    Vec::new()
+                });
+            }
         };
         let ty = self.resolve_type(column_id);
         let (positions, rids) = self.visible_positions_with_rids_at(snapshot)?;
@@ -5154,6 +5180,19 @@ impl RunReader {
             .iter()
             .map(|s| s.row_count as usize)
             .collect())
+    }
+
+    /// True when any stored HLC stamp is newer than `commit_ts`.
+    pub(crate) fn has_commit_ts_after(
+        &mut self,
+        commit_ts: mongreldb_types::hlc::HlcTimestamp,
+    ) -> Result<bool> {
+        if !self.has_column(SYS_COMMIT_TS) {
+            return Ok(false);
+        }
+        Ok(self.column(SYS_COMMIT_TS)?.iter().any(|value| {
+            decode_commit_ts_value(Some(value)).is_some_and(|stamp| stamp > commit_ts)
+        }))
     }
 
     /// Whether this run stores `column_id` (false for a column added via

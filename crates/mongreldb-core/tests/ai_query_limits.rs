@@ -594,7 +594,10 @@ fn ann_adaptive_overfetch_stops_at_context_cap_and_reports_exhaustion() {
     });
     let hits = hits.unwrap();
     assert_eq!(hits.len(), 1);
-    assert!(trace.ann_candidate_cap_hit);
+    assert!(
+        !trace.ann_candidate_cap_hit,
+        "a one-row hard filter cannot fill k, and must not be reported as a candidate-cap miss"
+    );
     assert!(context.consumed_work() < usize::MAX);
 }
 
