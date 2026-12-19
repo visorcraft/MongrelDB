@@ -10294,7 +10294,8 @@ impl Table {
                         f64::from(score)
                     }
                 };
-                let final_score = fused_score + *weight * ordering_score;
+                let final_score =
+                    fused_score + *weight * ordering_score / (f64::from(constant) + 1.0);
                 if !final_score.is_finite() {
                     return Err(MongrelError::InvalidArgument(
                         "final rerank score must be finite".into(),

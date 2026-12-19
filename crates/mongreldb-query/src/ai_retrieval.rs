@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use bincode::Options;
 use futures::stream::{FuturesUnordered, StreamExt};
-use mongreldb_core::query::{Rerank, Retriever, SearchRequest};
+use mongreldb_core::query::{Fusion, Rerank, Retriever, SearchRequest};
 use mongreldb_core::{CancellationReason, ExecutionControl, RowId, Value};
 use mongreldb_types::ids::{QueryId, TabletId};
 use serde::{Deserialize, Serialize};
@@ -1139,10 +1139,11 @@ pub fn fuse_distributed_hits(
 /// exact-vector scores and re-order winners.
 ///
 /// When the search requests [`Rerank::ExactVector`] or hits already carry
-/// `exact_rerank_score`, final score becomes `fused + weight * exact` (weight
-/// defaults to 1.0 when only payload scores are present). Candidates without
-/// an exact score keep their fused score. Ordering is final_score desc,
-/// tablet id asc, row id asc — matching the local search path.
+/// `exact_rerank_score`, final score becomes
+/// `fused + weight * exact / (RRF constant + 1)` (weight defaults to 1.0 when
+/// only payload scores are present). Candidates without an exact score keep
+/// their fused score. Ordering is final_score desc, tablet id asc, row id asc —
+/// matching the local search path.
 fn apply_exact_global_rerank(
     candidates: &mut Vec<MergedCandidate>,
     hits: &[AiTabletHit],
@@ -1207,7 +1208,11 @@ fn apply_exact_global_rerank(
             .get(&(candidate.tablet_id, candidate.row_id))
             .or_else(|| by_row.get(&candidate.row_id));
         if let Some(score) = exact {
-            let blended = candidate.final_score + weight * f64::from(*score);
+            let constant = match search.fusion {
+                Fusion::ReciprocalRank { constant } => constant,
+            };
+            let blended =
+                candidate.final_score + weight * f64::from(*score) / (f64::from(constant) + 1.0);
             if !blended.is_finite() {
                 return Err(AiRetrievalError::Protocol(
                     "exact-reranked final_score must be finite".to_owned(),
@@ -2342,8 +2347,66 @@ mod tests {
             "exact rerank must promote row 2 over fused rank-1: {fused:?}"
         );
         assert_eq!(fused[1].row_id, RowId(1));
-        // final = RRF(2) + 0.95 = 1/62 + 0.95  >  RRF(1) + 0.1 = 1/61 + 0.1
+        // final = RRF(2) + 0.95 / 61 > RRF(1) + 0.1 / 61.
         assert!(fused[0].final_score > fused[1].final_score);
+    }
+
+    #[test]
+    fn exact_global_rerank_does_not_overwhelm_rrf() {
+        let hits = vec![
+            AiTabletHit {
+                candidate: cand(1, 1, 0.9, 1),
+                cells: vec![],
+                exact_rerank_score: Some(1.0),
+                consistency: None,
+                contributions: vec![contrib(1, 1, "dense", 1, 0.9)],
+                metadata: TabletAiResponseMetadata::default(),
+            },
+            AiTabletHit {
+                candidate: cand(1, 2, 0.5, 1),
+                cells: vec![],
+                exact_rerank_score: Some(0.5),
+                consistency: None,
+                contributions: vec![
+                    contrib(1, 2, "sparse", 1, 0.9),
+                    contrib(1, 2, "minhash", 1, 0.8),
+                ],
+                metadata: TabletAiResponseMetadata::default(),
+            },
+        ];
+        let search = SearchRequest {
+            must: Vec::new(),
+            retrievers: vec![mongreldb_core::query::NamedRetriever {
+                name: "dense".into(),
+                weight: 1.0,
+                retriever: Retriever::Ann {
+                    column_id: 1,
+                    query: vec![1.0],
+                    k: 2,
+                },
+            }],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: Some(Rerank::ExactVector {
+                embedding_column: 1,
+                query: vec![1.0],
+                metric: mongreldb_core::query::VectorMetric::Cosine,
+                candidate_limit: 2,
+                weight: 1.0,
+            }),
+            limit: 2,
+            projection: None,
+        };
+
+        let fused = fuse_distributed_hits(
+            &hits,
+            &search,
+            FusionMethod::Rrf { k: 60 },
+            &AiWorkBudget::default(),
+        )
+        .unwrap();
+
+        assert_eq!(fused[0].row_id, RowId(2));
+        assert!((fused[0].final_score - 2.5 / 61.0).abs() < 1e-12);
     }
 
     #[test]

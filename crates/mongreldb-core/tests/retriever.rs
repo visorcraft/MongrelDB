@@ -1,6 +1,6 @@
 use mongreldb_core::query::{
-    AnnCandidateDistance, AnnRerankRequest, Condition, Fusion, NamedRetriever, Query, Retriever,
-    RetrieverScore, SearchRequest, SetMember, SetSimilarityRequest, VectorMetric,
+    AnnCandidateDistance, AnnRerankRequest, Condition, Fusion, NamedRetriever, Query, Rerank,
+    Retriever, RetrieverScore, SearchRequest, SetMember, SetSimilarityRequest, VectorMetric,
 };
 use mongreldb_core::schema::{
     AnnAlgorithm, AnnOptions, AnnQuantization, ColumnDef, ColumnFlags, IndexDef, IndexKind,
@@ -863,6 +863,94 @@ fn hybrid_search_filters_unions_and_fuses_deterministically() {
         .unwrap_err()
         .to_string()
         .contains("unique"));
+}
+
+#[test]
+fn exact_vector_rerank_does_not_overwhelm_rrf() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path(), schema(), 1).unwrap();
+    let mut query = vec![0.0; 8];
+    query[0] = 1.0;
+    let mut sparse_and_minhash_embedding = vec![0.0; 8];
+    sparse_and_minhash_embedding[0] = 0.5;
+    sparse_and_minhash_embedding[1] = 0.75f32.sqrt();
+    for row in [
+        vec![
+            (1, Value::Int64(1)),
+            (2, Value::Embedding(query.clone())),
+            (
+                3,
+                Value::Bytes(bincode::serialize(&vec![(1, 1.0f32)]).unwrap()),
+            ),
+            (4, members(&["a", "b", "c", "d"])),
+        ],
+        vec![
+            (1, Value::Int64(2)),
+            (2, Value::Embedding(sparse_and_minhash_embedding)),
+            (
+                3,
+                Value::Bytes(bincode::serialize(&vec![(2, 1.0f32)]).unwrap()),
+            ),
+            (4, members(&["a", "b", "c", "x"])),
+        ],
+    ] {
+        table.put(row).unwrap();
+    }
+    table.commit().unwrap();
+
+    let hits = table
+        .search(&SearchRequest {
+            must: vec![],
+            retrievers: vec![
+                NamedRetriever {
+                    name: "dense".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Ann {
+                        column_id: 2,
+                        query: query.clone(),
+                        k: 1,
+                    },
+                },
+                NamedRetriever {
+                    name: "sparse".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Sparse {
+                        column_id: 3,
+                        query: vec![(2, 1.0)],
+                        k: 1,
+                    },
+                },
+                NamedRetriever {
+                    name: "minhash".into(),
+                    weight: 1.0,
+                    retriever: Retriever::MinHash {
+                        column_id: 4,
+                        members: ["a", "b", "c", "x"]
+                            .into_iter()
+                            .map(|value| SetMember::String(value.into()))
+                            .collect(),
+                        k: 1,
+                    },
+                },
+            ],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: Some(Rerank::ExactVector {
+                embedding_column: 2,
+                query,
+                metric: VectorMetric::Cosine,
+                candidate_limit: 2,
+                weight: 1.0,
+            }),
+            limit: 1,
+            projection: Some(vec![1]),
+        })
+        .unwrap();
+
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].cells, vec![(1, Value::Int64(2))]);
+    assert!((hits[0].fused_score - 2.0 / 61.0).abs() < 1e-12);
+    assert!((hits[0].exact_rerank_score.unwrap() - 0.5).abs() < 1e-6);
+    assert!((hits[0].final_score - 2.5 / 61.0).abs() < 1e-6);
 }
 
 #[test]
