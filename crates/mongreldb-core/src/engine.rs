@@ -7021,6 +7021,18 @@ impl Table {
         Ok(self.schema.clustered || self.snapshot_is_historical(snapshot, None)?)
     }
 
+    fn charge_run_scan(&self, context: Option<&crate::query::AiExecutionContext>) -> Result<()> {
+        if let Some(context) = context {
+            let scanned = self
+                .run_refs
+                .iter()
+                .map(|run| run.row_count as usize)
+                .sum::<usize>();
+            context.consume(scanned.max(1))?;
+        }
+        Ok(())
+    }
+
     fn bitmap_needs_snapshot_scan(
         &self,
         snapshot: Snapshot,
@@ -12854,6 +12866,7 @@ impl Table {
                         if self.run_refs.len() == 1 && self.single_run_clean_head(snapshot)? {
                             // Single-run clean head: learned_range was built from
                             // this run and excludes tombstones, so it is MVCC-correct.
+                            self.charge_run_scan(context)?;
                             RowIdSet::from_unsorted(li.range_row_ids(*lo, *hi))
                         } else if self.run_refs.len() == 1 {
                             let candidates = li.range(*lo, *hi);
@@ -12872,6 +12885,7 @@ impl Table {
                             // cannot trust the PGM: a later tombstone may have
                             // removed a row that `snapshot` still observes. Use the
                             // snapshot-visible columnar range instead.
+                            self.charge_run_scan(context)?;
                             let mut reader = self.open_reader(self.run_refs[0].run_id)?;
                             let matched = reader
                                 .range_row_ids_visible_i64_at(*column_id, *lo, *hi, snapshot)?;
@@ -12921,6 +12935,7 @@ impl Table {
                     // See the `Range` arm: merge the overlay over the durable
                     // candidate set so memtable/mutable-run rows are visible.
                     let mut set = if self.single_run_clean_head(snapshot)? {
+                        self.charge_run_scan(context)?;
                         if let Some(li) = self.learned_range.get(column_id) {
                             RowIdSet::from_unsorted(
                                 li.range_f64(*lo, *lo_inclusive, *hi, *hi_inclusive)
@@ -12963,6 +12978,7 @@ impl Table {
                 }
                 Condition::IsNull { column_id } => {
                     let mut set = if self.single_run_clean_head(snapshot)? {
+                        self.charge_run_scan(context)?;
                         let mut r = self.open_reader(self.run_refs[0].run_id)?;
                         r.null_row_id_set(*column_id, true)?
                     } else {
@@ -12975,6 +12991,7 @@ impl Table {
                 }
                 Condition::IsNotNull { column_id } => {
                     let mut set = if self.single_run_clean_head(snapshot)? {
+                        self.charge_run_scan(context)?;
                         let mut r = self.open_reader(self.run_refs[0].run_id)?;
                         r.null_row_id_set(*column_id, false)?
                     } else {
