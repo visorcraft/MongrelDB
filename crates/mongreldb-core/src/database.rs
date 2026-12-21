@@ -6358,9 +6358,16 @@ impl Database {
                     effective_principal.as_ref(),
                 )?;
             }
+            let pinned_snapshot = match snapshot_override {
+                Some(snapshot) => Some(self.snapshot_at_owned(snapshot.epoch)?),
+                None => None,
+            };
             let result = {
                 let mut table = lock_table_with_context(&handle, context)?;
-                let snapshot = snapshot_override.unwrap_or_else(|| table.snapshot());
+                let snapshot = pinned_snapshot
+                    .as_ref()
+                    .map(|(snapshot, _)| *snapshot)
+                    .unwrap_or_else(|| table.snapshot());
                 let allowed = self.allowed_row_ids_locked(
                     table_name,
                     &table,

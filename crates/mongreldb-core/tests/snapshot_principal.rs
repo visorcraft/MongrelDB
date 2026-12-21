@@ -107,4 +107,7 @@ fn snapshot_pinned_principal_query_and_search_isolate_concurrent_writes() {
     assert!(db
         .search_for_current_principal_at_snapshot("docs", &req, snap)
         .is_err());
+    assert!(db
+        .query_for_current_principal_at_snapshot("docs", &q, None, snap)
+        .is_err());
 }

@@ -9483,14 +9483,43 @@ impl Table {
             let first = rids.partition_point(|row_id| *row_id <= after_row_id.0);
             rids.drain(..first);
         }
-        rids.drain(..offset.min(rids.len()));
-        if let Some(limit) = limit {
-            rids.truncate(limit);
-        }
         control
             .map(crate::ExecutionControl::checkpoint)
             .transpose()?;
-        self.rows_for_rids_projected_at_time(&rids, snapshot, query_time_nanos, projection, control)
+        // Limit and offset apply to visible rows. Current bitmap membership can
+        // still contain tombstones and TTL-expired rows, so truncating candidate
+        // ids first can hide later live matches.
+        if limit.is_none() && offset == 0 {
+            return self.rows_for_rids_projected_at_time(
+                &rids,
+                snapshot,
+                query_time_nanos,
+                projection,
+                control,
+            );
+        }
+        let mut visible = Vec::new();
+        let mut skipped = 0usize;
+        for chunk in rids.chunks(256) {
+            let rows = self.rows_for_rids_projected_at_time(
+                chunk,
+                snapshot,
+                query_time_nanos,
+                projection,
+                control,
+            )?;
+            for row in rows {
+                if skipped < offset {
+                    skipped += 1;
+                    continue;
+                }
+                visible.push(row);
+                if limit.is_some_and(|limit| visible.len() == limit) {
+                    return Ok(visible);
+                }
+            }
+        }
+        Ok(visible)
     }
 
     /// Return an index's ordered candidates without discarding scores.

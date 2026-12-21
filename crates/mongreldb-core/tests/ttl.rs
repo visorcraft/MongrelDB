@@ -245,4 +245,61 @@ fn bitmap_eq_hides_ttl_expired_rows() {
         .count_conditions(&query.conditions, table.snapshot())
         .unwrap();
     assert_eq!(count, Some(1));
+
+    let limited = table.query(&query.clone().with_limit(1)).unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].columns.get(&1), Some(&Value::Int64(2)));
+    let skipped = table.query(&query.with_offset(1)).unwrap();
+    assert!(skipped.is_empty());
+}
+
+#[test]
+fn bitmap_eq_limit_skips_deleted_row() {
+    use mongreldb_core::query::{Condition, Query};
+    use mongreldb_core::schema::{IndexDef, IndexKind};
+
+    let dir = tempdir().unwrap();
+    let mut schema = schema();
+    schema.columns.push(mongreldb_core::ColumnDef {
+        id: 3,
+        name: "status".into(),
+        ty: TypeId::Bytes,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    schema.indexes.push(IndexDef {
+        name: "status".into(),
+        column_id: 3,
+        kind: IndexKind::Bitmap,
+        predicate: None,
+        options: Default::default(),
+    });
+    let mut table = Table::create(dir.path(), schema, 1).unwrap();
+    let deleted = table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Int64(1)),
+            (3, Value::Bytes(b"live".to_vec())),
+        ])
+        .unwrap();
+    table
+        .put(vec![
+            (1, Value::Int64(2)),
+            (2, Value::Int64(2)),
+            (3, Value::Bytes(b"live".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    table.delete(deleted).unwrap();
+    table.commit().unwrap();
+    table.flush().unwrap();
+
+    let query = Query::new().and(Condition::BitmapEq {
+        column_id: 3,
+        value: Value::Bytes(b"live".to_vec()).encode_key(),
+    });
+    let limited = table.query(&query.with_limit(1)).unwrap();
+    assert_eq!(limited.len(), 1);
+    assert_eq!(limited[0].columns.get(&1), Some(&Value::Int64(2)));
 }
