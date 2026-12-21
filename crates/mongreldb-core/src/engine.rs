@@ -6201,7 +6201,15 @@ impl Table {
     fn index_replaced_or_new_row_skipping(&mut self, row: &Row, skip_run: Option<u128>) {
         let previous = self
             .inspect_row_at_skipping_run(row.row_id, Snapshot::unbounded(), skip_run)
-            .filter(|old| !old.deleted);
+            .filter(|old| {
+                !old.deleted
+                    && Snapshot::version_is_newer(
+                        row.committed_epoch,
+                        row.commit_ts,
+                        old.committed_epoch,
+                        old.commit_ts,
+                    )
+            });
         if let Some(old) = previous {
             self.maintain_indexes_on_pk_replace(&old, row);
         } else {
