@@ -6152,10 +6152,14 @@ impl Table {
                                 // Capture the pre-image while it is still live so
                                 // secondary-index delta maintenance can drop the
                                 // old row-id from Bitmap keys.
-                                replaced_image = self.get(old_rid, self.snapshot());
+                                replaced_image = self
+                                    .inspect_row_at(old_rid, self.snapshot())
+                                    .filter(|old| !old.deleted);
                                 self.tombstone_row(old_rid, epoch, row.commit_ts, true);
                             } else {
-                                replaced_image = self.get(old_rid, Snapshot::unbounded());
+                                replaced_image = self
+                                    .inspect_row_at(old_rid, Snapshot::unbounded())
+                                    .filter(|old| !old.deleted);
                                 in_place_replace = replaced_image.is_some();
                             }
                         }
@@ -6180,6 +6184,24 @@ impl Table {
             self.live_count = self.live_count.saturating_add(1);
         }
         self.data_generation = self.data_generation.wrapping_add(1);
+    }
+
+    /// Index a put, dropping the previous bitmap keys when this row id already
+    /// has a live or TTL-expired version. Spilled-run publication and WAL
+    /// recovery used to call `index_row` directly, which left the old key in
+    /// place for same-row-id replacements.
+    fn index_replaced_or_new_row(&mut self, row: &Row) {
+        let previous = self
+            .inspect_row_at(row.row_id, Snapshot::unbounded())
+            .filter(|old| {
+                !old.deleted
+                    && (old.committed_epoch, old.commit_ts) != (row.committed_epoch, row.commit_ts)
+            });
+        if let Some(old) = previous {
+            self.maintain_indexes_on_pk_replace(&old, row);
+        } else {
+            self.index_row(row);
+        }
     }
 
     /// PK-replace index maintenance: Bitmap secondaries via delta plan; other
@@ -6310,7 +6332,10 @@ impl Table {
             if let Some(old_rid) = self.hot.get(key) {
                 if old_rid != row_id {
                     self.tombstone_row(old_rid, epoch, group_ts, true);
-                } else if self.get(old_rid, Snapshot::unbounded()).is_some() {
+                } else if self
+                    .inspect_row_at(old_rid, Snapshot::unbounded())
+                    .is_some_and(|old| !old.deleted)
+                {
                     replaced_same_rid += 1;
                 }
             }
@@ -6332,7 +6357,7 @@ impl Table {
         for r in rows {
             self.allocator.advance_to(r.row_id)?;
             if !losers.contains(&r.row_id) {
-                self.index_row(r);
+                self.index_replaced_or_new_row(r);
             }
         }
         for r in rows {
@@ -6399,8 +6424,8 @@ impl Table {
                     }
                     for r in &group {
                         if !losers.contains(&r.row_id) {
+                            self.index_replaced_or_new_row(r);
                             self.memtable.upsert(r.clone());
-                            self.index_row(r);
                         }
                     }
                 }
@@ -12206,7 +12231,7 @@ impl Table {
                 Overlay,
                 Run,
             }
-            let mut plan: Vec<Src> = Vec::with_capacity(rids.len());
+            let mut plan: Vec<(u64, Src)> = Vec::with_capacity(rids.len());
             let mut fetch: Vec<usize> = Vec::with_capacity(rids.len());
             for (index, rid) in rids.iter().enumerate() {
                 if index & 255 == 0 {
@@ -12215,12 +12240,12 @@ impl Table {
                         .transpose()?;
                 }
                 if overlay.contains_key(rid) {
-                    plan.push(Src::Overlay);
+                    plan.push((*rid, Src::Overlay));
                     continue;
                 }
                 match vis_rids.binary_search(&(*rid as i64)) {
                     Ok(i) => {
-                        plan.push(Src::Run);
+                        plan.push((*rid, Src::Run));
                         fetch.push(positions[i]);
                     }
                     Err(_) => { /* not found — omitted from output */ }
@@ -12228,7 +12253,7 @@ impl Table {
             }
             let fetched = reader.materialize_batch_columns(&fetch, run_cols)?;
             let mut fetched_iter = fetched.into_iter();
-            for (index, (rid, src)) in rids.iter().zip(plan).enumerate() {
+            for (index, (rid, src)) in plan.iter().enumerate() {
                 if index & 255 == 0 {
                     control
                         .map(crate::ExecutionControl::checkpoint)

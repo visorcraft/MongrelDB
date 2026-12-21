@@ -303,3 +303,152 @@ fn bitmap_eq_limit_skips_deleted_row() {
     assert_eq!(limited.len(), 1);
     assert_eq!(limited[0].columns.get(&1), Some(&Value::Int64(2)));
 }
+
+#[test]
+fn bitmap_eq_keeps_overlay_row_after_earlier_delete() {
+    use mongreldb_core::query::{Condition, Query};
+    use mongreldb_core::schema::{IndexDef, IndexKind};
+
+    let dir = tempdir().unwrap();
+    let mut schema = schema();
+    schema.columns.push(mongreldb_core::ColumnDef {
+        id: 3,
+        name: "status".into(),
+        ty: TypeId::Bytes,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    schema.indexes.push(IndexDef {
+        name: "status".into(),
+        column_id: 3,
+        kind: IndexKind::Bitmap,
+        predicate: None,
+        options: Default::default(),
+    });
+    let mut table = Table::create(dir.path(), schema, 1).unwrap();
+    table.set_mutable_run_spill_bytes(1);
+    let mut deleted = None;
+    for id in 1..=8 {
+        let row_id = table
+            .put(vec![
+                (1, Value::Int64(id)),
+                (2, Value::Int64(id)),
+                (3, Value::Bytes(b"live".to_vec())),
+            ])
+            .unwrap();
+        if id == 1 {
+            deleted = Some(row_id);
+        }
+    }
+    table.commit().unwrap();
+    table.delete(deleted.unwrap()).unwrap();
+    table.commit().unwrap();
+    table.flush().unwrap();
+    table
+        .put(vec![
+            (1, Value::Int64(9)),
+            (2, Value::Int64(9)),
+            (3, Value::Bytes(b"live".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+
+    let query = Query::new().and(Condition::BitmapEq {
+        column_id: 3,
+        value: Value::Bytes(b"live".to_vec()).encode_key(),
+    });
+    let rows = table.query(&query).unwrap();
+    let ids: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match row.columns.get(&1) {
+            Some(Value::Int64(id)) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(ids, vec![2, 3, 4, 5, 6, 7, 8, 9]);
+}
+
+#[test]
+fn clustered_ttl_replace_drops_old_bitmap_key() {
+    use mongreldb_core::query::{Condition, Query};
+    use mongreldb_core::schema::{IndexDef, IndexKind};
+
+    let dir = tempdir().unwrap();
+    let now = now_nanos();
+    let mut schema = schema();
+    schema.clustered = true;
+    schema.columns.push(mongreldb_core::ColumnDef {
+        id: 3,
+        name: "status".into(),
+        ty: TypeId::Bytes,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    schema.indexes.push(IndexDef {
+        name: "status".into(),
+        column_id: 3,
+        kind: IndexKind::Bitmap,
+        predicate: None,
+        options: Default::default(),
+    });
+    let mut table = Table::create(dir.path(), schema, 1).unwrap();
+    table.set_ttl("created_at", 1_000_000_000).unwrap();
+    table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Int64(now - 2_000_000_000)),
+            (3, Value::Bytes(b"old".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    table.flush().unwrap();
+    table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Int64(now + 60_000_000_000)),
+            (3, Value::Bytes(b"new".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+
+    let old = Query::new().and(Condition::BitmapEq {
+        column_id: 3,
+        value: Value::Bytes(b"old".to_vec()).encode_key(),
+    });
+    let new = Query::new().and(Condition::BitmapEq {
+        column_id: 3,
+        value: Value::Bytes(b"new".to_vec()).encode_key(),
+    });
+    assert!(table.query(&old).unwrap().is_empty());
+    let rows = table.query(&new).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].columns.get(&3),
+        Some(&Value::Bytes(b"new".to_vec()))
+    );
+
+    table.flush().unwrap();
+    drop(table);
+    let mut table = Table::open(dir.path()).unwrap();
+    table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Int64(now + 120_000_000_000)),
+            (3, Value::Bytes(b"newer".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    assert!(table.query(&new).unwrap().is_empty());
+    let newer = Query::new().and(Condition::BitmapEq {
+        column_id: 3,
+        value: Value::Bytes(b"newer".to_vec()).encode_key(),
+    });
+    let rows = table.query(&newer).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].columns.get(&3),
+        Some(&Value::Bytes(b"newer".to_vec()))
+    );
+}
