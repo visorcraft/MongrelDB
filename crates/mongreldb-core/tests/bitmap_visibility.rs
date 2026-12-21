@@ -770,4 +770,40 @@ fn spilled_reinsert_then_replace_drops_previous_bitmap_key() {
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].columns.get(&2), Some(&Value::Bytes(b"c".to_vec())));
+    assert_eq!(db.table("docs").unwrap().lock().count(), 1);
+}
+
+#[test]
+fn reopen_keeps_expired_flushed_bitmap_membership_after_clear_ttl() {
+    let dir = tempdir().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let mut schema = clustered_status_schema();
+    schema.columns.push(ColumnDef {
+        id: 3,
+        name: "created_at".into(),
+        ty: TypeId::TimestampNanos,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    {
+        let mut table = Table::create(dir.path(), schema, 1).unwrap();
+        table.set_ttl("created_at", 1_000_000_000).unwrap();
+        table
+            .put(vec![
+                (1, Value::Int64(1)),
+                (2, Value::Bytes(b"live".to_vec())),
+                (3, Value::Int64(now - 2_000_000_000)),
+            ])
+            .unwrap();
+        table.commit().unwrap();
+        table.force_flush().unwrap();
+    }
+    let mut table = Table::open(dir.path()).unwrap();
+    table.clear_ttl().unwrap();
+    let rows = table.query(&bitmap_eq(b"live")).unwrap();
+    assert_eq!(rows.len(), 1);
 }

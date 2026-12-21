@@ -284,11 +284,11 @@ impl<'a> SearchReadContext<'a> {
         }
         if let Some((_, row)) = overlay.as_ref() {
             let overlay_newer = best.as_ref().is_none_or(|(version, _)| {
-                Snapshot::version_is_newer(
-                    row.committed_epoch,
-                    row.commit_ts,
+                !Snapshot::version_is_newer(
                     version.stamp.epoch,
                     version.stamp.commit_ts,
+                    row.committed_epoch,
+                    row.commit_ts,
                 )
             });
             if overlay_newer {
@@ -6230,9 +6230,10 @@ impl Table {
             }
         }
         for row_id in row_ids {
-            let mut probe = Row::new(row_id, Epoch(u64::MAX));
-            probe.commit_ts = Some(mongreldb_types::hlc::HlcTimestamp::MAX);
-            if self.previous_live_image(&probe, None).is_none() {
+            let Some(current) = self.inspect_row_at(row_id, Snapshot::unbounded()) else {
+                continue;
+            };
+            if self.previous_live_image(&current, None).is_none() {
                 continue;
             }
             for bitmap in self.bitmap.values_mut() {
@@ -6257,17 +6258,36 @@ impl Table {
         for bitmap in self.bitmap.values_mut() {
             *bitmap = BitmapIndex::new();
         }
-        for row in self.visible_rows(Snapshot::unbounded())? {
-            self.index_bitmap_row(&row);
+        let mut newest: HashMap<u64, Row> = HashMap::new();
+        let mut fold = |row: Row| {
+            newest
+                .entry(row.row_id.0)
+                .and_modify(|existing| {
+                    if Snapshot::version_is_newer(
+                        row.committed_epoch,
+                        row.commit_ts,
+                        existing.committed_epoch,
+                        existing.commit_ts,
+                    ) {
+                        *existing = row.clone();
+                    }
+                })
+                .or_insert(row);
+        };
+        for row in self.memtable.visible_versions_at(Snapshot::unbounded()) {
+            fold(row);
         }
-        // TTL-expired rows stay indexed; expiry is applied at query time.
-        for row in self
-            .memtable
-            .visible_versions_at(Snapshot::unbounded())
-            .into_iter()
-            .chain(self.mutable_run.visible_versions_at(Snapshot::unbounded()))
-        {
-            if !row.deleted && self.row_expired_at(&row, unix_nanos_now()) {
+        for row in self.mutable_run.visible_versions_at(Snapshot::unbounded()) {
+            fold(row);
+        }
+        for rr in &self.run_refs {
+            let mut reader = self.open_reader(rr.run_id)?;
+            for row in reader.visible_versions_at(Snapshot::unbounded())? {
+                fold(row);
+            }
+        }
+        for row in newest.into_values() {
+            if !row.deleted {
                 self.index_bitmap_row(&row);
             }
         }
@@ -6443,7 +6463,11 @@ impl Table {
                 if old_rid != row_id {
                     self.tombstone_row(old_rid, epoch, group_ts, true);
                 } else if self
-                    .inspect_row_at(old_rid, Snapshot::unbounded())
+                    .inspect_row_at_skipping_run(
+                        old_rid,
+                        Snapshot::unbounded(),
+                        self.run_refs.last().map(|run| run.run_id),
+                    )
                     .is_some_and(|old| !old.deleted)
                 {
                     replaced_same_rid += 1;
@@ -12133,19 +12157,6 @@ impl Table {
                 (Some((_, value)), None) | (None, Some((_, value))) => Some(value),
                 (None, None) => None,
             };
-            if let Some(row) = overlay {
-                if !row.deleted && !self.row_expired_at(&row, now) {
-                    if let Some(value) = row.columns.get(&column_id) {
-                        out.push((row_id, value.clone()));
-                    }
-                }
-                continue;
-            }
-
-            // REM-001: keep `commit_ts` on the cross-run candidate so the winner is
-            // selected under full HLC authority instead of the legacy epoch-only
-            // tuple. The metadata-preserving `get_version_column_full_at`
-            // returns a `VersionedColumnValue` (stamp, deleted, value).
             let mut best: Option<(crate::sorted_run::VersionedColumnValue, usize)> = None;
             for (index, reader) in readers.iter_mut().enumerate() {
                 if let Some(versioned) =
@@ -12160,6 +12171,29 @@ impl Table {
                     }
                 }
             }
+            if let Some(row) = overlay {
+                let overlay_current = best.as_ref().is_none_or(|(version, _)| {
+                    !Snapshot::version_is_newer(
+                        version.stamp.epoch,
+                        version.stamp.commit_ts,
+                        row.committed_epoch,
+                        row.commit_ts,
+                    )
+                });
+                if overlay_current {
+                    if !row.deleted && !self.row_expired_at(&row, now) {
+                        if let Some(value) = row.columns.get(&column_id) {
+                            out.push((row_id, value.clone()));
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // REM-001: keep `commit_ts` on the cross-run candidate so the winner is
+            // selected under full HLC authority instead of the legacy epoch-only
+            // tuple. The metadata-preserving `get_version_column_full_at`
+            // returns a `VersionedColumnValue` (stamp, deleted, value).
             let Some((candidate, reader_index)) = best else {
                 continue;
             };
@@ -13393,18 +13427,13 @@ impl Table {
 
     /// Collect the set of row-ids visible in the memtable / mutable-run overlay.
     fn overlay_rid_set(&self, snapshot: Snapshot) -> HashSet<u64> {
-        let mut s = HashSet::new();
-        for row in self.memtable.visible_versions_at(snapshot) {
-            if !self.run_has_newer_version(&row, snapshot) {
-                s.insert(row.row_id.0);
-            }
-        }
-        for row in self.mutable_run.visible_versions_at(snapshot) {
-            if !self.run_has_newer_version(&row, snapshot) {
-                s.insert(row.row_id.0);
-            }
-        }
-        s
+        let mut rows = self.memtable.visible_versions_at(snapshot);
+        rows.extend(self.mutable_run.visible_versions_at(snapshot));
+        let newer = self.rids_with_newer_run_version(&rows, snapshot);
+        rows.into_iter()
+            .filter(|row| !newer.contains(&row.row_id.0))
+            .map(|row| row.row_id.0)
+            .collect()
     }
 
     fn range_scan_overlay_i64(
@@ -13440,12 +13469,14 @@ impl Table {
                 })
                 .or_insert(r);
         }
-        for row in newest.values() {
-            if !row.deleted && !self.run_has_newer_version(row, snapshot) {
+        let overlay_rows: Vec<Row> = newest.into_values().collect();
+        let newer = self.rids_with_newer_run_version(&overlay_rows, snapshot);
+        for row in overlay_rows {
+            if !row.deleted && !newer.contains(&row.row_id.0) {
                 if let Some(Value::Int64(v)) = row.columns.get(&column_id) {
                     if *v >= lo
                         && *v <= hi
-                        && !self.row_expired_at(row, self.range_query_time_nanos())
+                        && !self.row_expired_at(&row, self.range_query_time_nanos())
                     {
                         s.insert(row.row_id.0);
                     }
@@ -13486,12 +13517,14 @@ impl Table {
                 })
                 .or_insert(r);
         }
-        for row in newest.values() {
-            if !row.deleted && !self.run_has_newer_version(row, snapshot) {
+        let overlay_rows: Vec<Row> = newest.into_values().collect();
+        let newer = self.rids_with_newer_run_version(&overlay_rows, snapshot);
+        for row in overlay_rows {
+            if !row.deleted && !newer.contains(&row.row_id.0) {
                 if let Some(Value::Float64(v)) = row.columns.get(&column_id) {
                     let ok_lo = if lo_inclusive { *v >= lo } else { *v > lo };
                     let ok_hi = if hi_inclusive { *v <= hi } else { *v < hi };
-                    if ok_lo && ok_hi && !self.row_expired_at(row, self.range_query_time_nanos()) {
+                    if ok_lo && ok_hi && !self.row_expired_at(&row, self.range_query_time_nanos()) {
                         s.insert(row.row_id.0);
                     }
                 }
@@ -13589,16 +13622,15 @@ impl Table {
                 })
                 .or_insert(r);
         }
-        for row in newest.values() {
-            if row.deleted {
+        let overlay_rows: Vec<Row> = newest.into_values().collect();
+        let newer = self.rids_with_newer_run_version(&overlay_rows, snapshot);
+        for row in overlay_rows {
+            if row.deleted || newer.contains(&row.row_id.0) {
                 continue;
             }
             let is_null = !row.columns.contains_key(&column_id)
                 || matches!(row.columns.get(&column_id), Some(Value::Null) | None);
-            if is_null == want_nulls
-                && !self.row_expired_at(row, self.range_query_time_nanos())
-                && !self.run_has_newer_version(row, snapshot)
-            {
+            if is_null == want_nulls && !self.row_expired_at(&row, self.range_query_time_nanos()) {
                 s.insert(row.row_id.0);
             }
         }
@@ -15097,20 +15129,7 @@ impl Table {
 
         // Collect overlay rows from memtable + mutable_run (visible, newest
         // version per row). These shadow any stale version in the run.
-        let overlay_rids: HashSet<u64> = {
-            let mut s = HashSet::new();
-            for row in self.memtable.visible_versions_at(snapshot) {
-                if !self.run_has_newer_version(&row, snapshot) {
-                    s.insert(row.row_id.0);
-                }
-            }
-            for row in self.mutable_run.visible_versions_at(snapshot) {
-                if !self.run_has_newer_version(&row, snapshot) {
-                    s.insert(row.row_id.0);
-                }
-            }
-            s
-        };
+        let overlay_rids = self.overlay_rid_set(snapshot);
 
         // Resolve survivor rids via indexes (covers overlay rows for index-
         // served conditions: PK, bitmap, FM, ANN, sparse — all maintained on
@@ -15210,7 +15229,7 @@ impl Table {
     ) -> Result<Option<crate::cursor::MultiRunCursor>> {
         use crate::cursor::{MultiRunCursor, RunStream};
         use crate::sorted_run::SYS_ROW_ID;
-        use std::collections::{BinaryHeap, HashMap, HashSet};
+        use std::collections::{BinaryHeap, HashMap};
         if self.ttl.is_some() {
             return Ok(None);
         }
@@ -15279,20 +15298,7 @@ impl Table {
         }
 
         // Overlay rids shadow a run version only when the overlay image is newest.
-        let overlay_rids: HashSet<u64> = {
-            let mut s = HashSet::new();
-            for row in self.memtable.visible_versions_at(snapshot) {
-                if !self.run_has_newer_version(&row, snapshot) {
-                    s.insert(row.row_id.0);
-                }
-            }
-            for row in self.mutable_run.visible_versions_at(snapshot) {
-                if !self.run_has_newer_version(&row, snapshot) {
-                    s.insert(row.row_id.0);
-                }
-            }
-            s
-        };
+        let overlay_rids = self.overlay_rid_set(snapshot);
 
         // Predicate survivors (global, layout-independent).
         let survivors: Option<RowIdSet> = if conditions.is_empty() {
@@ -15430,23 +15436,32 @@ impl Table {
     /// without changing the result. With a Range/RangeF64 residual the survivor
     /// set is incomplete for overlay rows, so the caller passes `None` (full
     /// materialization) and the range is re-evaluated downstream.
-    fn run_has_newer_version(&self, row: &Row, snapshot: Snapshot) -> bool {
-        for rr in &self.run_refs {
-            let Ok(mut reader) = self.open_reader(rr.run_id) else {
-                continue;
-            };
-            if let Ok(Some((stamp, _))) = reader.get_version_stamp_at(row.row_id, snapshot) {
-                if Snapshot::version_is_newer(
-                    stamp.epoch,
-                    stamp.commit_ts,
-                    row.committed_epoch,
-                    row.commit_ts,
-                ) {
-                    return true;
+    fn rids_with_newer_run_version(&self, rows: &[Row], snapshot: Snapshot) -> HashSet<u64> {
+        let mut newer = HashSet::new();
+        if rows.is_empty() || self.run_refs.is_empty() {
+            return newer;
+        }
+        let mut readers: Vec<_> = self
+            .run_refs
+            .iter()
+            .filter_map(|rr| self.open_reader(rr.run_id).ok())
+            .collect();
+        for row in rows {
+            for reader in &mut readers {
+                if let Ok(Some((stamp, _))) = reader.get_version_stamp_at(row.row_id, snapshot) {
+                    if Snapshot::version_is_newer(
+                        stamp.epoch,
+                        stamp.commit_ts,
+                        row.committed_epoch,
+                        row.commit_ts,
+                    ) {
+                        newer.insert(row.row_id.0);
+                        break;
+                    }
                 }
             }
         }
-        false
+        newer
     }
 
     fn overlay_visible_rows(&self, snapshot: Snapshot, bound: Option<&RowIdSet>) -> Vec<Row> {
@@ -15472,15 +15487,11 @@ impl Table {
         for row in self.mutable_run.visible_versions_at(snapshot) {
             fold(row);
         }
-        let mut out: Vec<Row> = best
-            .into_values()
-            .filter_map(|(_, r)| {
-                if r.deleted || self.run_has_newer_version(&r, snapshot) {
-                    None
-                } else {
-                    Some(r)
-                }
-            })
+        let candidates: Vec<Row> = best.into_values().map(|(_, r)| r).collect();
+        let newer = self.rids_with_newer_run_version(&candidates, snapshot);
+        let mut out: Vec<Row> = candidates
+            .into_iter()
+            .filter(|r| !r.deleted && !newer.contains(&r.row_id.0))
             .collect();
         out.sort_by_key(|r| r.row_id);
         out
