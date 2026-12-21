@@ -4430,6 +4430,7 @@ impl Table {
         }
         if checkpoint_valid {
             db.repair_replayed_bitmap_rows(&replayed_puts);
+            db.repair_current_bitmap_membership()?;
         }
 
         if recovered_manifest_dirty {
@@ -6099,7 +6100,7 @@ impl Table {
                                 }
                             } else if self.schema.clustered {
                                 replaced_image = self.previous_live_image(&r, None);
-                                in_place_replace = replaced_image.is_some();
+                                in_place_replace = self.get(r.row_id, self.snapshot()).is_some();
                             }
                         }
                         if maintain_pk_by_row {
@@ -6186,7 +6187,7 @@ impl Table {
                             }
                         } else if self.schema.clustered {
                             replaced_image = self.previous_live_image(&row, None);
-                            in_place_replace = replaced_image.is_some();
+                            in_place_replace = self.get(row.row_id, self.snapshot()).is_some();
                         }
                     }
                     if maintain_pk_by_row {
@@ -6229,6 +6230,11 @@ impl Table {
             }
         }
         for row_id in row_ids {
+            let mut probe = Row::new(row_id, Epoch(u64::MAX));
+            probe.commit_ts = Some(mongreldb_types::hlc::HlcTimestamp::MAX);
+            if self.previous_live_image(&probe, None).is_none() {
+                continue;
+            }
             for bitmap in self.bitmap.values_mut() {
                 bitmap.remove_row_id(row_id);
             }
@@ -6239,6 +6245,33 @@ impl Table {
                 self.index_bitmap_row(&row);
             }
         }
+    }
+
+    /// Rebuild current bitmap membership from the visible table image. Used
+    /// after opening a checkpoint that may still carry stale keys from an
+    /// older engine.
+    fn repair_current_bitmap_membership(&mut self) -> Result<()> {
+        if self.bitmap.is_empty() {
+            return Ok(());
+        }
+        for bitmap in self.bitmap.values_mut() {
+            *bitmap = BitmapIndex::new();
+        }
+        for row in self.visible_rows(Snapshot::unbounded())? {
+            self.index_bitmap_row(&row);
+        }
+        // TTL-expired rows stay indexed; expiry is applied at query time.
+        for row in self
+            .memtable
+            .visible_versions_at(Snapshot::unbounded())
+            .into_iter()
+            .chain(self.mutable_run.visible_versions_at(Snapshot::unbounded()))
+        {
+            if !row.deleted && self.row_expired_at(&row, unix_nanos_now()) {
+                self.index_bitmap_row(&row);
+            }
+        }
+        Ok(())
     }
 
     fn index_bitmap_row(&mut self, row: &Row) {
@@ -6297,14 +6330,13 @@ impl Table {
             return;
         }
 
-        let old_keys = self.tokenized_for_indexes(old);
-        let new_keys = self.tokenized_for_indexes(new);
-        crate::index::maintain_bitmap_secondary_on_replace(
-            &self.schema,
-            &mut self.bitmap,
-            &old_keys,
-            &new_keys,
-        );
+        for bitmap in self.bitmap.values_mut() {
+            bitmap.remove_row_id(old.row_id);
+            if new.row_id != old.row_id {
+                bitmap.remove_row_id(new.row_id);
+            }
+        }
+        self.index_bitmap_row(new);
         self.index_row_non_bitmap(new);
     }
 
@@ -6436,6 +6468,15 @@ impl Table {
         for r in rows {
             self.allocator.advance_to(r.row_id)?;
             if !losers.contains(&r.row_id) {
+                if let Some(pk_col) = self.schema.primary_key() {
+                    if let Some(pk_val) = r.columns.get(&pk_col.id) {
+                        let key = self.index_lookup_key(pk_col.id, pk_val);
+                        if let Some(old) = self.recent_delete_preimages.remove(&key) {
+                            self.maintain_indexes_on_pk_replace(&old, r);
+                            continue;
+                        }
+                    }
+                }
                 self.index_replaced_or_new_row_skipping(r, skip_run);
             }
         }
@@ -6519,6 +6560,7 @@ impl Table {
             }
         }
         self.repair_replayed_bitmap_rows(&replayed_puts);
+        self.repair_current_bitmap_membership()?;
         // Reservoir stays lazy — see `ensure_reservoir_complete` — rather than
         // eagerly materializing every row on every WAL-replay batch.
         self.reservoir_complete = false;
@@ -13353,10 +13395,14 @@ impl Table {
     fn overlay_rid_set(&self, snapshot: Snapshot) -> HashSet<u64> {
         let mut s = HashSet::new();
         for row in self.memtable.visible_versions_at(snapshot) {
-            s.insert(row.row_id.0);
+            if !self.run_has_newer_version(&row, snapshot) {
+                s.insert(row.row_id.0);
+            }
         }
         for row in self.mutable_run.visible_versions_at(snapshot) {
-            s.insert(row.row_id.0);
+            if !self.run_has_newer_version(&row, snapshot) {
+                s.insert(row.row_id.0);
+            }
         }
         s
     }
@@ -13395,7 +13441,7 @@ impl Table {
                 .or_insert(r);
         }
         for row in newest.values() {
-            if !row.deleted {
+            if !row.deleted && !self.run_has_newer_version(row, snapshot) {
                 if let Some(Value::Int64(v)) = row.columns.get(&column_id) {
                     if *v >= lo
                         && *v <= hi
@@ -13441,7 +13487,7 @@ impl Table {
                 .or_insert(r);
         }
         for row in newest.values() {
-            if !row.deleted {
+            if !row.deleted && !self.run_has_newer_version(row, snapshot) {
                 if let Some(Value::Float64(v)) = row.columns.get(&column_id) {
                     let ok_lo = if lo_inclusive { *v >= lo } else { *v > lo };
                     let ok_hi = if hi_inclusive { *v <= hi } else { *v < hi };
@@ -13549,7 +13595,10 @@ impl Table {
             }
             let is_null = !row.columns.contains_key(&column_id)
                 || matches!(row.columns.get(&column_id), Some(Value::Null) | None);
-            if is_null == want_nulls && !self.row_expired_at(row, self.range_query_time_nanos()) {
+            if is_null == want_nulls
+                && !self.row_expired_at(row, self.range_query_time_nanos())
+                && !self.run_has_newer_version(row, snapshot)
+            {
                 s.insert(row.row_id.0);
             }
         }

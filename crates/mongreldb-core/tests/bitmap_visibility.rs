@@ -597,3 +597,177 @@ fn rls_cache_does_not_reuse_current_rows_for_same_epoch_older_hlc() {
         "same-epoch older HLC reused the current RLS allowed set: {historical_allowed:?}"
     );
 }
+
+#[test]
+fn reinsert_same_bitmap_value_after_delete_and_rebuild_is_discoverable() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(dir.path(), clustered_status_schema(), 1).unwrap();
+    let row_id = table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Bytes(b"same".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    table.delete(row_id).unwrap();
+    table.commit().unwrap();
+    table.rebuild_indexes().unwrap();
+    table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Bytes(b"same".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+
+    let rows = table.query(&bitmap_eq(b"same")).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(table.count(), 1);
+}
+
+#[test]
+fn spilled_replace_among_many_rows_returns_new_image() {
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.create_table("docs", clustered_status_schema()).unwrap();
+    db.transaction(|txn| {
+        for id in 1..=30 {
+            txn.put(
+                "docs",
+                vec![
+                    (1, Value::Int64(id)),
+                    (2, Value::Bytes(format!("old-{id}").into_bytes())),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    db.set_spill_threshold(1);
+    db.transaction(|txn| {
+        txn.put(
+            "docs",
+            vec![(1, Value::Int64(1)), (2, Value::Bytes(b"new-1".to_vec()))],
+        )?;
+        for id in 31..=55 {
+            txn.put(
+                "docs",
+                vec![
+                    (1, Value::Int64(id)),
+                    (2, Value::Bytes(format!("fresh-{id}").into_bytes())),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let rows = db
+        .query_for_current_principal("docs", &bitmap_eq(b"new-1"), None)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].columns.get(&2),
+        Some(&Value::Bytes(b"new-1".to_vec()))
+    );
+}
+
+#[test]
+fn range_after_spilled_replace_matches_new_image() {
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    let mut schema = clustered_status_schema();
+    schema.columns[1].ty = TypeId::Int64;
+    schema.indexes.clear();
+    db.create_table("docs", schema).unwrap();
+    db.transaction(|txn| {
+        txn.put("docs", vec![(1, Value::Int64(1)), (2, Value::Int64(10))])?;
+        Ok(())
+    })
+    .unwrap();
+    db.set_spill_threshold(1);
+    db.transaction(|txn| {
+        txn.put("docs", vec![(1, Value::Int64(1)), (2, Value::Int64(100))])?;
+        Ok(())
+    })
+    .unwrap();
+
+    let old = db
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(Condition::Range {
+                column_id: 2,
+                lo: 5,
+                hi: 15,
+            }),
+            None,
+        )
+        .unwrap();
+    assert!(old.is_empty());
+    let new = db
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(Condition::Range {
+                column_id: 2,
+                lo: 90,
+                hi: 110,
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(new.len(), 1);
+    assert_eq!(new[0].columns.get(&2), Some(&Value::Int64(100)));
+}
+
+#[test]
+fn spilled_reinsert_then_replace_drops_previous_bitmap_key() {
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.create_table("docs", clustered_status_schema()).unwrap();
+    db.transaction(|txn| {
+        txn.put(
+            "docs",
+            vec![(1, Value::Int64(1)), (2, Value::Bytes(b"a".to_vec()))],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let row_id = db
+        .table("docs")
+        .unwrap()
+        .lock()
+        .lookup_pk(&Value::Int64(1).encode_key())
+        .unwrap();
+    db.transaction(|txn| {
+        txn.delete("docs", row_id)?;
+        Ok(())
+    })
+    .unwrap();
+    db.set_spill_threshold(1);
+    db.transaction(|txn| {
+        txn.put(
+            "docs",
+            vec![(1, Value::Int64(1)), (2, Value::Bytes(b"b".to_vec()))],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.transaction(|txn| {
+        txn.put(
+            "docs",
+            vec![(1, Value::Int64(1)), (2, Value::Bytes(b"c".to_vec()))],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    assert!(db
+        .query_for_current_principal("docs", &bitmap_eq(b"b"), None)
+        .unwrap()
+        .is_empty());
+    let rows = db
+        .query_for_current_principal("docs", &bitmap_eq(b"c"), None)
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].columns.get(&2), Some(&Value::Bytes(b"c".to_vec())));
+}

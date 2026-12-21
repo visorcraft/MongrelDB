@@ -95,8 +95,11 @@ pub fn apply_bitmap_secondary_delta(
                 if old_row_id != new_row_id {
                     b.remove(key, old_row_id);
                     b.insert(key.clone(), new_row_id);
+                } else {
+                    // A rebuild after delete drops the tombstoned membership.
+                    // Same-key clustered reinsert must restore it.
+                    b.insert(key.clone(), new_row_id);
                 }
-                // same row id + same key: no secondary work
             }
             BitmapIndexDelta::Move {
                 column_id,

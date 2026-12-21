@@ -4135,10 +4135,14 @@ impl RunReader {
             Some(Value::Int64(x)) => x as u64,
             _ => 0,
         });
-        let committed_epoch = Epoch(match native_at(self, SYS_EPOCH)? {
-            Some(Value::Int64(x)) => x as u64,
-            _ => 0,
-        });
+        let committed_epoch = if let Some(epoch) = self.epoch_override {
+            epoch
+        } else {
+            Epoch(match native_at(self, SYS_EPOCH)? {
+                Some(Value::Int64(x)) => x as u64,
+                _ => 0,
+            })
+        };
         let deleted = matches!(native_at(self, SYS_DELETED)?, Some(Value::Bool(true)));
         let commit_ts = if self.has_column(SYS_COMMIT_TS) {
             decode_commit_ts_value(native_at(self, SYS_COMMIT_TS)?.as_ref())
