@@ -4385,28 +4385,28 @@ impl Table {
         //    was loaded — a full rebuild already folded the memtable, which
         //    already contains these rows. Re-inserting would double Sparse
         //    scores and duplicate ANN nodes.
-        for (epoch, group) in replayed_puts {
-            let (losers, winner_pks) = db.partition_pk_winners(&group);
+        for (epoch, group) in &replayed_puts {
+            let (losers, winner_pks) = db.partition_pk_winners(group);
             for (key, &row_id) in &winner_pks {
                 if let Some(old_rid) = db.hot.get(key) {
                     if old_rid != row_id {
-                        db.tombstone_row(old_rid, epoch, None, false);
+                        db.tombstone_row(old_rid, *epoch, None, false);
                     }
                 }
             }
             for &loser_rid in &losers {
-                db.tombstone_row(loser_rid, epoch, None, false);
+                db.tombstone_row(loser_rid, *epoch, None, false);
             }
             for (key, row_id) in winner_pks {
                 db.insert_hot_pk(key, row_id);
             }
             if db.schema.primary_key().is_none() {
-                for r in &group {
+                for r in group {
                     db.hot.insert(r.row_id.0.to_be_bytes().to_vec(), r.row_id);
                 }
             }
             if checkpoint_valid {
-                for r in &group {
+                for r in group {
                     if !losers.contains(&r.row_id) {
                         db.index_replaced_or_new_row(r);
                     }
@@ -4418,6 +4418,9 @@ impl Table {
         // newer upsert for the same PK is not accidentally erased.
         for (rid, epoch) in &replayed_deletes {
             db.remove_hot_for_row(*rid, *epoch);
+        }
+        if checkpoint_valid {
+            db.repair_replayed_bitmap_rows(&replayed_puts);
         }
 
         if recovered_manifest_dirty {
@@ -6194,6 +6197,42 @@ impl Table {
     /// has a live or TTL-expired version. Spilled-run publication and WAL
     /// recovery used to call `index_row` directly, which left the old key in
     /// place for same-row-id replacements.
+    /// After WAL replay, bitmap keys must match the final visible row. Indexing
+    /// each replayed version against the already-final memtable can leave an
+    /// intermediate key behind.
+    fn repair_replayed_bitmap_rows(&mut self, replayed_puts: &BTreeMap<Epoch, Vec<Row>>) {
+        let mut row_ids = Vec::new();
+        for rows in replayed_puts.values() {
+            for row in rows {
+                if !row_ids.contains(&row.row_id) {
+                    row_ids.push(row.row_id);
+                }
+            }
+        }
+        for row_id in row_ids {
+            for bitmap in self.bitmap.values_mut() {
+                bitmap.remove_row_id(row_id);
+            }
+            if let Some(row) = self.get(row_id, self.snapshot()) {
+                self.index_bitmap_row(&row);
+            }
+        }
+    }
+
+    fn index_bitmap_row(&mut self, row: &Row) {
+        for idef in &self.schema.indexes {
+            if idef.kind != crate::schema::IndexKind::Bitmap {
+                continue;
+            }
+            if let Some(key) = crate::index::maintain::bitmap_key_for_column(row, idef.column_id) {
+                let lookup = self.index_lookup_key_bytes(idef.column_id, &key);
+                if let Some(bitmap) = self.bitmap.get_mut(&idef.column_id) {
+                    bitmap.insert(lookup, row.row_id);
+                }
+            }
+        }
+    }
+
     fn index_replaced_or_new_row(&mut self, row: &Row) {
         self.index_replaced_or_new_row_skipping(row, None);
     }
@@ -6708,7 +6747,9 @@ impl Table {
         // `HotFallbackReason::Tombstone` (and so a pinned-snapshot lookup
         // records `HistoricalSnapshot` on the HOT-hit branch instead of
         // degrading to `MissingMapping` on the HOT-miss branch).
-        let preimage = self.get(row_id, self.snapshot());
+        let preimage = self
+            .inspect_row_at(row_id, Snapshot::unbounded())
+            .filter(|row| !row.deleted);
         if let Some(row) = preimage {
             if let Some(pk_col) = self.schema.primary_key() {
                 if let Some(pk_val) = row.columns.get(&pk_col.id) {

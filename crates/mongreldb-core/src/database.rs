@@ -6195,8 +6195,16 @@ impl Database {
             table.data_generation(),
             security_version,
             principal_key,
-            table_snapshot.epoch.0,
-            table_snapshot.commit_ts,
+            if table_snapshot.epoch == table.current_epoch() {
+                0
+            } else {
+                table_snapshot.epoch.0
+            },
+            if table_snapshot.epoch == table.current_epoch() {
+                mongreldb_types::hlc::HlcTimestamp::ZERO
+            } else {
+                table_snapshot.commit_ts
+            },
         );
         if let Some(allowed) = self.rls_cache.lock().get(&cache_key) {
             crate::trace::QueryTrace::record(|trace| {

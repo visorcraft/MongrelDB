@@ -124,6 +124,14 @@ impl BitmapIndex {
         removed
     }
 
+    /// Drop `row_id` from every key. Used to repair replayed replacements
+    /// whose intermediate bitmap keys are no longer the visible value.
+    pub fn remove_row_id(&mut self, row_id: RowId) {
+        for key in self.keys() {
+            self.remove(&key, row_id);
+        }
+    }
+
     /// True if any layer currently associates `value` with `row_id`.
     #[cfg(test)]
     pub fn contains(&self, value: &[u8], row_id: RowId) -> bool {
