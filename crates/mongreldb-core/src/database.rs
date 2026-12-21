@@ -6708,6 +6708,32 @@ impl Database {
         self.query_for_current_principal_controlled(table_name, query, projection, &control)
     }
 
+    /// Execute a native conjunctive read pinned to an explicit [`Snapshot`]
+    /// with the database principal's row policy, column grants, and masks applied.
+    pub fn query_for_current_principal_at_snapshot(
+        &self,
+        table_name: &str,
+        query: &crate::query::Query,
+        projection: Option<&[u16]>,
+        snapshot: Snapshot,
+    ) -> Result<Vec<crate::memtable::Row>> {
+        let control = crate::ExecutionControl::new(None);
+        let catalog_bound = self
+            .principal
+            .read()
+            .as_ref()
+            .is_some_and(|principal| principal.user_id != 0);
+        self.query_for_principal_controlled(
+            table_name,
+            query,
+            projection,
+            None,
+            catalog_bound,
+            &control,
+            Some(snapshot),
+        )
+    }
+
     /// Execute a secured native read with cooperative cancellation across
     /// authorization, candidate generation, materialization, masking, and
     /// projection.
@@ -6730,6 +6756,7 @@ impl Database {
             None,
             catalog_bound,
             control,
+            None,
         )
     }
 
@@ -6752,9 +6779,11 @@ impl Database {
             principal,
             catalog_bound,
             control,
+            None,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn query_for_principal_controlled(
         &self,
         table_name: &str,
@@ -6763,6 +6792,7 @@ impl Database {
         principal: Option<&crate::auth::Principal>,
         catalog_bound: bool,
         control: &crate::ExecutionControl,
+        snapshot_override: Option<Snapshot>,
     ) -> Result<Vec<crate::memtable::Row>> {
         control.checkpoint()?;
         let context = crate::query::AiExecutionContext::with_control(
@@ -6777,7 +6807,7 @@ impl Database {
             catalog_bound,
             None,
             Some(&context),
-            None,
+            snapshot_override,
             |table, snapshot, allowed, principal| {
                 control.checkpoint()?;
                 let allowed_columns = self.select_column_ids_for(table_name, principal)?;
@@ -7022,6 +7052,26 @@ impl Database {
         self.search_for_principal_with_context(table_name, request, principal.as_ref(), None)
     }
 
+    /// Run a hybrid scored search pinned to an explicit [`Snapshot`] over only
+    /// rows authorized for this database handle.
+    pub fn search_for_current_principal_at_snapshot(
+        &self,
+        table_name: &str,
+        request: &crate::query::SearchRequest,
+        snapshot: Snapshot,
+    ) -> Result<Vec<crate::query::SearchHit>> {
+        let principal = self.principal_snapshot();
+        self.search_for_principal_with_context_inner(
+            table_name,
+            request,
+            principal.as_ref(),
+            None,
+            false,
+            Some(snapshot),
+        )
+        .map(|(hits, _)| hits)
+    }
+
     /// Run a hybrid scored search for the current principal and return the
     /// exact table [`Schema`] observed on the same authorized read generation.
     #[doc(hidden)]
@@ -7037,6 +7087,7 @@ impl Database {
             principal.as_ref(),
             None,
             true,
+            None,
         )
         .map(|(hits, schema)| (hits, schema.expect("schema requested")))
     }
@@ -7053,8 +7104,10 @@ impl Database {
         principal: Option<&crate::auth::Principal>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::SearchHit>> {
-        self.search_for_principal_with_context_inner(table_name, request, principal, context, false)
-            .map(|(hits, _)| hits)
+        self.search_for_principal_with_context_inner(
+            table_name, request, principal, context, false, None,
+        )
+        .map(|(hits, _)| hits)
     }
 
     fn search_for_principal_with_context_inner(
@@ -7064,6 +7117,7 @@ impl Database {
         principal: Option<&crate::auth::Principal>,
         context: Option<&crate::query::AiExecutionContext>,
         include_schema: bool,
+        snapshot_override: Option<Snapshot>,
     ) -> Result<(Vec<crate::query::SearchHit>, Option<Schema>)> {
         let mut columns = crate::query::condition_columns(&request.must);
         for named in &request.retrievers {
@@ -7091,7 +7145,7 @@ impl Database {
                 permissions: Vec::new(),
             }),
             context,
-            None,
+            snapshot_override,
             |table, snapshot, authorization, principal| {
                 let mut hits = table.search_at_with_candidate_authorization_on_generation(
                     request,
@@ -10446,6 +10500,7 @@ impl Database {
                     principal,
                     false,
                     query_control,
+                    None,
                 )?;
                 if let Some(limit) = limit {
                     rows.truncate(*limit);
@@ -14132,14 +14187,18 @@ impl Database {
                 epoch.0, current.0
             )));
         }
-        let earliest = self.earliest_retained_epoch();
-        if epoch < earliest {
-            return Err(MongrelError::InvalidArgument(format!(
-                "epoch {} is no longer retained; earliest available epoch is {}",
-                epoch.0, earliest.0
-            )));
-        }
-        let guard = self.snapshots.register_owned(epoch);
+        let guard = if let Some(guard) = self.snapshots.try_register_if_pinned(epoch) {
+            guard
+        } else {
+            let earliest = self.earliest_retained_epoch();
+            if epoch < earliest {
+                return Err(MongrelError::InvalidArgument(format!(
+                    "epoch {} is no longer retained; earliest available epoch is {}",
+                    epoch.0, earliest.0
+                )));
+            }
+            self.snapshots.register_owned(epoch)
+        };
         let snap = match self.commit_ts_for_epoch(epoch) {
             Some(commit_ts) => Snapshot::at_hlc(epoch, commit_ts),
             None => Snapshot::at(epoch),

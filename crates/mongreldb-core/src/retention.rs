@@ -202,6 +202,18 @@ impl SnapshotRegistry {
             epoch,
         }
     }
+
+    /// Atomically re-register an `OwnedSnapshotGuard` for `epoch` iff `epoch`
+    /// is already held by at least one live reader pin, preventing TOCTOU races.
+    pub fn try_register_if_pinned(self: &Arc<Self>, epoch: Epoch) -> Option<OwnedSnapshotGuard> {
+        let mut live = self.live.lock();
+        let count = live.get_mut(&epoch.0)?;
+        *count += 1;
+        Some(OwnedSnapshotGuard {
+            registry: Arc::clone(self),
+            epoch,
+        })
+    }
 }
 
 /// The version-retention pin sources of spec §10.3 (S1C-004). A version may be
