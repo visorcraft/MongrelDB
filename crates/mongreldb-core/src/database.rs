@@ -6169,6 +6169,7 @@ impl Database {
             .allowed_row_ids)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn allowed_row_ids_locked(
         &self,
         table_name: &str,
@@ -6177,6 +6178,7 @@ impl Database {
         security_state: (&crate::security::SecurityCatalog, u64),
         principal: Option<&crate::auth::Principal>,
         context: Option<&crate::query::AiExecutionContext>,
+        historical: bool,
     ) -> Result<Option<Arc<HashSet<RowId>>>> {
         let (security, security_version) = security_state;
         if !security.rls_enabled(table_name) {
@@ -6195,15 +6197,15 @@ impl Database {
             table.data_generation(),
             security_version,
             principal_key,
-            if table_snapshot.epoch == table.current_epoch() {
-                0
-            } else {
+            if historical {
                 table_snapshot.epoch.0
-            },
-            if table_snapshot.epoch == table.current_epoch() {
-                mongreldb_types::hlc::HlcTimestamp::ZERO
             } else {
+                0
+            },
+            if historical {
                 table_snapshot.commit_ts
+            } else {
+                mongreldb_types::hlc::HlcTimestamp::ZERO
             },
         );
         if let Some(allowed) = self.rls_cache.lock().get(&cache_key) {
@@ -6399,6 +6401,7 @@ impl Database {
                     (&security, security_version),
                     effective_principal.as_ref(),
                     context,
+                    snapshot_override.is_some(),
                 )?;
                 let stamp = AuthorizedReadStamp {
                     table_id: table.table_id(),
@@ -7408,6 +7411,7 @@ impl Database {
                 (&security, security_version),
                 effective_principal.as_ref(),
                 None,
+                false,
             )?;
             (
                 table_snapshot,

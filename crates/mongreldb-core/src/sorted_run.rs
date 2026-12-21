@@ -3608,6 +3608,44 @@ impl RunReader {
     /// under HLC authority (REM-001). Visibility has already been applied by
     /// [`Snapshot::observes_row`] during the page-pruned search; the returned
     /// `stamp` is only meant for recency selection.
+    /// Visit every stored version of `row_id`, including tombstones.
+    pub(crate) fn visit_versions(
+        &mut self,
+        row_id: RowId,
+        mut visit: impl FnMut(Row) -> Result<()>,
+    ) -> Result<()> {
+        let n = self.row_count();
+        if n == 0 {
+            return Ok(());
+        }
+        let target = row_id.0 as i64;
+        let ch = self.find_header(SYS_ROW_ID)?;
+        let candidate_pages: Vec<usize> = ch
+            .page_stats
+            .iter()
+            .enumerate()
+            .filter_map(|(seq, s)| {
+                (s.first_row_id <= row_id.0 && row_id.0 <= s.last_row_id).then_some(seq)
+            })
+            .collect();
+        let ty = self.resolve_type(SYS_ROW_ID);
+        for seq in candidate_pages {
+            let page_rows = self.find_header(SYS_ROW_ID)?.page_stats[seq].row_count as usize;
+            let row_id_col =
+                self.decode_page_native_cached(ty.clone(), SYS_ROW_ID, seq, page_rows)?;
+            let row_ids = match row_id_col.as_ref() {
+                columnar::NativeColumn::Int64 { data, .. } => data,
+                _ => return Err(MongrelError::InvalidArgument("sys row_id not int64".into())),
+            };
+            for (local, &rid) in row_ids.iter().enumerate() {
+                if rid == target {
+                    visit(self.materialize_in_page(seq, local)?)?;
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) fn get_version_stamp_at(
         &mut self,
         row_id: RowId,

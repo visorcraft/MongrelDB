@@ -107,6 +107,23 @@ impl MutableRun {
     /// Newest version of `row_id` visible under `snapshot` (including
     /// tombstones), using HLC authority when stamps are present (P0.5-T3).
     /// Seeks to `row_id`'s versions via the PMA's gappy binary search.
+    /// Visit every stored version of `row_id`, including tombstones.
+    pub(crate) fn visit_versions(&self, row_id: RowId, mut visit: impl FnMut(Row)) {
+        for pma in self
+            .frozen
+            .iter()
+            .map(|segment| &segment.pma)
+            .chain(std::iter::once(&self.active.pma))
+        {
+            for ((rid, _epoch), row) in pma.iter_from(&(row_id, Epoch::ZERO)) {
+                if *rid != row_id {
+                    break;
+                }
+                visit(row.clone());
+            }
+        }
+    }
+
     pub fn get_version_at(&self, row_id: RowId, snapshot: Snapshot) -> Option<(Epoch, Row)> {
         let mut best: Option<Row> = None;
         for pma in self

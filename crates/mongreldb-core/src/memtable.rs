@@ -481,6 +481,18 @@ impl Memtable {
     /// Seeks each segment's composite-key range for `row_id` so dual-model
     /// mixes (stamped + unstamped) and HLC/epoch order inversions stay correct
     /// without materializing every version in the memtable.
+    /// Visit every stored version of `row_id`, including tombstones.
+    pub(crate) fn visit_versions(&self, row_id: RowId, mut visit: impl FnMut(Row)) {
+        for segment in self
+            .frozen
+            .iter()
+            .map(|segment| &segment.tree)
+            .chain(std::iter::once(&self.active.tree))
+        {
+            segment.visit_versions(row_id, &mut visit);
+        }
+    }
+
     pub fn get_version_at(
         &self,
         row_id: RowId,

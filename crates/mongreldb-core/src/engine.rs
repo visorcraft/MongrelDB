@@ -261,16 +261,6 @@ impl<'a> SearchReadContext<'a> {
             (Some(value), None) | (None, Some(value)) => Some(value),
             (None, None) => None,
         };
-        if let Some((_, row)) = overlay {
-            if !row.deleted && !self.table.row_expired_at(&row, self.query_time_nanos) {
-                self.resolved
-                    .insert(row_id, ResolvedCandidate::Overlay(row));
-                return Ok(true);
-            }
-            self.resolved.insert(row_id, ResolvedCandidate::Absent);
-            return Ok(false);
-        }
-
         let mut best: Option<(crate::sorted_run::ResolvedRunVersion, usize)> = None;
         for run_idx in 0..self.table.run_refs.len() {
             let run_id = self.table.run_refs[run_idx].run_id;
@@ -290,6 +280,25 @@ impl<'a> SearchReadContext<'a> {
                 {
                     best = Some((version, run_idx));
                 }
+            }
+        }
+        if let Some((_, row)) = overlay.as_ref() {
+            let overlay_newer = best.as_ref().is_none_or(|(version, _)| {
+                Snapshot::version_is_newer(
+                    row.committed_epoch,
+                    row.commit_ts,
+                    version.stamp.epoch,
+                    version.stamp.commit_ts,
+                )
+            });
+            if overlay_newer {
+                if !row.deleted && !self.table.row_expired_at(row, self.query_time_nanos) {
+                    self.resolved
+                        .insert(row_id, ResolvedCandidate::Overlay(row.clone()));
+                    return Ok(true);
+                }
+                self.resolved.insert(row_id, ResolvedCandidate::Absent);
+                return Ok(false);
             }
         }
         let Some((version, run_idx)) = best else {
@@ -5206,8 +5215,9 @@ impl Table {
                 }
             }
             if let Some(key) = crate::index::maintain::bitmap_key_for_column(row, idef.column_id) {
+                let lookup = self.index_lookup_key_bytes(idef.column_id, &key);
                 if let Some(b) = self.bitmap.get_mut(&idef.column_id) {
-                    b.insert(key, row.row_id);
+                    b.insert(lookup, row.row_id);
                 }
             }
         }
@@ -6030,7 +6040,9 @@ impl Table {
         let probe = match pk_id {
             Some(pid) => {
                 check_existing_pk
-                    && !(self.hot.is_empty() && rows_pk_strictly_increasing(&rows, pid))
+                    && !(self.hot.is_empty()
+                        && !self.schema.clustered
+                        && rows_pk_strictly_increasing(&rows, pid))
             }
             None => false,
         };
@@ -6085,6 +6097,9 @@ impl Table {
                                         .filter(|old| !old.deleted);
                                     in_place_replace = replaced_image.is_some();
                                 }
+                            } else if self.schema.clustered {
+                                replaced_image = self.previous_live_image(&r, None);
+                                in_place_replace = replaced_image.is_some();
                             }
                         }
                         if maintain_pk_by_row {
@@ -6169,6 +6184,9 @@ impl Table {
                                     .filter(|old| !old.deleted);
                                 in_place_replace = replaced_image.is_some();
                             }
+                        } else if self.schema.clustered {
+                            replaced_image = self.previous_live_image(&row, None);
+                            in_place_replace = replaced_image.is_some();
                         }
                     }
                     if maintain_pk_by_row {
@@ -6201,28 +6219,44 @@ impl Table {
     /// each replayed version against the already-final memtable can leave an
     /// intermediate key behind.
     fn repair_replayed_bitmap_rows(&mut self, replayed_puts: &BTreeMap<Epoch, Vec<Row>>) {
-        let mut row_ids = Vec::new();
+        if self.bitmap.is_empty() {
+            return;
+        }
+        let mut row_ids = HashSet::new();
         for rows in replayed_puts.values() {
             for row in rows {
-                if !row_ids.contains(&row.row_id) {
-                    row_ids.push(row.row_id);
-                }
+                row_ids.insert(row.row_id);
             }
         }
         for row_id in row_ids {
             for bitmap in self.bitmap.values_mut() {
                 bitmap.remove_row_id(row_id);
             }
-            if let Some(row) = self.get(row_id, self.snapshot()) {
+            if let Some(row) = self
+                .inspect_row_at(row_id, Snapshot::unbounded())
+                .filter(|row| !row.deleted)
+            {
                 self.index_bitmap_row(&row);
             }
         }
     }
 
     fn index_bitmap_row(&mut self, row: &Row) {
+        let columns_map: HashMap<u16, &Value> = row.columns.iter().map(|(k, v)| (*k, v)).collect();
+        let name_to_id: HashMap<&str, u16> = self
+            .schema
+            .columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.id))
+            .collect();
         for idef in &self.schema.indexes {
             if idef.kind != crate::schema::IndexKind::Bitmap {
                 continue;
+            }
+            if let Some(pred) = &idef.predicate {
+                if !eval_partial_predicate(pred, &columns_map, &name_to_id) {
+                    continue;
+                }
             }
             if let Some(key) = crate::index::maintain::bitmap_key_for_column(row, idef.column_id) {
                 let lookup = self.index_lookup_key_bytes(idef.column_id, &key);
@@ -6263,11 +6297,13 @@ impl Table {
             return;
         }
 
+        let old_keys = self.tokenized_for_indexes(old);
+        let new_keys = self.tokenized_for_indexes(new);
         crate::index::maintain_bitmap_secondary_on_replace(
             &self.schema,
             &mut self.bitmap,
-            old,
-            new,
+            &old_keys,
+            &new_keys,
         );
         self.index_row_non_bitmap(new);
     }
@@ -6421,6 +6457,7 @@ impl Table {
     /// touch `live_count` (caller recomputes it from visible rows) and does
     /// NOT append to the WAL.
     pub(crate) fn recover_apply(&mut self, ops: Vec<crate::database::RecoveryOp>) -> Result<()> {
+        let mut replayed_puts: BTreeMap<Epoch, Vec<Row>> = BTreeMap::new();
         for op in ops {
             match op {
                 crate::database::RecoveryOp::Put(group) => {
@@ -6471,6 +6508,7 @@ impl Table {
                             self.memtable.upsert(r.clone());
                         }
                     }
+                    replayed_puts.entry(epoch).or_default().extend(group);
                 }
                 crate::database::RecoveryOp::Delete { row_ids, epoch } => {
                     for rid in row_ids {
@@ -6480,6 +6518,7 @@ impl Table {
                 }
             }
         }
+        self.repair_replayed_bitmap_rows(&replayed_puts);
         // Reservoir stays lazy — see `ensure_reservoir_complete` — rather than
         // eagerly materializing every row on every WAL-replay batch.
         self.reservoir_complete = false;
@@ -6775,8 +6814,9 @@ impl Table {
                 continue;
             }
             if let Some(key) = crate::index::maintain::bitmap_key_for_column(row, idef.column_id) {
+                let lookup = self.index_lookup_key_bytes(idef.column_id, &key);
                 if let Some(b) = self.bitmap.get_mut(&idef.column_id) {
-                    b.remove(&key, row.row_id);
+                    b.remove(&lookup, row.row_id);
                 }
             }
         }
@@ -7521,6 +7561,12 @@ impl Table {
             .iter()
             .any(|idx| idx.predicate.is_some());
         if any_predicate {
+            let effective = if self.column_keys.is_empty() {
+                None
+            } else {
+                Some(self.tokenized_for_indexes(row))
+            };
+            let source = effective.as_ref().unwrap_or(row);
             let columns_map: HashMap<u16, &Value> =
                 row.columns.iter().map(|(k, v)| (*k, v)).collect();
             let name_to_id: HashMap<&str, u16> = self
@@ -7539,7 +7585,7 @@ impl Table {
                 index_into_single(
                     idx,
                     &self.schema,
-                    row,
+                    source,
                     &mut self.hot,
                     &mut self.bitmap,
                     &mut self.ann,
@@ -7547,6 +7593,16 @@ impl Table {
                     &mut self.sparse,
                     &mut self.minhash,
                 );
+            }
+            if let Some(pk_col) = self.schema.primary_key() {
+                if let Some(pk_val) = source.columns.get(&pk_col.id) {
+                    let key = if self.column_keys.is_empty() {
+                        pk_val.encode_key()
+                    } else {
+                        self.index_lookup_key(pk_col.id, pk_val)
+                    };
+                    self.hot.insert(key, source.row_id);
+                }
             }
             return;
         }
@@ -12265,18 +12321,12 @@ impl Table {
                             .map(crate::ExecutionControl::checkpoint)
                             .transpose()?;
                     }
-                    if let Some(r) = overlay.get(&rid) {
-                        if !r.deleted {
-                            rows.push(r.clone());
-                        }
-                        continue;
-                    }
-                    if let Some((_, row)) =
-                        reader.get_version_columns_at(RowId(rid), snapshot, run_cols)?
-                    {
-                        if !row.deleted {
-                            rows.push(row);
-                        }
+                    let overlay_row = overlay.get(&rid).cloned();
+                    let run_row = reader
+                        .get_version_columns_at(RowId(rid), snapshot, run_cols)?
+                        .map(|(_, row)| row);
+                    if let Some(row) = Self::newest_visible_image(overlay_row, run_row) {
+                        rows.push(row);
                     }
                 }
                 rows.retain(|row| !self.row_expired_at(row, ttl_now));
@@ -12300,6 +12350,7 @@ impl Table {
             // not-found), recording the run positions to fetch in input order.
             enum Src {
                 Overlay,
+                OverlayAndRun,
                 Run,
             }
             let mut plan: Vec<(u64, Src)> = Vec::with_capacity(rids.len());
@@ -12310,16 +12361,22 @@ impl Table {
                         .map(crate::ExecutionControl::checkpoint)
                         .transpose()?;
                 }
+                let run_pos = vis_rids
+                    .binary_search(&(*rid as i64))
+                    .ok()
+                    .map(|i| positions[i]);
                 if overlay.contains_key(rid) {
-                    plan.push((*rid, Src::Overlay));
+                    if let Some(pos) = run_pos {
+                        plan.push((*rid, Src::OverlayAndRun));
+                        fetch.push(pos);
+                    } else {
+                        plan.push((*rid, Src::Overlay));
+                    }
                     continue;
                 }
-                match vis_rids.binary_search(&(*rid as i64)) {
-                    Ok(i) => {
-                        plan.push((*rid, Src::Run));
-                        fetch.push(positions[i]);
-                    }
-                    Err(_) => { /* not found — omitted from output */ }
+                if let Some(pos) = run_pos {
+                    plan.push((*rid, Src::Run));
+                    fetch.push(pos);
                 }
             }
             let fetched = reader.materialize_batch_columns(&fetch, run_cols)?;
@@ -12332,17 +12389,23 @@ impl Table {
                 }
                 match src {
                     Src::Overlay => {
-                        if let Some(r) = overlay.get(rid) {
-                            if !r.deleted {
-                                rows.push(r.clone());
-                            }
+                        if let Some(row) =
+                            Self::newest_visible_image(overlay.get(rid).cloned(), None)
+                        {
+                            rows.push(row);
+                        }
+                    }
+                    Src::OverlayAndRun => {
+                        if let Some(row) = Self::newest_visible_image(
+                            overlay.get(rid).cloned(),
+                            fetched_iter.next(),
+                        ) {
+                            rows.push(row);
                         }
                     }
                     Src::Run => {
-                        if let Some(row) = fetched_iter.next() {
-                            if !row.deleted {
-                                rows.push(row);
-                            }
+                        if let Some(row) = Self::newest_visible_image(None, fetched_iter.next()) {
+                            rows.push(row);
                         }
                     }
                 }
@@ -12369,12 +12432,6 @@ impl Table {
                     .map(crate::ExecutionControl::checkpoint)
                     .transpose()?;
             }
-            if let Some(r) = overlay.get(rid) {
-                if !r.deleted {
-                    rows.push(r.clone());
-                }
-                continue;
-            }
             // REM-001: keep the full VersionStamp so the cross-run fold uses HLC
             // authority when both candidates are stamped (the legacy
             // `(epoch, _)` tuple discarded `commit_ts` and let a higher-epoch
@@ -12393,10 +12450,10 @@ impl Table {
                     }
                 }
             }
-            if let Some((_, r)) = best {
-                if !r.deleted {
-                    rows.push(r);
-                }
+            if let Some(row) =
+                Self::newest_visible_image(overlay.get(rid).cloned(), best.map(|(_, row)| row))
+            {
+                rows.push(row);
             }
         }
         rows.retain(|row| !self.row_expired_at(row, ttl_now));
@@ -12492,6 +12549,10 @@ impl Table {
         };
         let join_set = b.union_keys_row_id_set(pk_values.iter().map(Vec::as_slice));
         if fk_conditions.is_empty() {
+            if self.had_deletes || !self.memtable.is_empty() || !self.mutable_run.is_empty() {
+                let rids = join_set.into_sorted_vec();
+                return Ok(self.rows_for_rids(&rids, snapshot)?.len() as u64);
+            }
             return Ok(join_set.len() as u64);
         }
         let mut sets: Vec<RowIdSet> = Vec::with_capacity(fk_conditions.len() + 1);
@@ -12499,7 +12560,8 @@ impl Table {
         for c in fk_conditions {
             sets.push(self.resolve_condition(c, snapshot)?);
         }
-        Ok(RowIdSet::intersect_many(sets).len() as u64)
+        let rids = RowIdSet::intersect_many(sets).into_sorted_vec();
+        Ok(self.rows_for_rids(&rids, snapshot)?.len() as u64)
     }
 
     /// Inspect the row at `rid` directly — without going through
@@ -12509,6 +12571,31 @@ impl Table {
     /// Newest live or TTL-expired image of `row` that is strictly older than
     /// `row` itself. Tombstones are skipped so a delete followed by reinsertion
     /// of the same row id can still drop the pre-delete bitmap key.
+    fn newest_visible_image(overlay: Option<Row>, run: Option<Row>) -> Option<Row> {
+        let chosen = match (overlay, run) {
+            (Some(overlay), Some(run)) => {
+                if Snapshot::version_is_newer(
+                    run.committed_epoch,
+                    run.commit_ts,
+                    overlay.committed_epoch,
+                    overlay.commit_ts,
+                ) {
+                    run
+                } else {
+                    overlay
+                }
+            }
+            (Some(overlay), None) => overlay,
+            (None, Some(run)) => run,
+            (None, None) => return None,
+        };
+        if chosen.deleted {
+            None
+        } else {
+            Some(chosen)
+        }
+    }
+
     fn previous_live_image(&self, row: &Row, skip_run: Option<u128>) -> Option<Row> {
         let mut best: Option<Row> = None;
         let mut consider = |candidate: Row| {
@@ -12533,18 +12620,12 @@ impl Table {
                 best = Some(candidate);
             }
         };
-        if let Some((_, candidate)) = self
-            .memtable
-            .get_version_at(row.row_id, Snapshot::unbounded())
-        {
+        self.memtable.visit_versions(row.row_id, |candidate| {
             consider(candidate);
-        }
-        if let Some((_, candidate)) = self
-            .mutable_run
-            .get_version_at(row.row_id, Snapshot::unbounded())
-        {
+        });
+        self.mutable_run.visit_versions(row.row_id, |candidate| {
             consider(candidate);
-        }
+        });
         for rr in &self.run_refs {
             if skip_run == Some(rr.run_id) {
                 continue;
@@ -12552,11 +12633,10 @@ impl Table {
             let Ok(mut reader) = self.open_reader(rr.run_id) else {
                 continue;
             };
-            if let Ok(Some((_, candidate))) =
-                reader.get_version_stamp_at(row.row_id, Snapshot::unbounded())
-            {
+            let _ = reader.visit_versions(row.row_id, |candidate| {
                 consider(candidate);
-            }
+                Ok(())
+            });
         }
         best
     }
@@ -14971,10 +15051,14 @@ impl Table {
         let overlay_rids: HashSet<u64> = {
             let mut s = HashSet::new();
             for row in self.memtable.visible_versions_at(snapshot) {
-                s.insert(row.row_id.0);
+                if !self.run_has_newer_version(&row, snapshot) {
+                    s.insert(row.row_id.0);
+                }
             }
             for row in self.mutable_run.visible_versions_at(snapshot) {
-                s.insert(row.row_id.0);
+                if !self.run_has_newer_version(&row, snapshot) {
+                    s.insert(row.row_id.0);
+                }
             }
             s
         };
@@ -15145,14 +15229,18 @@ impl Table {
             }
         }
 
-        // Overlay rids (memtable + mutable-run) shadow every run version.
+        // Overlay rids shadow a run version only when the overlay image is newest.
         let overlay_rids: HashSet<u64> = {
             let mut s = HashSet::new();
             for row in self.memtable.visible_versions_at(snapshot) {
-                s.insert(row.row_id.0);
+                if !self.run_has_newer_version(&row, snapshot) {
+                    s.insert(row.row_id.0);
+                }
             }
             for row in self.mutable_run.visible_versions_at(snapshot) {
-                s.insert(row.row_id.0);
+                if !self.run_has_newer_version(&row, snapshot) {
+                    s.insert(row.row_id.0);
+                }
             }
             s
         };
@@ -15293,6 +15381,25 @@ impl Table {
     /// without changing the result. With a Range/RangeF64 residual the survivor
     /// set is incomplete for overlay rows, so the caller passes `None` (full
     /// materialization) and the range is re-evaluated downstream.
+    fn run_has_newer_version(&self, row: &Row, snapshot: Snapshot) -> bool {
+        for rr in &self.run_refs {
+            let Ok(mut reader) = self.open_reader(rr.run_id) else {
+                continue;
+            };
+            if let Ok(Some((stamp, _))) = reader.get_version_stamp_at(row.row_id, snapshot) {
+                if Snapshot::version_is_newer(
+                    stamp.epoch,
+                    stamp.commit_ts,
+                    row.committed_epoch,
+                    row.commit_ts,
+                ) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     fn overlay_visible_rows(&self, snapshot: Snapshot, bound: Option<&RowIdSet>) -> Vec<Row> {
         let mut best: HashMap<u64, (Epoch, Row)> = HashMap::new();
         let mut fold = |row: Row| {
@@ -15318,7 +15425,13 @@ impl Table {
         }
         let mut out: Vec<Row> = best
             .into_values()
-            .filter_map(|(_, r)| if r.deleted { None } else { Some(r) })
+            .filter_map(|(_, r)| {
+                if r.deleted || self.run_has_newer_version(&r, snapshot) {
+                    None
+                } else {
+                    Some(r)
+                }
+            })
             .collect();
         out.sort_by_key(|r| r.row_id);
         out
