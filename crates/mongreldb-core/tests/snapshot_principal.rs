@@ -2,7 +2,9 @@ use mongreldb_core::query::{Fusion, NamedRetriever, Query, Retriever, SearchRequ
 use mongreldb_core::schema::{
     AnnOptions, ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema, TypeId,
 };
-use mongreldb_core::{Database, Value};
+use mongreldb_core::{
+    Database, Permission, PolicyCommand, Principal, RowPolicy, SecurityCatalog, SecurityExpr, Value,
+};
 
 #[test]
 fn snapshot_pinned_principal_query_and_search_isolate_concurrent_writes() {
@@ -110,4 +112,104 @@ fn snapshot_pinned_principal_query_and_search_isolate_concurrent_writes() {
     assert!(db
         .query_for_current_principal_at_snapshot("docs", &q, None, snap)
         .is_err());
+}
+
+#[test]
+fn snapshot_pinned_rls_query_does_not_reuse_current_allowed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.create_table(
+        "docs",
+        Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "owner".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![],
+            constraints: Default::default(),
+            colocation: vec![],
+            clustered: false,
+        },
+    )
+    .unwrap();
+
+    let mut insert = db.begin();
+    insert
+        .put(
+            "docs",
+            vec![(1, Value::Int64(1)), (2, Value::Bytes(b"alice".to_vec()))],
+        )
+        .unwrap();
+    insert.commit().unwrap();
+    let row_id = db.rows_for("docs", None).unwrap()[0].row_id;
+    let (snap, _guard) = db.snapshot_owned();
+    let mut delete = db.begin();
+    delete.delete("docs", row_id).unwrap();
+    delete.commit().unwrap();
+    db.set_security_catalog(SecurityCatalog {
+        rls_tables: vec!["docs".into()],
+        policies: vec![RowPolicy {
+            name: "owner_only".into(),
+            table: "docs".into(),
+            command: PolicyCommand::All,
+            subjects: vec!["public".into()],
+            permissive: true,
+            using: Some(SecurityExpr::ColumnEqCurrentUser { column: 2 }),
+            with_check: Some(SecurityExpr::ColumnEqCurrentUser { column: 2 }),
+        }],
+        masks: vec![],
+    })
+    .unwrap();
+
+    let alice = Principal {
+        user_id: 0,
+        created_epoch: 0,
+        username: "alice".into(),
+        is_admin: false,
+        roles: Vec::new(),
+        permissions: vec![Permission::SelectColumns {
+            table: "docs".into(),
+            columns: vec!["id".into(), "owner".into()],
+        }],
+    };
+    let control = mongreldb_core::ExecutionControl::new(None);
+    let current = db
+        .query_as_principal_controlled("docs", &Query::new(), None, Some(&alice), &control)
+        .unwrap();
+    assert!(current.is_empty());
+
+    let historical = db
+        .with_authorized_read_context(
+            "docs",
+            Some(&alice),
+            false,
+            None,
+            None,
+            Some(snap),
+            |table, snapshot, allowed, _| {
+                let mut rows = table.visible_rows(snapshot)?;
+                if let Some(allowed) = allowed {
+                    rows.retain(|row| allowed.contains(&row.row_id));
+                }
+                Ok(rows)
+            },
+        )
+        .unwrap();
+    assert_eq!(historical.len(), 1);
+    assert_eq!(historical[0].columns.get(&1), Some(&Value::Int64(1)));
 }

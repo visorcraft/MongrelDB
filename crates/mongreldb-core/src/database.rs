@@ -1165,7 +1165,14 @@ pub struct AuthorizedReadStamp {
     pub snapshot: Snapshot,
 }
 
-type RlsCacheKey = (String, u64, u64, String);
+type RlsCacheKey = (
+    String,
+    u64,
+    u64,
+    String,
+    u64,
+    mongreldb_types::hlc::HlcTimestamp,
+);
 
 /// Runtime statistics for the byte-bounded RLS candidate cache.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -1348,7 +1355,14 @@ mod rls_cache_tests {
     use super::*;
 
     fn key(principal: &str) -> RlsCacheKey {
-        ("table".into(), 1, 1, principal.into())
+        (
+            "table".into(),
+            1,
+            1,
+            principal.into(),
+            1,
+            mongreldb_types::hlc::HlcTimestamp::ZERO,
+        )
     }
 
     fn rows(row_id: u64) -> Arc<HashSet<RowId>> {
@@ -6181,6 +6195,8 @@ impl Database {
             table.data_generation(),
             security_version,
             principal_key,
+            table_snapshot.epoch.0,
+            table_snapshot.commit_ts,
         );
         if let Some(allowed) = self.rls_cache.lock().get(&cache_key) {
             crate::trace::QueryTrace::record(|trace| {
