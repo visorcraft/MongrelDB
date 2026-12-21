@@ -1730,3 +1730,203 @@ fn check_reports_missing_mismatched_and_stale_endorsed_checkpoints_distinctly() 
         );
     }
 }
+
+#[test]
+fn clean_v8_checkpoint_skips_bitmap_repair_and_legacy_v8_upgrades_once() {
+    use mongreldb_core::global_idx;
+    use mongreldb_core::{Database, OpenProfile, RowId};
+
+    let dir = tempdir().unwrap();
+    let table_schema = {
+        let mut s = schema();
+        s.clustered = true;
+        s
+    };
+    let (table_id, table_schema) = {
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", table_schema).unwrap();
+        db.transaction(|txn| {
+            txn.put(
+                "docs",
+                vec![
+                    (1, Value::Int64(1)),
+                    (2, Value::Bytes(b"current".to_vec())),
+                    (3, Value::Bytes(b"hello world".to_vec())),
+                    (4, Value::Int64(10)),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.checkpoint().unwrap();
+        let handle = db.table("docs").unwrap();
+        let table = handle.lock();
+        (table.table_id(), table.schema().clone())
+    };
+
+    // Clean v0.70.4+ reopen must NOT scan runs to repair bitmaps.
+    let (db_clean, prof_clean) = OpenProfile::capture(|| Database::open(dir.path()).unwrap());
+    assert_eq!(prof_clean.checkpoint_rejection_reason, None);
+    assert_eq!(prof_clean.index_rebuild_from_runs_ns, 0);
+    assert_eq!(prof_clean.bitmap_repair_runs_scanned, 0);
+    drop(db_clean);
+
+    // Rewrite `_idx/global.idx` as a legacy v8 checkpoint (without
+    // V8_FLAG_BITMAP_CURRENT_ONLY) containing a poisoned stale bitmap key.
+    let table_dir = dir.path().join("tables").join(table_id.to_string());
+    let mut loaded = global_idx::read(&table_dir, table_id, &table_schema, None)
+        .unwrap()
+        .expect("checkpoint present");
+    let rid = {
+        let db = Database::open(dir.path()).unwrap();
+        db.table("docs")
+            .unwrap()
+            .lock()
+            .lookup_pk(&Value::Int64(1).encode_key())
+            .unwrap()
+    };
+    loaded
+        .bitmap
+        .get_mut(&2)
+        .unwrap()
+        .insert(b"stale_legacy".to_vec(), RowId(rid.0));
+    global_idx::write_atomic_v8_legacy_for_test(
+        &table_dir,
+        table_id,
+        table_schema.schema_id,
+        loaded.epoch_built,
+        global_idx::IndexSnapshot {
+            hot: &loaded.hot,
+            bitmap: &loaded.bitmap,
+            ann: &loaded.ann,
+            fm: &loaded.fm,
+            sparse: &loaded.sparse,
+            minhash: &loaded.minhash,
+            learned_range: &loaded.learned_range,
+        },
+        None,
+    )
+    .unwrap();
+
+    // First open repairs the legacy checkpoint once without triggering a full rebuild.
+    let (db_legacy, prof_legacy) = OpenProfile::capture(|| Database::open(dir.path()).unwrap());
+    assert_eq!(prof_legacy.checkpoint_rejection_reason, None);
+    assert_eq!(prof_legacy.index_rebuild_from_runs_ns, 0);
+    assert_eq!(prof_legacy.bitmap_repair_runs_scanned, 1);
+    assert!(db_legacy
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(Condition::BitmapEq {
+                column_id: 2,
+                value: b"stale_legacy".to_vec(),
+            }),
+            None,
+        )
+        .unwrap()
+        .is_empty());
+    assert_eq!(
+        db_legacy
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::BitmapEq {
+                    column_id: 2,
+                    value: b"current".to_vec(),
+                }),
+                None,
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // Zero-write checkpoint upgrades the flag; subsequent open skips repair.
+    db_legacy.checkpoint().unwrap();
+    drop(db_legacy);
+
+    let (db_upgraded, prof_upgraded) = OpenProfile::capture(|| Database::open(dir.path()).unwrap());
+    assert_eq!(prof_upgraded.checkpoint_rejection_reason, None);
+    assert_eq!(prof_upgraded.index_rebuild_from_runs_ns, 0);
+    assert_eq!(prof_upgraded.bitmap_repair_runs_scanned, 0);
+    assert_eq!(
+        db_upgraded
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::BitmapEq {
+                    column_id: 2,
+                    value: b"current".to_vec(),
+                }),
+                None,
+            )
+            .unwrap()
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn shared_wal_recovery_reconciles_bitmap_replacements_without_full_repair() {
+    use mongreldb_core::{Database, OpenProfile};
+
+    let dir = tempdir().unwrap();
+    let mut table_schema = schema();
+    table_schema.clustered = true;
+    table_schema.columns[2].flags = ColumnFlags::empty().with(ColumnFlags::NULLABLE);
+    table_schema.indexes[0].predicate = Some("text IS NOT NULL".into());
+    {
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", table_schema).unwrap();
+        db.transaction(|txn| {
+            txn.put(
+                "docs",
+                vec![
+                    (1, Value::Int64(1)),
+                    (2, Value::Bytes(b"a".to_vec())),
+                    (3, Value::Bytes(b"live".to_vec())),
+                    (4, Value::Int64(1)),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.checkpoint().unwrap();
+        db.transaction(|txn| {
+            txn.put(
+                "docs",
+                vec![
+                    (1, Value::Int64(1)),
+                    (2, Value::Bytes(b"b".to_vec())),
+                    (3, Value::Bytes(b"mid".to_vec())),
+                    (4, Value::Int64(2)),
+                ],
+            )?;
+            txn.put(
+                "docs",
+                vec![
+                    (1, Value::Int64(1)),
+                    (2, Value::Bytes(b"c".to_vec())),
+                    (3, Value::Null),
+                    (4, Value::Int64(3)),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    let (db, profile) = OpenProfile::capture(|| Database::open(dir.path()).unwrap());
+    assert_eq!(profile.bitmap_repair_runs_scanned, 0);
+    assert_eq!(profile.index_rebuild_from_runs_ns, 0);
+    for stale in [b"a".as_slice(), b"b".as_slice(), b"c".as_slice()] {
+        assert!(db
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::BitmapEq {
+                    column_id: 2,
+                    value: stale.to_vec(),
+                }),
+                None,
+            )
+            .unwrap()
+            .is_empty());
+    }
+}

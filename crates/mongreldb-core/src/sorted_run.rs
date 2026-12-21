@@ -5224,17 +5224,19 @@ impl RunReader {
             .collect())
     }
 
-    /// True when any stored HLC stamp is newer than `commit_ts`.
-    pub(crate) fn has_commit_ts_after(
-        &mut self,
-        commit_ts: mongreldb_types::hlc::HlcTimestamp,
-    ) -> Result<bool> {
+    /// Highest stored HLC stamp in this run, or `None` when the run has no
+    /// `SYS_COMMIT_TS` column or no non-null stamps.
+    pub(crate) fn max_commit_ts(&mut self) -> Result<Option<mongreldb_types::hlc::HlcTimestamp>> {
         if !self.has_column(SYS_COMMIT_TS) {
-            return Ok(false);
+            return Ok(None);
         }
-        Ok(self.column(SYS_COMMIT_TS)?.iter().any(|value| {
-            decode_commit_ts_value(Some(value)).is_some_and(|stamp| stamp > commit_ts)
-        }))
+        let mut max_ts: Option<mongreldb_types::hlc::HlcTimestamp> = None;
+        for value in self.column(SYS_COMMIT_TS)? {
+            if let Some(stamp) = decode_commit_ts_value(Some(value)) {
+                max_ts = Some(max_ts.map_or(stamp, |cur| cur.max(stamp)));
+            }
+        }
+        Ok(max_ts)
     }
 
     /// Whether this run stores `column_id` (false for a column added via
@@ -5328,6 +5330,47 @@ impl RunReader {
             out.push(self.materialize(i)?);
         }
         Ok(out)
+    }
+
+    /// Projection-aware variant of [`Self::visible_versions_at`] so targeted
+    /// repairs (e.g. legacy bitmap membership upgrade) decode only needed columns.
+    pub(crate) fn visible_versions_columns_at(
+        &mut self,
+        snapshot: Snapshot,
+        selected_columns: Option<&[u16]>,
+    ) -> Result<Vec<Row>> {
+        let n = self.row_count();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let row_ids = self.column(SYS_ROW_ID)?.to_vec();
+        let epochs = self.column(SYS_EPOCH)?.to_vec();
+        let commit_ts_native = if self.has_column(SYS_COMMIT_TS) {
+            Some(self.column(SYS_COMMIT_TS)?.to_vec())
+        } else {
+            None
+        };
+        let mut best: HashMap<u64, (u64, Option<HlcTimestamp>, usize)> = HashMap::new();
+        for i in 0..n {
+            let rid = int_at(&row_ids, i);
+            let e = int_at(&epochs, i);
+            let commit_ts = commit_ts_native
+                .as_ref()
+                .and_then(|vals| decode_commit_ts_value(vals.get(i)));
+            if !snapshot.observes_row(Epoch(e), commit_ts) {
+                continue;
+            }
+            best.entry(rid)
+                .and_modify(|cur| {
+                    if crate::epoch::version_supersedes(Epoch(e), commit_ts, Epoch(cur.0), cur.1) {
+                        *cur = (e, commit_ts, i);
+                    }
+                })
+                .or_insert((e, commit_ts, i));
+        }
+        let mut picks: Vec<usize> = best.into_values().map(|(_, _, i)| i).collect();
+        picks.sort_unstable();
+        self.materialize_batch_columns(&picks, selected_columns)
     }
 
     /// All non-deleted rows visible at `snapshot`. Ascending `RowId`.

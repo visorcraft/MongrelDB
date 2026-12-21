@@ -6388,6 +6388,9 @@ impl Database {
             // HLC watermark. Rebuilding the snapshot from the epoch receipt
             // would drop a caller-supplied commit_ts.
             let _snapshot_guard = match snapshot_override {
+                Some(snapshot) if snapshot == Snapshot::unbounded() => {
+                    Some(self.snapshots.register_owned(self.epoch.visible()))
+                }
                 Some(snapshot) => Some(self.snapshot_at_owned(snapshot.epoch)?.1),
                 None => None,
             };
@@ -6401,7 +6404,7 @@ impl Database {
                     (&security, security_version),
                     effective_principal.as_ref(),
                     context,
-                    snapshot_override.is_some(),
+                    snapshot_override.is_some_and(|s| s != Snapshot::unbounded()),
                 )?;
                 let stamp = AuthorizedReadStamp {
                     table_id: table.table_id(),
@@ -6698,14 +6701,22 @@ impl Database {
         } else {
             handle.lock()
         };
-        let (snapshot, snapshot_guard) = if let Some(snapshot) = snapshot_override {
-            // Pin the epoch for retention, but keep the caller's HLC watermark.
-            let guard = self.snapshot_at_owned(snapshot.epoch)?.1;
-            (snapshot, guard)
-        } else {
-            let snapshot = table.snapshot();
-            let guard = self.snapshots.register_owned(snapshot.epoch);
-            (snapshot, guard)
+        let (snapshot, snapshot_guard) = match snapshot_override {
+            Some(snapshot) if snapshot == Snapshot::unbounded() => {
+                let current = table.snapshot();
+                let guard = self.snapshots.register_owned(current.epoch);
+                (snapshot, guard)
+            }
+            Some(snapshot) => {
+                // Pin the epoch for retention, but keep the caller's HLC watermark.
+                let guard = self.snapshot_at_owned(snapshot.epoch)?.1;
+                (snapshot, guard)
+            }
+            None => {
+                let snapshot = table.snapshot();
+                let guard = self.snapshots.register_owned(snapshot.epoch);
+                (snapshot, guard)
+            }
         };
         let table_id = table.table_id();
         let run_keys: Vec<_> = table

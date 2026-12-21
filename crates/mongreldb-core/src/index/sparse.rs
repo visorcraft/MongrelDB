@@ -715,6 +715,33 @@ impl SparseIndex {
         Ok(())
     }
 
+    /// Collect deduplicated candidate row IDs matching any query token in a
+    /// single posting pass (charging traversal work once), sorted by `RowId`.
+    pub(crate) fn candidate_row_ids_with_context(
+        &self,
+        query: &[(u32, f32)],
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Vec<RowId>> {
+        let mut seen: FastRowMap<()> = FastRowMap::default();
+        for &(token, _) in query {
+            if let Some(context) = context {
+                context.checkpoint()?;
+            }
+            self.try_visit_postings(token, context, |rid, _| {
+                if !seen.contains_key(&rid.0) {
+                    if seen.len() >= crate::query::MAX_RAW_INDEX_CANDIDATES {
+                        return Err(crate::MongrelError::WorkBudgetExceeded);
+                    }
+                    seen.insert(rid.0, ());
+                }
+                Ok(())
+            })?;
+        }
+        let mut out: Vec<RowId> = seen.into_keys().map(RowId).collect();
+        out.sort_unstable();
+        Ok(out)
+    }
+
     /// Score all matching candidates once in posting traversal order, returning
     /// an incremental top-k selector that avoids rescanning postings on widening.
     pub(crate) fn score_candidates(

@@ -12,6 +12,10 @@ pub const V8_FOOTER_LEN: usize = 48;
 pub const V8_DIR_ENTRY_LEN: usize = 80;
 
 pub const V8_FLAG_ENCRYPTED: u16 = 1 << 0;
+/// Set on checkpoints written by engines that guarantee bitmap indexes hold
+/// only current winning row membership (no stale pre-v0.70.4 keys).
+pub const V8_FLAG_BITMAP_CURRENT_ONLY: u16 = 1 << 1;
+pub const V8_KNOWN_FLAGS: u16 = V8_FLAG_ENCRYPTED | V8_FLAG_BITMAP_CURRENT_ONLY;
 
 pub const CODEC_RAW: u8 = 0;
 pub const CODEC_ZSTD: u8 = 1;

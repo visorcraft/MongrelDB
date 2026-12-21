@@ -333,6 +333,7 @@ impl Table {
             }
         }
         rows.sort_by_key(|row| (row.row_id, row.committed_epoch));
+        let replacement_max_ts = rows.iter().filter_map(|r| r.commit_ts).max();
 
         let mut staged_run = None;
         if !rows.is_empty() {
@@ -416,6 +417,9 @@ impl Table {
             self.drain_mutable_run();
         }
         self.live_count = current_live_count + retained.iter().map(|r| r.row_count).sum::<u64>();
+        if let Some(ref staged) = replacement_ref {
+            self.record_run_max_commit_ts(staged.run_id, replacement_max_ts);
+        }
         retained.extend(replacement_ref);
         self.set_run_refs(retained);
         for run in &old_refs {

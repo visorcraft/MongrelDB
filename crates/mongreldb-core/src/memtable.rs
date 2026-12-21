@@ -412,6 +412,7 @@ pub struct Memtable {
     frozen: Arc<Vec<Arc<MemtableSegment>>>,
     active: MemtableSegment,
     byte_size: u64,
+    max_commit_ts: Option<mongreldb_types::hlc::HlcTimestamp>,
 }
 
 impl Default for Memtable {
@@ -429,6 +430,7 @@ impl Memtable {
                 byte_size: 0,
             },
             byte_size: 0,
+            max_commit_ts: None,
         }
     }
 
@@ -438,7 +440,15 @@ impl Memtable {
         let bytes = row.estimated_bytes();
         self.byte_size = self.byte_size.saturating_add(bytes);
         self.active.byte_size = self.active.byte_size.saturating_add(bytes);
+        if let Some(ts) = row.commit_ts {
+            self.max_commit_ts = Some(self.max_commit_ts.map_or(ts, |cur| cur.max(ts)));
+        }
         self.active.tree.insert_row(row);
+    }
+
+    /// Highest HLC commit timestamp currently stored in this memtable.
+    pub(crate) fn max_commit_ts(&self) -> Option<mongreldb_types::hlc::HlcTimestamp> {
+        self.max_commit_ts
     }
 
     /// Append a tombstone version for `row_id` at `epoch`. The tombstone copies
@@ -701,6 +711,7 @@ impl Memtable {
             byte_size: 0,
         };
         self.byte_size = 0;
+        self.max_commit_ts = None;
     }
 
     /// Drain all versions (for a memtable-to-run flush). Returns them in

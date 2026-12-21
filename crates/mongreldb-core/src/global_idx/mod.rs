@@ -62,6 +62,7 @@ pub struct IndexSnapshot<'a> {
 /// A loaded checkpoint plus the epoch and format version it was built at.
 pub struct LoadedIndexes {
     pub(crate) format_version: u16,
+    pub(crate) bitmap_current_only: bool,
     pub epoch_built: u64,
     pub hot: crate::index::HotIndex,
     pub bitmap: HashMap<u16, crate::index::BitmapIndex>,
@@ -209,6 +210,22 @@ pub fn write_atomic_v7_for_test(
     dek: Option<&[u8; 32]>,
 ) -> Result<()> {
     v7::write_atomic_v7(dir, table_id, epoch_built, snap, dek)
+}
+
+/// Diagnostic helper writing a legacy v8 checkpoint without
+/// `V8_FLAG_BITMAP_CURRENT_ONLY` (matching v0.70.3 output) for upgrade tests.
+#[doc(hidden)]
+pub fn write_atomic_v8_legacy_for_test(
+    dir: &Path,
+    table_id: u64,
+    schema_id: u64,
+    epoch_built: u64,
+    snap: IndexSnapshot<'_>,
+    dek: Option<&[u8; 32]>,
+) -> Result<()> {
+    let table_root = crate::durable_file::DurableRoot::open(dir)?;
+    let idx_root = table_root.create_directory_all_pinned(IDX_DIR)?;
+    v8::write_atomic_root_with_flags(&idx_root, table_id, schema_id, epoch_built, snap, dek, 0)
 }
 
 fn read_file_dispatch(

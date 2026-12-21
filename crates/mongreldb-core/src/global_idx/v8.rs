@@ -5,7 +5,8 @@ use super::section::{
     section_nonce, try_alloc_zeroed, zstd_max_allowed, SectionDesc, SectionFile,
     V8CheckpointCrypto, CODEC_ZSTD, HARD_ZSTD_CAP_BYTES, MAX_SECTION_STORED_BYTES,
     ROLE_FM_MANIFEST, ROLE_FM_SEGMENT_DATA, ROLE_SPARSE_POSTINGS, ROLE_SPARSE_TOKEN_DIR,
-    ROLE_WHOLE_INDEX, V8_DIR_ENTRY_LEN, V8_FLAG_ENCRYPTED, V8_FOOTER_LEN, V8_HEADER_LEN, V8_MAGIC,
+    ROLE_WHOLE_INDEX, V8_DIR_ENTRY_LEN, V8_FLAG_BITMAP_CURRENT_ONLY, V8_FLAG_ENCRYPTED,
+    V8_FOOTER_LEN, V8_HEADER_LEN, V8_KNOWN_FLAGS, V8_MAGIC,
 };
 use super::{
     decode_bounded, expected_learned_range_epsilon, expected_minhash_options,
@@ -69,7 +70,7 @@ impl V8Header {
             return None;
         }
         let flags = u16::from_le_bytes(bytes[10..12].try_into().ok()?);
-        if (flags & !V8_FLAG_ENCRYPTED) != 0 {
+        if (flags & !V8_KNOWN_FLAGS) != 0 {
             return None;
         }
         if bytes[12..16] != [0u8; 4] || bytes[76..80] != [0u8; 4] {
@@ -92,6 +93,10 @@ impl V8Header {
 
     fn is_encrypted(&self) -> bool {
         (self.flags & V8_FLAG_ENCRYPTED) != 0
+    }
+
+    fn is_bitmap_current_only(&self) -> bool {
+        (self.flags & V8_FLAG_BITMAP_CURRENT_ONLY) != 0
     }
 }
 
@@ -193,6 +198,26 @@ pub(crate) fn write_atomic_root(
     epoch_built: u64,
     snap: IndexSnapshot<'_>,
     dek: Option<&[u8; 32]>,
+) -> Result<()> {
+    write_atomic_root_with_flags(
+        idx_root,
+        table_id,
+        schema_id,
+        epoch_built,
+        snap,
+        dek,
+        V8_FLAG_BITMAP_CURRENT_ONLY,
+    )
+}
+
+pub(crate) fn write_atomic_root_with_flags(
+    idx_root: &crate::durable_file::DurableRoot,
+    table_id: u64,
+    schema_id: u64,
+    epoch_built: u64,
+    snap: IndexSnapshot<'_>,
+    dek: Option<&[u8; 32]>,
+    extra_flags: u16,
 ) -> Result<()> {
     let mut checkpoint_id = [0u8; 16];
     getrandom::fill(&mut checkpoint_id)
@@ -431,11 +456,12 @@ pub(crate) fn write_atomic_root(
             .and_then(|v| v.checked_add(V8_FOOTER_LEN as u64))
             .ok_or_else(|| MongrelError::InvalidArgument("v8 file length overflow".into()))?;
         let header = V8Header {
-            flags: if crypto.is_some() {
-                V8_FLAG_ENCRYPTED
-            } else {
-                0
-            },
+            flags: extra_flags
+                | if crypto.is_some() {
+                    V8_FLAG_ENCRYPTED
+                } else {
+                    0
+                },
             table_id,
             schema_id,
             epoch_built,
@@ -986,6 +1012,7 @@ pub(crate) fn read_file(
 
     Ok(V8ReadOutcome::Loaded(Box::new(LoadedIndexes {
         format_version: IDX_VERSION,
+        bitmap_current_only: header.is_bitmap_current_only(),
         epoch_built: header.epoch_built,
         hot,
         bitmap,

@@ -362,6 +362,7 @@ pub struct OpenProfile {
     pub fm_inverse_lf_validation_ns: u64,
     pub fm_build_inner_calls: u64,
     pub sparse_posting_blocks_read: u64,
+    pub bitmap_repair_runs_scanned: u64,
     pub index_rebuild_from_runs_ns: u64,
     pub run_checksum_ns: u64,
     pub run_page_validation_ns: u64,
@@ -435,7 +436,7 @@ impl fmt::Display for OpenProfile {
             f,
             "idx_read={:.2}ms idx_dec={:.2}ms idx_sha={:.2}ms idx_zstd={:.2}ms idx_body={:.2}ms \
              hot={:.2}ms ann={:.2}ms sparse={:.2}ms(blks={}) fm_dec={:.2}ms fm_struct={:.2}ms \
-             fm_invlf={:.2}ms(builds={}) rebuild={:.2}ms run_sha={:.2}ms run_val={:.2}ms \
+             fm_invlf={:.2}ms(builds={}) bm_repair_runs={} rebuild={:.2}ms run_sha={:.2}ms run_val={:.2}ms \
              wal_read={:.2}ms wal={:.2}ms mount={:.2}ms bookkeep={:.2}ms",
             ms(self.global_idx_read_ns),
             ms(self.global_idx_decrypt_ns),
@@ -450,6 +451,7 @@ impl fmt::Display for OpenProfile {
             ms(self.fm_structural_validation_ns),
             ms(self.fm_inverse_lf_validation_ns),
             self.fm_build_inner_calls,
+            self.bitmap_repair_runs_scanned,
             ms(self.index_rebuild_from_runs_ns),
             ms(self.run_checksum_ns),
             ms(self.run_page_validation_ns),

@@ -211,6 +211,94 @@ impl MinHashIndex {
             .insert(row_id, sig, self.permutations, self.bands);
     }
 
+    /// Compute the query signature while charging `context` work units.
+    pub(crate) fn query_signature_with_context(
+        &self,
+        query_token_hashes: &[u64],
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> crate::Result<Option<Vec<u32>>> {
+        signature_with_context(query_token_hashes, self.permutations, context)
+    }
+
+    /// Collect deduplicated candidate row ids sharing at least one LSH band
+    /// bucket with `qsig`, charging band/bucket traversal and enforcing
+    /// `MAX_RAW_INDEX_CANDIDATES` identically to [`Self::search_with_context`].
+    pub(crate) fn candidate_row_ids_for_sig_with_context(
+        &self,
+        qsig: &[u32],
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> crate::Result<Vec<RowId>> {
+        let mut candidates = HashSet::new();
+        for segment in self.layers() {
+            for band in 0..self.bands {
+                if let Some(context) = context {
+                    context.consume(1)?;
+                }
+                if let Some(indices) =
+                    segment
+                        .buckets
+                        .get(&band_key(band, qsig, self.permutations / self.bands))
+                {
+                    for &index in indices {
+                        if let Some(context) = context {
+                            context.consume(1)?;
+                        }
+                        let row_id = segment.sigs[index as usize].0;
+                        if !candidates.contains(&row_id)
+                            && candidates.len() >= crate::query::MAX_RAW_INDEX_CANDIDATES
+                        {
+                            return Err(crate::MongrelError::WorkBudgetExceeded);
+                        }
+                        candidates.insert(row_id);
+                    }
+                }
+            }
+        }
+        let mut out: Vec<RowId> = candidates.into_iter().collect();
+        out.sort_unstable();
+        Ok(out)
+    }
+
+    /// Score a materialized cell against `qsig`, requiring at least one shared
+    /// LSH band bucket so visible-cell re-scoring matches index semantics, and
+    /// charging parse/signature/comparison work to `context`.
+    pub(crate) fn score_visible_bytes_with_sig_and_context(
+        &self,
+        qsig: &[u32],
+        bytes: &[u8],
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> crate::Result<Option<f32>> {
+        if let Some(context) = context {
+            context.consume(crate::query::work_units(
+                bytes.len(),
+                crate::query::PARSE_WORK_QUANTUM,
+            ))?;
+        }
+        let tokens = token_hashes_from_bytes(bytes);
+        let Some(dsig) = signature_with_context(&tokens, self.permutations, context)? else {
+            return Ok(None);
+        };
+        let rows_per_band = self.permutations / self.bands;
+        let shares_band = (0..self.bands).any(|band| {
+            band_key(band, qsig, rows_per_band) == band_key(band, &dsig, rows_per_band)
+        });
+        if !shares_band {
+            return Ok(None);
+        }
+        if let Some(context) = context {
+            context.consume(crate::query::work_units(
+                self.permutations,
+                crate::query::VECTOR_WORK_QUANTUM,
+            ))?;
+        }
+        let matches = dsig
+            .iter()
+            .zip(qsig.iter())
+            .filter(|(left, right)| left == right)
+            .count();
+        Ok(Some(matches as f32 / self.permutations as f32))
+    }
+
     /// Candidate row ids for a query set, ranked by estimated Jaccard (highest
     /// first), truncated to `k`. Candidates are the rows sharing ≥1 LSH band
     /// bucket with the query — a sub-linear subset of the table.

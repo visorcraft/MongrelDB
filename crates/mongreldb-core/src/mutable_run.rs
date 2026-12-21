@@ -42,6 +42,7 @@ pub struct MutableRun {
     frozen: Arc<Vec<Arc<MutableRunSegment>>>,
     active: MutableRunSegment,
     byte_size: u64,
+    max_commit_ts: Option<mongreldb_types::hlc::HlcTimestamp>,
 }
 
 impl Default for MutableRun {
@@ -59,6 +60,7 @@ impl MutableRun {
                 byte_size: 0,
             },
             byte_size: 0,
+            max_commit_ts: None,
         }
     }
 
@@ -66,16 +68,26 @@ impl MutableRun {
     /// the tier via one bulk merge + re-spread — far cheaper than per-element
     /// inserts, which would cluster at the tail on sorted input.
     pub fn insert_many(&mut self, rows: Vec<Row>) {
+        let mut max_ts = self.max_commit_ts;
         let batch: Vec<(VersionKey, Row)> = rows
             .into_iter()
             .map(|r| {
                 let bytes = r.estimated_bytes();
                 self.byte_size = self.byte_size.saturating_add(bytes);
                 self.active.byte_size = self.active.byte_size.saturating_add(bytes);
+                if let Some(ts) = r.commit_ts {
+                    max_ts = Some(max_ts.map_or(ts, |cur| cur.max(ts)));
+                }
                 ((r.row_id, r.committed_epoch), r)
             })
             .collect();
+        self.max_commit_ts = max_ts;
         self.active.pma.extend_sorted(batch);
+    }
+
+    /// Highest HLC commit timestamp currently stored in this mutable run.
+    pub(crate) fn max_commit_ts(&self) -> Option<mongreldb_types::hlc::HlcTimestamp> {
+        self.max_commit_ts
     }
 
     /// Number of stored versions.
@@ -312,6 +324,7 @@ impl MutableRun {
             byte_size: 0,
         };
         self.byte_size = 0;
+        self.max_commit_ts = None;
     }
 
     /// Drain every version in ascending `(RowId, Epoch)` order — the order
