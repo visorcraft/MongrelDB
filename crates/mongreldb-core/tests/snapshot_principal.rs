@@ -213,3 +213,66 @@ fn snapshot_pinned_rls_query_does_not_reuse_current_allowed_rows() {
     assert_eq!(historical.len(), 1);
     assert_eq!(historical[0].columns.get(&1), Some(&Value::Int64(1)));
 }
+
+#[test]
+fn spilled_insert_indexes_bitmap_membership() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.set_spill_threshold(1);
+    db.create_table(
+        "docs",
+        Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "status".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![IndexDef {
+                name: "status".into(),
+                column_id: 2,
+                kind: IndexKind::Bitmap,
+                predicate: None,
+                options: Default::default(),
+            }],
+            constraints: Default::default(),
+            colocation: vec![],
+            clustered: false,
+        },
+    )
+    .unwrap();
+
+    db.transaction(|txn| {
+        txn.put(
+            "docs",
+            vec![(1, Value::Int64(1)), (2, Value::Bytes(b"live".to_vec()))],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+
+    let rows = db
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(mongreldb_core::query::Condition::BitmapEq {
+                column_id: 2,
+                value: Value::Bytes(b"live".to_vec()).encode_key(),
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+}

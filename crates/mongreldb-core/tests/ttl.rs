@@ -452,3 +452,61 @@ fn clustered_ttl_replace_drops_old_bitmap_key() {
         Some(&Value::Bytes(b"newer".to_vec()))
     );
 }
+
+#[test]
+fn clustered_batch_ttl_replace_drops_old_bitmap_key() {
+    use mongreldb_core::query::{Condition, Query};
+    use mongreldb_core::schema::{IndexDef, IndexKind};
+
+    let dir = tempdir().unwrap();
+    let now = now_nanos();
+    let mut schema = schema();
+    schema.clustered = true;
+    schema.columns.push(mongreldb_core::ColumnDef {
+        id: 3,
+        name: "status".into(),
+        ty: TypeId::Bytes,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    schema.indexes.push(IndexDef {
+        name: "status".into(),
+        column_id: 3,
+        kind: IndexKind::Bitmap,
+        predicate: None,
+        options: Default::default(),
+    });
+    let mut table = Table::create(dir.path(), schema, 1).unwrap();
+    table.set_ttl("created_at", 1_000_000_000).unwrap();
+    table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Int64(now - 2_000_000_000)),
+            (3, Value::Bytes(b"old".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    table.flush().unwrap();
+    table
+        .put_batch(vec![
+            vec![
+                (1, Value::Int64(1)),
+                (2, Value::Int64(now + 60_000_000_000)),
+                (3, Value::Bytes(b"new".to_vec())),
+            ],
+            vec![
+                (1, Value::Int64(2)),
+                (2, Value::Int64(now + 60_000_000_000)),
+                (3, Value::Bytes(b"other".to_vec())),
+            ],
+        ])
+        .unwrap();
+    table.commit().unwrap();
+
+    let old = Query::new().and(Condition::BitmapEq {
+        column_id: 3,
+        value: Value::Bytes(b"old".to_vec()).encode_key(),
+    });
+    assert!(table.query(&old).unwrap().is_empty());
+}

@@ -4408,7 +4408,7 @@ impl Table {
             if checkpoint_valid {
                 for r in &group {
                     if !losers.contains(&r.row_id) {
-                        db.index_row(r);
+                        db.index_replaced_or_new_row(r);
                     }
                 }
             }
@@ -6067,7 +6067,9 @@ impl Table {
                                 }
                             } else if let Some(old_rid) = self.hot.get(&key) {
                                 if old_rid != r.row_id {
-                                    replaced_image = self.get(old_rid, self.snapshot());
+                                    replaced_image = self
+                                        .inspect_row_at(old_rid, self.snapshot())
+                                        .filter(|old| !old.deleted);
                                     self.tombstone_row(
                                         old_rid,
                                         r.committed_epoch,
@@ -6075,7 +6077,9 @@ impl Table {
                                         true,
                                     );
                                 } else {
-                                    replaced_image = self.get(old_rid, Snapshot::unbounded());
+                                    replaced_image = self
+                                        .inspect_row_at(old_rid, Snapshot::unbounded())
+                                        .filter(|old| !old.deleted);
                                     in_place_replace = replaced_image.is_some();
                                 }
                             }
@@ -6191,12 +6195,13 @@ impl Table {
     /// recovery used to call `index_row` directly, which left the old key in
     /// place for same-row-id replacements.
     fn index_replaced_or_new_row(&mut self, row: &Row) {
+        self.index_replaced_or_new_row_skipping(row, None);
+    }
+
+    fn index_replaced_or_new_row_skipping(&mut self, row: &Row, skip_run: Option<u128>) {
         let previous = self
-            .inspect_row_at(row.row_id, Snapshot::unbounded())
-            .filter(|old| {
-                !old.deleted
-                    && (old.committed_epoch, old.commit_ts) != (row.committed_epoch, row.commit_ts)
-            });
+            .inspect_row_at_skipping_run(row.row_id, Snapshot::unbounded(), skip_run)
+            .filter(|old| !old.deleted);
         if let Some(old) = previous {
             self.maintain_indexes_on_pk_replace(&old, row);
         } else {
@@ -6354,10 +6359,11 @@ impl Table {
                 self.hot.insert(r.row_id.0.to_be_bytes().to_vec(), r.row_id);
             }
         }
+        let skip_run = self.run_refs.last().map(|run| run.run_id);
         for r in rows {
             self.allocator.advance_to(r.row_id)?;
             if !losers.contains(&r.row_id) {
-                self.index_replaced_or_new_row(r);
+                self.index_replaced_or_new_row_skipping(r, skip_run);
             }
         }
         for r in rows {
@@ -12436,6 +12442,15 @@ impl Table {
     /// `None`). Used by [`Self::resolve_pk_with_hot_fallback`] so the
     /// fallback reason can distinguish Tombstone from TtlExpired.
     fn inspect_row_at(&self, rid: RowId, snapshot: Snapshot) -> Option<crate::memtable::Row> {
+        self.inspect_row_at_skipping_run(rid, snapshot, None)
+    }
+
+    fn inspect_row_at_skipping_run(
+        &self,
+        rid: RowId,
+        snapshot: Snapshot,
+        skip_run: Option<u128>,
+    ) -> Option<crate::memtable::Row> {
         let mut best: Option<crate::memtable::Row> = None;
         let mut consider = |row: crate::memtable::Row| {
             if !snapshot.observes_row(row.committed_epoch, row.commit_ts) {
@@ -12459,6 +12474,9 @@ impl Table {
             consider(row);
         }
         for rr in &self.run_refs {
+            if skip_run == Some(rr.run_id) {
+                continue;
+            }
             if let Some(&(min_rid, max_rid)) = self.run_row_id_ranges.get(&rr.run_id) {
                 if rid.0 < min_rid || rid.0 > max_rid {
                     continue;
