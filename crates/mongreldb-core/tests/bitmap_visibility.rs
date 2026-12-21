@@ -807,3 +807,91 @@ fn reopen_keeps_expired_flushed_bitmap_membership_after_clear_ttl() {
     let rows = table.query(&bitmap_eq(b"live")).unwrap();
     assert_eq!(rows.len(), 1);
 }
+
+#[test]
+fn pin_rebuild_then_clear_ttl_does_not_match_old_bitmap_key() {
+    let dir = tempdir().unwrap();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos() as i64;
+    let mut schema = clustered_status_schema();
+    schema.columns.push(ColumnDef {
+        id: 3,
+        name: "created_at".into(),
+        ty: TypeId::TimestampNanos,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    let mut table = Table::create(dir.path(), schema, 1).unwrap();
+    table.set_ttl("created_at", 1_000_000_000).unwrap();
+    table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Bytes(b"old".to_vec())),
+            (3, Value::Int64(now + 60_000_000_000)),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    let _pin = table.pin_snapshot();
+    table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Bytes(b"new".to_vec())),
+            (3, Value::Int64(now - 2_000_000_000)),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    table.rebuild_indexes().unwrap();
+    table.clear_ttl().unwrap();
+
+    assert!(table.query(&bitmap_eq(b"old")).unwrap().is_empty());
+    let rows = table.query(&bitmap_eq(b"new")).unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
+#[test]
+fn filtered_fk_join_row_ids_exclude_deleted_rows() {
+    let dir = tempdir().unwrap();
+    let mut schema = clustered_status_schema();
+    schema.columns.push(ColumnDef {
+        id: 3,
+        name: "fk".into(),
+        ty: TypeId::Int64,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    schema.indexes.push(IndexDef {
+        name: "fk".into(),
+        column_id: 3,
+        kind: IndexKind::Bitmap,
+        predicate: None,
+        options: Default::default(),
+    });
+    let mut table = Table::create(dir.path(), schema, 1).unwrap();
+    let row_id = table
+        .put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Bytes(b"live".to_vec())),
+            (3, Value::Int64(7)),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    table.delete(row_id).unwrap();
+    table.commit().unwrap();
+
+    let ids = table
+        .fk_join_row_ids(
+            3,
+            &[Value::Int64(7).encode_key()],
+            &[Condition::BitmapEq {
+                column_id: 2,
+                value: Value::Bytes(b"live".to_vec()).encode_key(),
+            }],
+            table.snapshot(),
+        )
+        .unwrap();
+    assert!(ids.is_empty());
+}

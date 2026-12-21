@@ -5038,9 +5038,10 @@ impl Table {
             if !pin_epochs.is_empty() {
                 if self.row_expired_at(&row, ttl_now) {
                     any_dropped_at_current = true;
-                } else {
-                    live_current_rids.insert(rid);
                 }
+                // Expired winners stay indexed, so their current membership
+                // must not be overwritten by a historical pin image.
+                live_current_rids.insert(rid);
             }
             // See the rebuild comment above: TTL-expired winners are indexed
             // on purpose; expiry is applied at query time.
@@ -6350,13 +6351,14 @@ impl Table {
             return;
         }
 
-        for bitmap in self.bitmap.values_mut() {
-            bitmap.remove_row_id(old.row_id);
-            if new.row_id != old.row_id {
-                bitmap.remove_row_id(new.row_id);
-            }
-        }
-        self.index_bitmap_row(new);
+        let old_keys = self.tokenized_for_indexes(old);
+        let new_keys = self.tokenized_for_indexes(new);
+        crate::index::maintain_bitmap_secondary_on_replace(
+            &self.schema,
+            &mut self.bitmap,
+            &old_keys,
+            &new_keys,
+        );
         self.index_row_non_bitmap(new);
     }
 
@@ -12605,7 +12607,12 @@ impl Table {
             }
             join_set = RowIdSet::intersect_many(sets);
         }
-        Ok(join_set.into_sorted_vec())
+        let rids = join_set.into_sorted_vec();
+        Ok(self
+            .rows_for_rids(&rids, snapshot)?
+            .into_iter()
+            .map(|row| row.row_id.0)
+            .collect())
     }
 
     /// Like [`fk_join_row_ids`] but returns only the **cardinality** of the FK
@@ -12705,6 +12712,11 @@ impl Table {
         for rr in &self.run_refs {
             if skip_run == Some(rr.run_id) {
                 continue;
+            }
+            if let Some(&(min_rid, max_rid)) = self.run_row_id_ranges.get(&rr.run_id) {
+                if row.row_id.0 < min_rid || row.row_id.0 > max_rid {
+                    continue;
+                }
             }
             let Ok(mut reader) = self.open_reader(rr.run_id) else {
                 continue;
@@ -13427,11 +13439,31 @@ impl Table {
 
     /// Collect the set of row-ids visible in the memtable / mutable-run overlay.
     fn overlay_rid_set(&self, snapshot: Snapshot) -> HashSet<u64> {
-        let mut rows = self.memtable.visible_versions_at(snapshot);
-        rows.extend(self.mutable_run.visible_versions_at(snapshot));
+        let mut newest: HashMap<u64, Row> = HashMap::new();
+        for row in self
+            .mutable_run
+            .visible_versions_at(snapshot)
+            .into_iter()
+            .chain(self.memtable.visible_versions_at(snapshot))
+        {
+            newest
+                .entry(row.row_id.0)
+                .and_modify(|existing| {
+                    if Snapshot::version_is_newer(
+                        row.committed_epoch,
+                        row.commit_ts,
+                        existing.committed_epoch,
+                        existing.commit_ts,
+                    ) {
+                        *existing = row.clone();
+                    }
+                })
+                .or_insert(row);
+        }
+        let rows: Vec<Row> = newest.into_values().collect();
         let newer = self.rids_with_newer_run_version(&rows, snapshot);
         rows.into_iter()
-            .filter(|row| !newer.contains(&row.row_id.0))
+            .filter(|row| row.deleted || !newer.contains(&row.row_id.0))
             .map(|row| row.row_id.0)
             .collect()
     }
