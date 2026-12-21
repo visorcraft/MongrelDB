@@ -6358,16 +6358,16 @@ impl Database {
                     effective_principal.as_ref(),
                 )?;
             }
-            let pinned_snapshot = match snapshot_override {
-                Some(snapshot) => Some(self.snapshot_at_owned(snapshot.epoch)?),
+            // Pin retention for an explicit snapshot, but keep the caller's
+            // HLC watermark. Rebuilding the snapshot from the epoch receipt
+            // would drop a caller-supplied commit_ts.
+            let _snapshot_guard = match snapshot_override {
+                Some(snapshot) => Some(self.snapshot_at_owned(snapshot.epoch)?.1),
                 None => None,
             };
             let result = {
                 let mut table = lock_table_with_context(&handle, context)?;
-                let snapshot = pinned_snapshot
-                    .as_ref()
-                    .map(|(snapshot, _)| *snapshot)
-                    .unwrap_or_else(|| table.snapshot());
+                let snapshot = snapshot_override.unwrap_or_else(|| table.snapshot());
                 let allowed = self.allowed_row_ids_locked(
                     table_name,
                     &table,
@@ -6672,7 +6672,9 @@ impl Database {
             handle.lock()
         };
         let (snapshot, snapshot_guard) = if let Some(snapshot) = snapshot_override {
-            self.snapshot_at_owned(snapshot.epoch)?
+            // Pin the epoch for retention, but keep the caller's HLC watermark.
+            let guard = self.snapshot_at_owned(snapshot.epoch)?.1;
+            (snapshot, guard)
         } else {
             let snapshot = table.snapshot();
             let guard = self.snapshots.register_owned(snapshot.epoch);
