@@ -6199,17 +6199,7 @@ impl Table {
     }
 
     fn index_replaced_or_new_row_skipping(&mut self, row: &Row, skip_run: Option<u128>) {
-        let previous = self
-            .inspect_row_at_skipping_run(row.row_id, Snapshot::unbounded(), skip_run)
-            .filter(|old| {
-                !old.deleted
-                    && Snapshot::version_is_newer(
-                        row.committed_epoch,
-                        row.commit_ts,
-                        old.committed_epoch,
-                        old.commit_ts,
-                    )
-            });
+        let previous = self.previous_live_image(row, skip_run);
         if let Some(old) = previous {
             self.maintain_indexes_on_pk_replace(&old, row);
         } else {
@@ -7012,7 +7002,33 @@ impl Table {
         snapshot: Snapshot,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<bool> {
+        if self.has_pending_mutations() {
+            return Ok(true);
+        }
         self.snapshot_is_historical(snapshot, context)
+    }
+
+    /// Live indexes include uncommitted puts. A current snapshot still
+    /// materializes the previously committed image, so pending bitmap
+    /// candidates must be rechecked against that visible row.
+    fn revalidate_pending_bitmap_candidates(
+        &self,
+        set: RowIdSet,
+        condition: &crate::query::Condition,
+        snapshot: Snapshot,
+    ) -> Result<RowIdSet> {
+        if !self.has_pending_mutations() {
+            return Ok(set);
+        }
+        let mut kept = Vec::new();
+        for rid in set.into_sorted_vec() {
+            if let Some(row) = self.get(RowId(rid), snapshot) {
+                if condition_matches_row(condition, &row, &self.schema) {
+                    kept.push(rid);
+                }
+            }
+        }
+        Ok(RowIdSet::from_unsorted(kept))
     }
 
     fn scan_visible_bitmap_keys(
@@ -12449,6 +12465,61 @@ impl Table {
     /// [`Self::get`] (which collapses tombstones and TTL-expired rows into
     /// `None`). Used by [`Self::resolve_pk_with_hot_fallback`] so the
     /// fallback reason can distinguish Tombstone from TtlExpired.
+    /// Newest live or TTL-expired image of `row` that is strictly older than
+    /// `row` itself. Tombstones are skipped so a delete followed by reinsertion
+    /// of the same row id can still drop the pre-delete bitmap key.
+    fn previous_live_image(&self, row: &Row, skip_run: Option<u128>) -> Option<Row> {
+        let mut best: Option<Row> = None;
+        let mut consider = |candidate: Row| {
+            if candidate.deleted
+                || !Snapshot::version_is_newer(
+                    row.committed_epoch,
+                    row.commit_ts,
+                    candidate.committed_epoch,
+                    candidate.commit_ts,
+                )
+            {
+                return;
+            }
+            if best.as_ref().is_none_or(|current| {
+                Snapshot::version_is_newer(
+                    candidate.committed_epoch,
+                    candidate.commit_ts,
+                    current.committed_epoch,
+                    current.commit_ts,
+                )
+            }) {
+                best = Some(candidate);
+            }
+        };
+        if let Some((_, candidate)) = self
+            .memtable
+            .get_version_at(row.row_id, Snapshot::unbounded())
+        {
+            consider(candidate);
+        }
+        if let Some((_, candidate)) = self
+            .mutable_run
+            .get_version_at(row.row_id, Snapshot::unbounded())
+        {
+            consider(candidate);
+        }
+        for rr in &self.run_refs {
+            if skip_run == Some(rr.run_id) {
+                continue;
+            }
+            let Ok(mut reader) = self.open_reader(rr.run_id) else {
+                continue;
+            };
+            if let Ok(Some((_, candidate))) =
+                reader.get_version_stamp_at(row.row_id, Snapshot::unbounded())
+            {
+                consider(candidate);
+            }
+        }
+        best
+    }
+
     fn inspect_row_at(&self, rid: RowId, snapshot: Snapshot) -> Option<crate::memtable::Row> {
         self.inspect_row_at_skipping_run(rid, snapshot, None)
     }
@@ -12713,17 +12784,26 @@ impl Table {
                         // every matching cell here made a 50k-row equality filter
                         // dominate the hybrid retrieval benchmark.
                         let lookup = self.index_lookup_key_bytes(*column_id, value);
-                        self.bitmap
+                        let set = self
+                            .bitmap
                             .get(column_id)
                             .map(|b| b.get_row_id_set(&lookup))
-                            .unwrap_or_else(RowIdSet::empty)
+                            .unwrap_or_else(RowIdSet::empty);
+                        self.revalidate_pending_bitmap_candidates(
+                            set,
+                            &crate::query::Condition::BitmapEq {
+                                column_id: *column_id,
+                                value: value.clone(),
+                            },
+                            snapshot,
+                        )?
                     }
                 }
                 Condition::BitmapIn { column_id, values } => {
                     if self.bitmap_needs_snapshot_scan(snapshot, context)? {
                         self.scan_visible_bitmap_keys(*column_id, values, snapshot, context)?
                     } else {
-                        if let Some(b) = self.bitmap.get(column_id) {
+                        let set = if let Some(b) = self.bitmap.get(column_id) {
                             let lookups: Vec<Vec<u8>> = values
                                 .iter()
                                 .map(|v| self.index_lookup_key_bytes(*column_id, v))
@@ -12731,7 +12811,15 @@ impl Table {
                             b.union_keys_row_id_set(lookups.iter().map(Vec::as_slice))
                         } else {
                             RowIdSet::empty()
-                        }
+                        };
+                        self.revalidate_pending_bitmap_candidates(
+                            set,
+                            &crate::query::Condition::BitmapIn {
+                                column_id: *column_id,
+                                values: values.clone(),
+                            },
+                            snapshot,
+                        )?
                     }
                 }
                 Condition::BytesPrefix { column_id, prefix } => {
@@ -12748,7 +12836,15 @@ impl Table {
                             .into_iter()
                             .filter(|key| key.starts_with(&lookup_prefix))
                             .collect();
-                        b.union_keys_row_id_set(matching.iter().map(Vec::as_slice))
+                        let set = b.union_keys_row_id_set(matching.iter().map(Vec::as_slice));
+                        self.revalidate_pending_bitmap_candidates(
+                            set,
+                            &crate::query::Condition::BytesPrefix {
+                                column_id: *column_id,
+                                prefix: prefix.clone(),
+                            },
+                            snapshot,
+                        )?
                     } else {
                         RowIdSet::empty()
                     }
@@ -15307,10 +15403,19 @@ impl Table {
                         )?
                     } else {
                         let lookup = self.index_lookup_key_bytes(*column_id, value);
-                        self.bitmap
+                        let set = self
+                            .bitmap
                             .get(column_id)
                             .map(|b| b.get_row_id_set(&lookup))
-                            .unwrap_or_else(RowIdSet::empty)
+                            .unwrap_or_else(RowIdSet::empty);
+                        self.revalidate_pending_bitmap_candidates(
+                            set,
+                            &crate::query::Condition::BitmapEq {
+                                column_id: *column_id,
+                                value: value.clone(),
+                            },
+                            snapshot,
+                        )?
                     }
                 }
                 Condition::BitmapIn { column_id, values } => {
@@ -15321,7 +15426,15 @@ impl Table {
                             .iter()
                             .map(|v| self.index_lookup_key_bytes(*column_id, v))
                             .collect();
-                        b.union_keys_row_id_set(lookups.iter().map(Vec::as_slice))
+                        let set = b.union_keys_row_id_set(lookups.iter().map(Vec::as_slice));
+                        self.revalidate_pending_bitmap_candidates(
+                            set,
+                            &crate::query::Condition::BitmapIn {
+                                column_id: *column_id,
+                                values: values.clone(),
+                            },
+                            snapshot,
+                        )?
                     } else {
                         RowIdSet::empty()
                     }
@@ -15336,7 +15449,15 @@ impl Table {
                             .into_iter()
                             .filter(|key| key.starts_with(&lookup_prefix))
                             .collect();
-                        b.union_keys_row_id_set(matching.iter().map(Vec::as_slice))
+                        let set = b.union_keys_row_id_set(matching.iter().map(Vec::as_slice));
+                        self.revalidate_pending_bitmap_candidates(
+                            set,
+                            &crate::query::Condition::BytesPrefix {
+                                column_id: *column_id,
+                                prefix: prefix.clone(),
+                            },
+                            snapshot,
+                        )?
                     } else {
                         RowIdSet::empty()
                     }
