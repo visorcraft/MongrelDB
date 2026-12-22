@@ -30,6 +30,10 @@ def main() -> None:
     log.with_name(log.name + ".duration-ms").write_text(f"{duration_ms}\n")
     if status:
         raise SystemExit(status)
+    # Successful commands such as `cargo fmt --check` are silent. Certification
+    # rejects empty evidence files, so record an explicit success marker.
+    if log.stat().st_size == 0:
+        log.write_text("ok\n", encoding="utf-8")
 
 
 if __name__ == "__main__":
