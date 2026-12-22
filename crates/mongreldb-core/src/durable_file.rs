@@ -2085,6 +2085,134 @@ where
     }
 }
 
+#[cfg(windows)]
+fn windows_movefile(source: &Path, destination: &Path, replace: bool) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::{
+        MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
+    };
+
+    let source = source
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let destination = destination
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect::<Vec<_>>();
+    let mut flags = MOVEFILE_WRITE_THROUGH;
+    if replace {
+        flags |= MOVEFILE_REPLACE_EXISTING;
+    }
+    let result = unsafe { MoveFileExW(source.as_ptr(), destination.as_ptr(), flags) };
+    if result == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_posix_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileRenameInfoEx, SetFileInformationByHandle, FILE_RENAME_INFO,
+    };
+
+    const FILE_RENAME_FLAG_REPLACE_IF_EXISTS: u32 = 0x1;
+    const FILE_RENAME_FLAG_POSIX_SEMANTICS: u32 = 0x2;
+
+    let destination = if destination.is_absolute() {
+        destination.to_path_buf()
+    } else {
+        std::env::current_dir()?.join(destination)
+    };
+    let dest_text = destination.to_string_lossy();
+    let dest_text = dest_text
+        .strip_prefix(r"\\?\")
+        .unwrap_or(dest_text.as_ref());
+    let dest_wide: Vec<u16> = std::ffi::OsStr::new(dest_text).encode_wide().collect();
+    let name_bytes = dest_wide
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "rename path is too long"))?;
+    let mut buffer = vec![0_u8; std::mem::size_of::<FILE_RENAME_INFO>() + name_bytes];
+    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    unsafe {
+        (*info).Anonymous.Flags =
+            FILE_RENAME_FLAG_REPLACE_IF_EXISTS | FILE_RENAME_FLAG_POSIX_SEMANTICS;
+        (*info).RootDirectory = std::ptr::null_mut();
+        (*info).FileNameLength = name_bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            dest_wide.as_ptr(),
+            (*info).FileName.as_mut_ptr(),
+            dest_wide.len(),
+        );
+    }
+
+    let source_handle = open_windows_for_delete(source)?;
+    let renamed = unsafe {
+        SetFileInformationByHandle(
+            source_handle.as_raw_handle(),
+            FileRenameInfoEx,
+            info.cast(),
+            buffer.len() as u32,
+        )
+    };
+    if renamed == 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(windows)]
+fn windows_replace_open_destination(source: &Path, destination: &Path) -> io::Result<()> {
+    // Move the live destination aside first so existing readers keep their
+    // handles, then publish the replacement at the original name.
+    let aside = destination.with_file_name(format!(
+        ".{}.replacing-{}-{}",
+        destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("file"),
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|duration| duration.as_nanos())
+            .unwrap_or(0)
+    ));
+    windows_movefile(destination, &aside, false)?;
+    if let Err(error) = windows_movefile(source, destination, false) {
+        let _ = windows_movefile(&aside, destination, false);
+        return Err(error);
+    }
+    if let Ok(file) = open_windows_for_delete(&aside) {
+        let _ = delete_windows_handle(file);
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn windows_replace(source: &Path, destination: &Path) -> io::Result<()> {
+    match windows_movefile(source, destination, true) {
+        Ok(()) => Ok(()),
+        Err(error) if error.raw_os_error() == Some(5) && destination.is_file() => {
+            match windows_posix_replace(source, destination) {
+                Ok(()) => Ok(()),
+                Err(posix_error) if posix_error.raw_os_error() == Some(5) => {
+                    windows_replace_open_destination(source, destination)
+                }
+                Err(posix_error) => Err(posix_error),
+            }
+        }
+        Err(error) => Err(error),
+    }
+}
+
 /// Flush directory metadata on every supported platform.
 pub(crate) fn sync_directory(path: &Path) -> io::Result<()> {
     mongreldb_types::durability::sync_directory(path)
@@ -2118,32 +2246,14 @@ where
 
     #[cfg(windows)]
     {
-        use std::os::windows::ffi::OsStrExt;
-        use windows_sys::Win32::Storage::FileSystem::{
-            MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
-        };
-
-        let source = source
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let destination = destination
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect::<Vec<_>>();
-        let result = unsafe {
-            MoveFileExW(
-                source.as_ptr(),
-                destination.as_ptr(),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )
-        };
-        if result == 0 {
-            return Err(io::Error::last_os_error());
-        }
+        // MoveFileEx(REPLACE_EXISTING) returns ERROR_ACCESS_DENIED when the
+        // destination is still open, even if that handle shared delete. Lazy
+        // v8 checkpoint readers keep `_idx/global.idx` open, so replacement
+        // falls back to POSIX rename or an aside-and-publish sequence that
+        // leaves existing handles reading the old file.
+        windows_replace(source, destination)?;
         after_publish();
+        sync_parent(destination)?;
         Ok(())
     }
 
@@ -2196,6 +2306,20 @@ mod common_tests {
             .unwrap();
         assert!(bytes == [b'a'; 32] || bytes == [b'b'; 32]);
         assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn atomic_replace_succeeds_while_destination_handle_is_open() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = DurableRoot::open(directory.path()).unwrap();
+        root.write_atomic("global.idx", b"v1").unwrap();
+        let held = root.open_regular("global.idx").unwrap();
+        root.write_atomic("global.idx", b"v2").unwrap();
+        drop(held);
+        assert_eq!(
+            std::fs::read(directory.path().join("global.idx")).unwrap(),
+            b"v2"
+        );
     }
 }
 

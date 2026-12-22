@@ -1516,7 +1516,8 @@ fn concurrent_checkpoint_replacement_keeps_lazy_reads_intact() {
         )
         .unwrap();
     assert_eq!(fm_new.len(), 1);
-    assert!(db.check().is_empty());
+    let issues = db.check();
+    assert!(issues.is_empty(), "db.check() issues: {issues:?}");
 
     // Reopening from the newly published v8 checkpoint lazily loads fresh
     // unread blocks from the replacement file as well.
