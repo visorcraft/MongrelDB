@@ -103,6 +103,12 @@ jobs:
     name: Full tests (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 180
+    env:
+      # Debug PDBs for the full workspace exhaust GitHub-hosted Windows disks
+      # and can hit the MSVC program-database size limit.
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "line-tables-only"
+      CARGO_PROFILE_TEST_DEBUG: "0"
     strategy:
       fail-fast: false
       matrix:
@@ -139,10 +145,25 @@ jobs:
             /opt/homebrew/Caskroom || true
           brew cleanup -s || true
           df -h
+      - name: Free disk space
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -eux
+          df -h || true
+          rm -rf \
+            "/c/Program Files (x86)/Android" \
+            /c/Android \
+            /c/hostedtoolcache/windows/CodeQL \
+            /c/hostedtoolcache/windows/Java_Temurin-Hotspot_jdk \
+            "/c/Program Files/dotnet" \
+            /usr/share/dotnet || true
+          docker system prune -af || true
+          df -h || true
       - if: runner.os == 'macOS'
-        run: cargo test --workspace --all-features
+        run: cargo test --workspace --all-features --exclude mongreldb-perf
       - if: runner.os == 'Windows'
-        run: cargo test --workspace --all-features -- --test-threads=1
+        run: cargo test --workspace --all-features --exclude mongreldb-perf -- --test-threads=1
 
   mysql-migration:
     name: Real MySQL migration
