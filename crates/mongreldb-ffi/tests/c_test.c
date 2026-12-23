@@ -1,25 +1,64 @@
 /*
  * C smoke test for the mongreldb-ffi C ABI.
  *
- * Compiled by the `cc` crate in tests/c_smoke_test.rs and linked against
- * libmongreldb_ffi. Exercises the full create → schema → put → query →
- * transaction → auth lifecycle through pure C.
+ * Compiled by tests/c_smoke_test.rs and linked against libmongreldb.
+ * Exercises the full create → schema → put → query → transaction → auth
+ * lifecycle through pure C.
  */
 #if defined(__APPLE__)
 #define _DARWIN_C_SOURCE
 #endif
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#endif
 
 #include "mongreldb.h"
-#include <dirent.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <assert.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <dirent.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <assert.h>
+#endif
 
 static void remove_tree(const char *path) {
+#ifdef _WIN32
+    DWORD attrs = GetFileAttributesA(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES) {
+        return;
+    }
+    if (attrs & FILE_ATTRIBUTE_DIRECTORY) {
+        char pattern[MAX_PATH];
+        WIN32_FIND_DATAA entry;
+        HANDLE find;
+        snprintf(pattern, sizeof(pattern), "%s\\*", path);
+        find = FindFirstFileA(pattern, &entry);
+        if (find != INVALID_HANDLE_VALUE) {
+            do {
+                if (strcmp(entry.cFileName, ".") == 0 || strcmp(entry.cFileName, "..") == 0) {
+                    continue;
+                }
+                size_t len = strlen(path) + 1 + strlen(entry.cFileName) + 1;
+                char *child = (char *)malloc(len);
+                if (child) {
+                    snprintf(child, len, "%s\\%s", path, entry.cFileName);
+                    remove_tree(child);
+                    free(child);
+                }
+            } while (FindNextFileA(find, &entry));
+            FindClose(find);
+        }
+        RemoveDirectoryA(path);
+    } else {
+        SetFileAttributesA(path, FILE_ATTRIBUTE_NORMAL);
+        DeleteFileA(path);
+    }
+#else
     struct stat st;
     if (lstat(path, &st) != 0) {
         return;
@@ -46,6 +85,43 @@ static void remove_tree(const char *path) {
     } else {
         unlink(path);
     }
+#endif
+}
+
+static int make_temp_dir(char *out, size_t out_len, const char *prefix) {
+#ifdef _WIN32
+    char temp[MAX_PATH];
+    DWORD n = GetTempPathA(MAX_PATH, temp);
+    if (n == 0 || n >= MAX_PATH) {
+        return -1;
+    }
+    for (int attempt = 0; attempt < 64; attempt++) {
+        int written = snprintf(
+            out,
+            out_len,
+            "%s%s_%lu_%d",
+            temp,
+            prefix,
+            (unsigned long)GetCurrentProcessId(),
+            attempt);
+        if (written < 0 || (size_t)written >= out_len) {
+            return -1;
+        }
+        if (CreateDirectoryA(out, NULL)) {
+            return 0;
+        }
+        if (GetLastError() != ERROR_ALREADY_EXISTS) {
+            return -1;
+        }
+    }
+    return -1;
+#else
+    int written = snprintf(out, out_len, "/tmp/%s_XXXXXX", prefix);
+    if (written < 0 || (size_t)written >= out_len) {
+        return -1;
+    }
+    return mkdtemp(out) ? 0 : -1;
+#endif
 }
 
 #define CHECK(call) do { \
@@ -56,12 +132,14 @@ static void remove_tree(const char *path) {
     } \
 } while(0)
 
-static char test_db_dir[] = "/tmp/mdb_c_test_XXXXXX";
+static char test_db_dir[512];
 
 static mongreldb_database_t *create_test_db(void) {
-    char *dir = mkdtemp(test_db_dir);
-    if (!dir) { perror("mkdtemp"); exit(1); }
-    mongreldb_database_t *db = mongreldb_create(dir);
+    if (make_temp_dir(test_db_dir, sizeof(test_db_dir), "mdb_c_test") != 0) {
+        perror("make_temp_dir");
+        exit(1);
+    }
+    mongreldb_database_t *db = mongreldb_create(test_db_dir);
     if (!db) {
         fprintf(stderr, "create failed: %s\n", mongreldb_last_error());
         exit(1);
@@ -200,9 +278,11 @@ static mongreldb_result_t *ann_query(mongreldb_table_t *table, const float embed
 }
 
 static void test_authenticated_native_reads(void) {
-    char tmpl[] = "/tmp/mdb_c_auth_test_XXXXXX";
-    char *dir = mkdtemp(tmpl);
-    if (!dir) { perror("mkdtemp"); exit(1); }
+    char dir[512];
+    if (make_temp_dir(dir, sizeof(dir), "mdb_c_auth_test") != 0) {
+        perror("make_temp_dir");
+        exit(1);
+    }
 
     mongreldb_database_t *admin =
         mongreldb_create_with_credentials(dir, "admin", "admin-pw");
@@ -615,9 +695,8 @@ int main(void) {
     /* ── 20. v0.68.0 checkpoint, gc, retention, flush, txn_put_batch,
      *        bulk_load, and sparse_encode_text_v1 ───────────────────────── */
     {
-        char v68_dir[] = "/tmp/mdb_c_v68_XXXXXX";
-        char *dir = mkdtemp(v68_dir);
-        assert(dir != NULL);
+        char dir[512];
+        assert(make_temp_dir(dir, sizeof(dir), "mdb_c_v68") == 0);
         mongreldb_database_t *vdb = mongreldb_create(dir);
         assert(vdb != NULL);
 
