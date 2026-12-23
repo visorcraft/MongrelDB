@@ -97,6 +97,14 @@ async fn external_mysql_driver_uses_tls_auth_query_prepare_and_transactions() {
         }
         connected.expect("native listener did not start")
     };
+    // opensrv-mysql's default scramble. A native preflight separates catalog
+    // proof verification from the MySQL handshake if the wire login fails.
+    let salt = b";X,po_k}>o6^Wz!/kM}N";
+    let proof = mysql_caching_sha2_proof("wire-password", salt);
+    native_client
+        .authenticate_mysql_caching_sha2("wire-user", salt, &proof)
+        .await
+        .expect("native MySQL caching_sha2_password preflight");
 
     let wire_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let wire_address = wire_listener.local_addr().unwrap();
@@ -150,7 +158,12 @@ async fn external_mysql_driver_uses_tls_auth_query_prepare_and_transactions() {
                 break;
             }
             Err(error) => {
-                last_error = Some(error.to_string());
+                let message = error.to_string();
+                let auth_failed = message.contains("Authenticate failed");
+                last_error = Some(message);
+                if auth_failed {
+                    break;
+                }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         }
@@ -240,4 +253,20 @@ async fn external_mysql_driver_uses_tls_auth_query_prepare_and_transactions() {
     );
     native_shutdown_tx.send(()).unwrap();
     native_server.await.unwrap().unwrap();
+}
+
+fn mysql_caching_sha2_proof(password: &str, nonce: &[u8]) -> [u8; 32] {
+    use sha2::{Digest, Sha256};
+
+    let stage1 = Sha256::digest(password.as_bytes());
+    let stage2 = Sha256::digest(stage1);
+    let mask = Sha256::new()
+        .chain_update(stage2)
+        .chain_update(nonce)
+        .finalize();
+    let mut proof = [0_u8; 32];
+    for (output, (left, right)) in proof.iter_mut().zip(stage1.iter().zip(mask)) {
+        *output = left ^ right;
+    }
+    proof
 }

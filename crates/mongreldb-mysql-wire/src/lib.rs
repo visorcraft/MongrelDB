@@ -324,7 +324,14 @@ where
                 *self.session.lock().await = Some(session);
                 true
             }
-            Err(_) => false,
+            Err(error) => {
+                note_connection_error(format!(
+                    "mysql auth failed: user={username} salt_len={} proof_len={} native={error}",
+                    salt.len(),
+                    auth_data.len()
+                ));
+                false
+            }
         }
     }
 
