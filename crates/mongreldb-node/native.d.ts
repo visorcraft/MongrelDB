@@ -597,6 +597,11 @@ export declare class Database {
    */
   tableColumnSpecs(name: string): Array<ColumnSpec>
   /**
+   * Return the physical secondary index specs of a table as they exist in
+   * the database.
+   */
+  tableIndexSpecs(name: string): Array<IndexSpec>
+  /**
    * Add a column to an existing table. The column must be nullable or supply
    * a default value so existing rows can be evolved safely.
    */

@@ -708,6 +708,18 @@ impl IndexDef {
                 self.name
             )));
         }
+        if let Some(options) = &self.options.bm25 {
+            if !options.k1.is_finite()
+                || options.k1 < 0.0
+                || !options.b.is_finite()
+                || !(0.0..=1.0).contains(&options.b)
+            {
+                return Err(MongrelError::Schema(format!(
+                    "invalid BM25 options for index {} (k1 must be finite and >= 0, b must be finite and in 0..=1)",
+                    self.name
+                )));
+            }
+        }
         Ok(())
     }
 }
@@ -2347,5 +2359,34 @@ mod tests {
         assert!(schema
             .validate_single_cell(&col, None, &Value::Null)
             .is_err());
+    }
+
+    #[test]
+    fn bm25_options_validate_k1_and_b_bounds() {
+        let bm25_def = |k1: f32, b: f32| IndexDef {
+            name: "idx_bm25".into(),
+            column_id: 2,
+            kind: IndexKind::Bm25,
+            predicate: None,
+            options: IndexOptions {
+                bm25: Some(crate::index::Bm25Options {
+                    k1,
+                    b,
+                    analyzer: crate::index::AnalyzerConfig::default(),
+                }),
+                ..IndexOptions::default()
+            },
+        };
+        assert!(bm25_def(1.2, 0.75).validate_options().is_ok());
+        assert!(bm25_def(0.0, 0.0).validate_options().is_ok());
+        assert!(bm25_def(2.5, 1.0).validate_options().is_ok());
+        assert!(bm25_def(-0.1, 0.75).validate_options().is_err());
+        assert!(bm25_def(f32::NAN, 0.75).validate_options().is_err());
+        assert!(bm25_def(f32::INFINITY, 0.75).validate_options().is_err());
+        assert!(bm25_def(f32::NEG_INFINITY, 0.75).validate_options().is_err());
+        assert!(bm25_def(1.2, -0.01).validate_options().is_err());
+        assert!(bm25_def(1.2, 1.01).validate_options().is_err());
+        assert!(bm25_def(1.2, f32::NAN).validate_options().is_err());
+        assert!(bm25_def(1.2, f32::INFINITY).validate_options().is_err());
     }
 }

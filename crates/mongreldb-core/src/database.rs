@@ -11212,6 +11212,12 @@ impl Database {
         self.active_txns.register(epoch)
     }
 
+    /// Pin a transaction's begin snapshot in `SnapshotRegistry` so GC and
+    /// `snapshot_at_owned` retain the epoch for the transaction's lifetime.
+    pub(crate) fn register_snapshot(&self, epoch: Epoch) -> SnapshotGuard<'_> {
+        self.snapshots.register(epoch)
+    }
+
     fn fill_auto_increment_for_staging(
         &self,
         txn_id: u64,

@@ -865,6 +865,98 @@ int main(void) {
         remove_tree(dir);
     }
     printf("20. checkpoint, gc, retention, flush, txn_put_batch, bulk_load, sparse_encode_text_v1\n");
+
+    /* 21. In-engine BM25 index (v4 options) + hybrid search BM25 retriever. */
+    {
+        char dir[256];
+        snprintf(dir, sizeof(dir), "/tmp/mongreldb_c_bm25_%ld", (long)getpid());
+        remove_tree(dir);
+
+        mongreldb_database_t *bdb = mongreldb_create(dir);
+        assert(bdb != NULL);
+
+        mongreldb_schema_builder_t *bsb = mongreldb_schema_begin();
+        mongreldb_column_def c_id = {
+            .id = 1, .name = "id", .ty = MDB_TYPE_INT64, .flags = MDB_COL_PRIMARY_KEY
+        };
+        mongreldb_column_def c_body = {
+            .id = 2, .name = "body", .ty = MDB_TYPE_BYTES, .flags = 0
+        };
+        CHECK(mongreldb_schema_add_column(bsb, &c_id));
+        CHECK(mongreldb_schema_add_column(bsb, &c_body));
+
+        mongreldb_index_def idx_bm25 = {
+            .name = "docs_body_bm25", .column_id = 2, .kind = MDB_INDEX_BM25
+        };
+        mongreldb_index_options_v3 opts = {0};
+        opts.struct_size = sizeof(opts);
+        opts.version = 3;
+        opts.bm25_has_k1 = 1;
+        opts.bm25_k1 = 1.5f;
+        opts.bm25_has_b = 1;
+        opts.bm25_b = 0.6f;
+        opts.bm25_has_lowercase = 1;
+        opts.bm25_lowercase = 0;
+        opts.bm25_has_stemming = 1;
+        opts.bm25_stemming = 1;
+        CHECK(mongreldb_schema_add_index_v4(bsb, &idx_bm25, &opts));
+
+        mongreldb_schema_t *bsch = mongreldb_schema_build(bsb);
+        assert(bsch != NULL);
+        mongreldb_schema_builder_free(bsb);
+        uint64_t bm25_tid = 0;
+        CHECK(mongreldb_create_table(bdb, "docs", bsch, &bm25_tid));
+
+        mongreldb_table_t *bt = mongreldb_database_table(bdb, "docs");
+        assert(bt != NULL);
+
+        const char *doc1 = "Portfolio losses after earnings";
+        const char *doc2 = "portfolio gains in lowercase";
+        const char *doc3 = "sunny weather and travel plans";
+        const char *docs[3] = { doc1, doc2, doc3 };
+        for (int i = 0; i < 3; i++) {
+            mongreldb_cell_input cells[2] = {
+                { .column_id = 1, .value = { .tag = MDB_VALUE_INT64, .v.i64 = i + 1 } },
+                { .column_id = 2, .value = { .tag = MDB_VALUE_BYTES, .v.bytes = {
+                    .data = (const uint8_t *)docs[i], .len = strlen(docs[i])
+                } } },
+            };
+            mongreldb_cell_input_array arr = { .data = cells, .len = 2 };
+            uint64_t row_id = 0;
+            CHECK(mongreldb_table_put(bt, &arr, &row_id));
+        }
+
+        mongreldb_retriever ret = {0};
+        ret.kind = MDB_RETRIEVER_BM25;
+        ret.column_id = 2;
+        ret.name = "bm25";
+        ret.weight = 1.0;
+        ret.k = 2;
+        ret.bm25_query = "Portfolio";
+
+        mongreldb_search_request req = {0};
+        req.retrievers.data = &ret;
+        req.retrievers.len = 1;
+        req.fusion.kind = MDB_FUSION_RECIPROCAL_RANK;
+        req.fusion.reciprocal_rank_constant = 60;
+        req.limit = 2;
+
+        mongreldb_result_t *res = mongreldb_table_search(bt, &req);
+        assert(res != NULL);
+        assert(mongreldb_result_count(res) == 1);
+        mongreldb_row hit_row = {0};
+        CHECK(mongreldb_result_row(res, 0, &hit_row));
+        mongreldb_cell id_cell = {0};
+        CHECK(mongreldb_row_cell(&hit_row, 0, &id_cell));
+        assert(id_cell.value.tag == MDB_VALUE_INT64);
+        assert(id_cell.value.v.i64 == 1);
+        mongreldb_result_free(res);
+
+        mongreldb_table_free(bt);
+        mongreldb_database_free(bdb);
+        remove_tree(dir);
+    }
+    printf("21. BM25 index (v4 options) + mongreldb_table_search MDB_RETRIEVER_BM25\n");
     printf("\nAll C smoke tests passed!\n");
     return 0;
 }

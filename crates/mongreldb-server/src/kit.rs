@@ -55,7 +55,7 @@ fn max_ai_fused_candidates() -> usize {
         .unwrap_or(mongreldb_core::query::MAX_FUSED_CANDIDATES)
 }
 
-fn ai_execution_options(
+pub(crate) fn ai_execution_options(
     deadline_ms: Option<u64>,
     max_work: Option<usize>,
 ) -> Result<
@@ -1723,7 +1723,7 @@ pub async fn kit_create_table(
     }
 }
 
-fn kit_bad_request(message: String) -> Response {
+pub(crate) fn kit_bad_request(message: String) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(KitErrorEnvelope {
@@ -1734,7 +1734,7 @@ fn kit_bad_request(message: String) -> Response {
         .into_response()
 }
 
-fn kit_core_error(error: &MongrelError) -> Response {
+pub(crate) fn kit_core_error(error: &MongrelError) -> Response {
     if let Some(response) = durable_core_error_response(error) {
         return response;
     }
@@ -2238,7 +2238,7 @@ impl JsonRetriever {
         }
     }
 
-    fn to_core(&self) -> Result<Retriever, String> {
+    pub(crate) fn to_core(&self) -> Result<Retriever, String> {
         Ok(match self {
             Self::Ann {
                 column_id,
@@ -2289,7 +2289,7 @@ fn set_member(value: &Jval) -> Result<SetMember, String> {
     }
 }
 
-fn retriever_score_json(score: RetrieverScore) -> Jval {
+pub(crate) fn retriever_score_json(score: RetrieverScore) -> Jval {
     match score {
         RetrieverScore::AnnHammingDistance(value) => {
             json!({"kind":"ann_hamming_distance","value":value})
@@ -2434,11 +2434,22 @@ pub async fn kit_retrieve(
     OptionalPrincipal(principal): OptionalPrincipal,
     Json(req): Json<KitRetrieveRequest>,
 ) -> Response {
+    let principal = request_principal(&state, &principal);
+    #[cfg(feature = "cluster")]
+    if state.is_cluster_mode() {
+        if let Some(response) =
+            crate::cluster_data_plane::try_kit_retrieve(&state, principal.as_ref(), &req).await
+        {
+            return response;
+        }
+        if let Some(response) = crate::refuse_cluster_standalone_data_plane(&state) {
+            return response;
+        }
+    }
     let (timeout, context) = match ai_execution_options(req.deadline_ms, req.max_work) {
         Ok(options) => options,
         Err(error) => return kit_core_error(&error),
     };
-    let principal = request_principal(&state, &principal);
     let column_id = req.retriever.column_id();
     if let Err(error) = state.db().require_columns_for(
         &req.table,
@@ -2946,19 +2957,21 @@ pub async fn kit_search(
     OptionalPrincipal(principal): OptionalPrincipal,
     Json(req): Json<KitSearchRequest>,
 ) -> Response {
+    let principal = request_principal(&state, &principal);
     // P0.2 / P0.8: cluster mode serves tablet_rows with hybrid fusion when
     // multiple retrievers are present (fuse_distributed_hits → merge_hybrid_contributions).
     // Never open standalone AppState.db for Kit search.
     #[cfg(feature = "cluster")]
     if state.is_cluster_mode() {
-        if let Some(response) = crate::cluster_data_plane::try_kit_search(&state, &req).await {
+        if let Some(response) =
+            crate::cluster_data_plane::try_kit_search(&state, principal.as_ref(), &req).await
+        {
             return response;
         }
         if let Some(response) = crate::refuse_cluster_standalone_data_plane(&state) {
             return response;
         }
     }
-    let principal = request_principal(&state, &principal);
     if req.explain {
         if let Err(error) = state
             .db()
@@ -3306,7 +3319,10 @@ pub async fn kit_query(
     .into_response()
 }
 
-fn parse_condition(c: &JsonCondition, schema: &Schema) -> std::result::Result<Condition, String> {
+pub(crate) fn parse_condition(
+    c: &JsonCondition,
+    schema: &Schema,
+) -> std::result::Result<Condition, String> {
     Ok(match c {
         JsonCondition::Pk { value } => {
             let pk = schema.primary_key().ok_or("table has no primary key")?;

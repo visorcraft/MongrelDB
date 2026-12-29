@@ -204,10 +204,13 @@ fn english_stopwords() -> &'static HashSet<&'static str> {
 
 /// Classic Porter stemmer for English ASCII tokens. Non-ASCII tokens pass
 /// through unchanged so the analyzer stays deterministic on mixed text.
+/// Preserves ASCII casing when the input contains uppercase letters so
+/// `lowercase: false, stemming: true` retains case distinctions.
 pub fn porter_stem(token: &str) -> String {
     if !token.is_ascii() || token.len() <= 2 {
         return token.to_string();
     }
+    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
     let mut word = token.to_ascii_lowercase();
     step1a(&mut word);
     step1b(&mut word);
@@ -216,7 +219,38 @@ pub fn porter_stem(token: &str) -> String {
     step3(&mut word);
     step4(&mut word);
     step5(&mut word);
-    word
+    if !has_upper {
+        return word;
+    }
+    restore_ascii_case(token, &word)
+}
+
+fn restore_ascii_case(original: &str, stemmed: &str) -> String {
+    let orig = original.as_bytes();
+    let mut saw_alpha = false;
+    let mut all_upper = true;
+    for b in orig {
+        if b.is_ascii_alphabetic() {
+            saw_alpha = true;
+            if !b.is_ascii_uppercase() {
+                all_upper = false;
+                break;
+            }
+        }
+    }
+    if saw_alpha && all_upper {
+        return stemmed.to_ascii_uppercase();
+    }
+    let mut out = String::with_capacity(stemmed.len());
+    for (idx, b) in stemmed.bytes().enumerate() {
+        let ch = if orig.get(idx).is_some_and(|c| c.is_ascii_uppercase()) {
+            b.to_ascii_uppercase()
+        } else {
+            b
+        };
+        out.push(ch as char);
+    }
+    out
 }
 
 fn is_consonant(bytes: &[u8], i: usize) -> bool {
@@ -447,5 +481,19 @@ mod tests {
         assert_eq!(porter_stem("cats"), "cat");
         assert_eq!(porter_stem("agreed"), "agre");
         assert_eq!(porter_stem("disabled"), "disabl");
+    }
+
+    #[test]
+    fn disabled_lowercasing_preserves_case_with_stemming() {
+        let config = AnalyzerConfig {
+            lowercase: false,
+            stopwords: true,
+            stemming: true,
+        };
+        let terms = analyze_text("Running running RUNNING Stocks stocks", &config);
+        assert_eq!(terms, vec!["Run", "run", "RUN", "Stock", "stock"]);
+        assert_eq!(porter_stem("Hoping"), "Hope");
+        assert_eq!(porter_stem("HOPING"), "HOPE");
+        assert_eq!(porter_stem("iPhones"), "iPhon");
     }
 }

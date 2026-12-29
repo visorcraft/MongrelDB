@@ -117,12 +117,13 @@ typedef enum {
 /* ── Index kind ─────────────────────────────────────────────────────────── */
 
 typedef enum {
-    MDB_INDEX_BITMAP       = 0,
-    MDB_INDEX_FM           = 1,
-    MDB_INDEX_ANN          = 2,
+    MDB_INDEX_BITMAP        = 0,
+    MDB_INDEX_FM            = 1,
+    MDB_INDEX_ANN           = 2,
     MDB_INDEX_LEARNED_RANGE = 3,
-    MDB_INDEX_MIN_HASH     = 4,
-    MDB_INDEX_SPARSE       = 5,
+    MDB_INDEX_MIN_HASH      = 4,
+    MDB_INDEX_SPARSE        = 5,
+    MDB_INDEX_BM25          = 6,
 } mongreldb_index_kind;
 
 typedef enum {
@@ -328,6 +329,48 @@ typedef struct {
     size_t pq_rerank_factor;
 } mongreldb_index_options_v2;
 
+/* Version 3 secondary-index options: extends v2 with in-engine BM25 scoring
+ * and analyzer tuning. Set struct_size and version = 3. A zero-initialized
+ * struct selects engine defaults (k1 = 1.2, b = 0.75, lowercase/stopwords/
+ * stemming = true). Set the matching bm25_has_* flag to 1 to override a field.
+ *
+ * Use through mongreldb_schema_add_index_v4. */
+typedef struct {
+    size_t struct_size;
+    uint32_t version;
+    const char *predicate;
+    size_t ann_m;
+    size_t ann_ef_construction;
+    size_t ann_ef_search;
+    int32_t ann_quantization;
+    size_t minhash_permutations;
+    size_t minhash_bands;
+    size_t learned_range_epsilon;
+    int32_t ann_algorithm;
+    size_t diskann_r;
+    size_t diskann_l;
+    size_t diskann_beam_width;
+    uint32_t diskann_alpha;
+    size_t ivf_nlist;
+    size_t ivf_nprobe;
+    uint16_t pq_num_subvectors;
+    uint8_t pq_bits;
+    size_t pq_training_samples;
+    uint64_t pq_seed;
+    size_t pq_rerank_factor;
+    /* BM25 (read when index kind == MDB_INDEX_BM25). */
+    uint8_t bm25_has_k1;
+    float bm25_k1;
+    uint8_t bm25_has_b;
+    float bm25_b;
+    uint8_t bm25_has_lowercase;
+    uint8_t bm25_lowercase;
+    uint8_t bm25_has_stopwords;
+    uint8_t bm25_stopwords;
+    uint8_t bm25_has_stemming;
+    uint8_t bm25_stemming;
+} mongreldb_index_options_v3;
+
 typedef struct {
     uint16_t id;
     const char *name;
@@ -416,6 +459,7 @@ typedef enum {
     MDB_RETRIEVER_ANN      = 0,
     MDB_RETRIEVER_SPARSE   = 1,
     MDB_RETRIEVER_MIN_HASH = 2,
+    MDB_RETRIEVER_BM25     = 3,
 } mongreldb_retriever_kind;
 
 typedef enum {
@@ -437,6 +481,7 @@ typedef struct {
     mongreldb_embedding_view embedding;
     mongreldb_sparse_term_array sparse_terms;
     mongreldb_minhash_members minhash_members;
+    const char *bm25_query;
 } mongreldb_retriever;
 
 typedef struct {
@@ -828,6 +873,10 @@ int32_t mongreldb_schema_add_index_v2(
 int32_t mongreldb_schema_add_index_v3(
     mongreldb_schema_builder_t *builder, const mongreldb_index_def *idx,
     const mongreldb_index_options_v2 *options);
+/* Version 3 options: adds in-engine BM25 scoring and analyzer parameters. */
+int32_t mongreldb_schema_add_index_v4(
+    mongreldb_schema_builder_t *builder, const mongreldb_index_def *idx,
+    const mongreldb_index_options_v3 *options);
 int32_t mongreldb_schema_set_embedding_source_json(
     mongreldb_schema_builder_t *builder, uint16_t column_id,
     const char *source_json);

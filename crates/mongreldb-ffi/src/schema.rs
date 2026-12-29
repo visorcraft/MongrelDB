@@ -78,6 +78,7 @@ pub enum mongreldb_index_kind {
     LearnedRange = 3,
     MinHash = 4,
     Sparse = 5,
+    Bm25 = 6,
 }
 
 /// ANN vector representation and distance semantics.
@@ -237,6 +238,46 @@ pub struct mongreldb_index_options_v2 {
     pub pq_seed: u64,
     /// Exact-rerank factor. 0 selects the default.
     pub pq_rerank_factor: usize,
+}
+
+/// Version 3 secondary-index options: extends v2 with in-engine BM25 scoring
+/// and analyzer tuning. Zero-initialized structs select engine defaults.
+///
+/// Use through [`mongreldb_schema_add_index_v4`].
+#[repr(C)]
+pub struct mongreldb_index_options_v3 {
+    pub struct_size: usize,
+    pub version: u32,
+    pub predicate: *const c_char,
+    pub ann_m: usize,
+    pub ann_ef_construction: usize,
+    pub ann_ef_search: usize,
+    pub ann_quantization: i32,
+    pub minhash_permutations: usize,
+    pub minhash_bands: usize,
+    pub learned_range_epsilon: usize,
+    pub ann_algorithm: i32,
+    pub diskann_r: usize,
+    pub diskann_l: usize,
+    pub diskann_beam_width: usize,
+    pub diskann_alpha: u32,
+    pub ivf_nlist: usize,
+    pub ivf_nprobe: usize,
+    pub pq_num_subvectors: u16,
+    pub pq_bits: u8,
+    pub pq_training_samples: usize,
+    pub pq_seed: u64,
+    pub pq_rerank_factor: usize,
+    pub bm25_has_k1: u8,
+    pub bm25_k1: f32,
+    pub bm25_has_b: u8,
+    pub bm25_b: f32,
+    pub bm25_has_lowercase: u8,
+    pub bm25_lowercase: u8,
+    pub bm25_has_stopwords: u8,
+    pub bm25_stopwords: u8,
+    pub bm25_has_stemming: u8,
+    pub bm25_stemming: u8,
 }
 
 /// A multi-column uniqueness constraint.
@@ -808,6 +849,126 @@ impl SchemaBuilder {
         Ok(())
     }
 
+    /// Append a secondary index with v3 options (ANN/MinHash/LearnedRange + BM25).
+    pub fn add_index_with_options_v3(
+        &mut self,
+        i: &mongreldb_index_def,
+        options: &mongreldb_index_options_v3,
+    ) -> Result<(), ErrorCode> {
+        let name = cstr_to_string_lossy(i.name, "index name")?;
+        let kind = index_kind_from_c(i.kind)?;
+        if options.struct_size != std::mem::size_of::<mongreldb_index_options_v3>()
+            || options.version != 3
+        {
+            return Err(set_error_msg(
+                ErrorCode::InvalidArgument,
+                "invalid mongreldb_index_options_v3 size or version",
+            ));
+        }
+        let v2 = mongreldb_index_options_v2 {
+            struct_size: std::mem::size_of::<mongreldb_index_options_v2>(),
+            version: 2,
+            predicate: options.predicate,
+            ann_m: options.ann_m,
+            ann_ef_construction: options.ann_ef_construction,
+            ann_ef_search: options.ann_ef_search,
+            ann_quantization: options.ann_quantization,
+            minhash_permutations: options.minhash_permutations,
+            minhash_bands: options.minhash_bands,
+            learned_range_epsilon: options.learned_range_epsilon,
+            ann_algorithm: options.ann_algorithm,
+            diskann_r: options.diskann_r,
+            diskann_l: options.diskann_l,
+            diskann_beam_width: options.diskann_beam_width,
+            diskann_alpha: options.diskann_alpha,
+            ivf_nlist: options.ivf_nlist,
+            ivf_nprobe: options.ivf_nprobe,
+            pq_num_subvectors: options.pq_num_subvectors,
+            pq_bits: options.pq_bits,
+            pq_training_samples: options.pq_training_samples,
+            pq_seed: options.pq_seed,
+            pq_rerank_factor: options.pq_rerank_factor,
+        };
+        if kind != IndexKind::Bm25 {
+            if options.bm25_has_k1 != 0
+                || options.bm25_has_b != 0
+                || options.bm25_has_lowercase != 0
+                || options.bm25_has_stopwords != 0
+                || options.bm25_has_stemming != 0
+            {
+                return Err(set_error_msg(
+                    ErrorCode::InvalidArgument,
+                    "BM25 index options are only valid for MDB_INDEX_BM25 indexes",
+                ));
+            }
+            return self.add_index_with_options_v2(i, &v2);
+        }
+        if options.ann_m != 0
+            || options.ann_ef_construction != 0
+            || options.ann_ef_search != 0
+            || options.ann_quantization != 0
+            || options.ann_algorithm != 0
+            || options.diskann_r != 0
+            || options.diskann_l != 0
+            || options.diskann_beam_width != 0
+            || options.diskann_alpha != 0
+            || options.ivf_nlist != 0
+            || options.ivf_nprobe != 0
+            || options.pq_num_subvectors != 0
+            || options.pq_bits != 0
+            || options.pq_training_samples != 0
+            || options.pq_seed != 0
+            || options.pq_rerank_factor != 0
+            || options.minhash_permutations != 0
+            || options.minhash_bands != 0
+            || options.learned_range_epsilon != 0
+        {
+            return Err(set_error_msg(
+                ErrorCode::InvalidArgument,
+                "non-BM25 index options are not valid for MDB_INDEX_BM25 indexes",
+            ));
+        }
+        let mut bm25 = mongreldb_core::index::Bm25Options::default();
+        if options.bm25_has_k1 != 0 {
+            bm25.k1 = options.bm25_k1;
+        }
+        if options.bm25_has_b != 0 {
+            bm25.b = options.bm25_b;
+        }
+        if options.bm25_has_lowercase != 0 {
+            bm25.analyzer.lowercase = options.bm25_lowercase != 0;
+        }
+        if options.bm25_has_stopwords != 0 {
+            bm25.analyzer.stopwords = options.bm25_stopwords != 0;
+        }
+        if options.bm25_has_stemming != 0 {
+            bm25.analyzer.stemming = options.bm25_stemming != 0;
+        }
+        let predicate = if options.predicate.is_null() {
+            None
+        } else {
+            Some(cstr_to_string_lossy(options.predicate, "index predicate")?)
+        };
+        let index = IndexDef {
+            name,
+            column_id: i.column_id,
+            kind,
+            predicate,
+            options: IndexOptions {
+                bm25: Some(bm25),
+                ..IndexOptions::default()
+            },
+        };
+        index.validate_options().map_err(|error| {
+            set_error_msg(
+                ErrorCode::InvalidArgument,
+                format!("invalid index options: {error}"),
+            )
+        })?;
+        self.indexes.push(index);
+        Ok(())
+    }
+
     /// Append a multi-column uniqueness constraint.
     pub fn add_unique(&mut self, u: &mongreldb_unique_constraint) -> Result<(), ErrorCode> {
         let name = cstr_to_string_lossy(u.name, "unique constraint name")?;
@@ -1021,6 +1182,34 @@ pub unsafe extern "C" fn mongreldb_schema_add_index_v3(
             .as_return();
     }
     match builder.add_index_with_options_v2(&*idx, &*options) {
+        Ok(()) => 0,
+        Err(error) => error.as_return(),
+    }
+}
+
+/// Add an index with v3 options (ANN/MinHash/LearnedRange + BM25). `options`
+/// must point to a valid [`mongreldb_index_options_v3`] with `struct_size` and
+/// `version == 3`.
+///
+/// # Safety
+/// `builder`, `idx`, and `options` must point to valid values. String pointers
+/// must be valid NUL-terminated UTF-8 for the duration of the call.
+#[no_mangle]
+pub unsafe extern "C" fn mongreldb_schema_add_index_v4(
+    builder: mongreldb_schema_builder_t,
+    idx: *const mongreldb_index_def,
+    options: *const mongreldb_index_options_v3,
+) -> i32 {
+    clear();
+    let Some(builder) = as_builder_mut(builder) else {
+        return set_error_msg(ErrorCode::InvalidArgument, "schema builder handle is null")
+            .as_return();
+    };
+    if idx.is_null() || options.is_null() {
+        return set_error_msg(ErrorCode::InvalidArgument, "schema index argument is null")
+            .as_return();
+    }
+    match builder.add_index_with_options_v3(&*idx, &*options) {
         Ok(()) => 0,
         Err(error) => error.as_return(),
     }
@@ -1386,6 +1575,87 @@ mod tests {
                     version: 2,
                     ..unsafe { std::mem::zeroed() }
                 },
+            )
+            .unwrap_err();
+        assert!(matches!(err, ErrorCode::InvalidArgument));
+    }
+
+    #[test]
+    fn v3_index_options_bm25_round_trip_and_validation() {
+        let mut builder = SchemaBuilder::new();
+        let index_name = CString::new("body_bm25").unwrap();
+        let mut opts: mongreldb_index_options_v3 = unsafe { std::mem::zeroed() };
+        opts.struct_size = std::mem::size_of::<mongreldb_index_options_v3>();
+        opts.version = 3;
+        opts.bm25_has_k1 = 1;
+        opts.bm25_k1 = 1.6;
+        opts.bm25_has_b = 1;
+        opts.bm25_b = 0.5;
+        opts.bm25_has_lowercase = 1;
+        opts.bm25_lowercase = 0;
+        opts.bm25_has_stopwords = 1;
+        opts.bm25_stopwords = 0;
+        opts.bm25_has_stemming = 1;
+        opts.bm25_stemming = 1;
+        builder
+            .add_index_with_options_v3(
+                &mongreldb_index_def {
+                    name: index_name.as_ptr(),
+                    column_id: 2,
+                    kind: mongreldb_index_kind::Bm25 as i32,
+                },
+                &opts,
+            )
+            .unwrap();
+        let schema = builder.finish();
+        assert_eq!(schema.indexes[0].kind, IndexKind::Bm25);
+        let bm25 = schema.indexes[0].options.bm25.as_ref().unwrap();
+        assert!((bm25.k1 - 1.6).abs() < 1e-6);
+        assert!((bm25.b - 0.5).abs() < 1e-6);
+        assert!(!bm25.analyzer.lowercase);
+        assert!(!bm25.analyzer.stopwords);
+        assert!(bm25.analyzer.stemming);
+
+        opts.bm25_k1 = -1.0;
+        let err = builder
+            .add_index_with_options_v3(
+                &mongreldb_index_def {
+                    name: index_name.as_ptr(),
+                    column_id: 2,
+                    kind: mongreldb_index_kind::Bm25 as i32,
+                },
+                &opts,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ErrorCode::InvalidArgument));
+
+        // BM25 override flags on a non-BM25 index must be rejected.
+        opts.bm25_k1 = 1.6;
+        let err = builder
+            .add_index_with_options_v3(
+                &mongreldb_index_def {
+                    name: index_name.as_ptr(),
+                    column_id: 2,
+                    kind: mongreldb_index_kind::Bitmap as i32,
+                },
+                &opts,
+            )
+            .unwrap_err();
+        assert!(matches!(err, ErrorCode::InvalidArgument));
+
+        // Non-BM25 tuning fields on a BM25 index must be rejected.
+        let mut mixed: mongreldb_index_options_v3 = unsafe { std::mem::zeroed() };
+        mixed.struct_size = std::mem::size_of::<mongreldb_index_options_v3>();
+        mixed.version = 3;
+        mixed.ann_m = 16;
+        let err = builder
+            .add_index_with_options_v3(
+                &mongreldb_index_def {
+                    name: index_name.as_ptr(),
+                    column_id: 2,
+                    kind: mongreldb_index_kind::Bm25 as i32,
+                },
+                &mixed,
             )
             .unwrap_err();
         assert!(matches!(err, ErrorCode::InvalidArgument));

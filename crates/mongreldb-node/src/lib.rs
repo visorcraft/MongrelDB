@@ -811,6 +811,121 @@ fn build_schema(spec: SchemaSpec) -> napi::Result<Schema> {
     })
 }
 
+fn from_index_def(index: &IndexDef) -> IndexSpec {
+    let kind = match index.kind {
+        IndexKind::Bitmap => IndexKindSpec::Bitmap,
+        IndexKind::FmIndex => IndexKindSpec::FmIndex,
+        IndexKind::Ann => IndexKindSpec::Ann,
+        IndexKind::Sparse => IndexKindSpec::Sparse,
+        IndexKind::MinHash => IndexKindSpec::MinHash,
+        IndexKind::LearnedRange => IndexKindSpec::LearnedRange,
+        IndexKind::Bm25 => IndexKindSpec::Bm25,
+    };
+    let (
+        ann_quantization,
+        ann_algorithm,
+        diskann,
+        ivf,
+        product,
+        ann_m,
+        ann_ef_construction,
+        ann_ef_search,
+    ) = if let Some(ann) = &index.options.ann {
+        let quantization = match ann.quantization {
+            mongreldb_core::schema::AnnQuantization::BinarySign => AnnQuantizationSpec::BinarySign,
+            mongreldb_core::schema::AnnQuantization::Dense => AnnQuantizationSpec::Dense,
+            mongreldb_core::schema::AnnQuantization::Product { .. } => AnnQuantizationSpec::Product,
+        };
+        let algorithm = match ann.algorithm {
+            mongreldb_core::schema::AnnAlgorithm::Hnsw => AnnAlgorithmSpec::Hnsw,
+            mongreldb_core::schema::AnnAlgorithm::DiskAnn => AnnAlgorithmSpec::DiskAnn,
+            mongreldb_core::schema::AnnAlgorithm::Ivf => AnnAlgorithmSpec::Ivf,
+        };
+        let diskann = ann.diskann.as_ref().map(|d| DiskAnnOptionsSpec {
+            r: Some(d.r as u32),
+            l: Some(d.l as u32),
+            beam_width: Some(d.beam_width as u32),
+            alpha: Some(d.alpha),
+        });
+        let ivf = ann.ivf.as_ref().map(|i| IvfOptionsSpec {
+            nlist: Some(i.nlist as u32),
+            nprobe: Some(i.nprobe as u32),
+        });
+        let product = match ann.quantization {
+            mongreldb_core::schema::AnnQuantization::Product {
+                num_subvectors,
+                bits,
+            } => Some(ProductQuantizerOptionsSpec {
+                num_subvectors,
+                bits: Some(bits),
+                training_samples: ann.product.as_ref().map(|p| p.training_samples as u32),
+                seed: ann.product.as_ref().map(|p| BigInt::from(p.seed)),
+                rerank_factor: ann.product.as_ref().map(|p| p.rerank_factor as u32),
+            }),
+            _ => None,
+        };
+        (
+            Some(quantization),
+            Some(algorithm),
+            diskann,
+            ivf,
+            product,
+            Some(ann.m as u32),
+            Some(ann.ef_construction as u32),
+            Some(ann.ef_search as u32),
+        )
+    } else {
+        (None, None, None, None, None, None, None, None)
+    };
+    let (minhash_permutations, minhash_bands) = index
+        .options
+        .minhash
+        .as_ref()
+        .map(|m| (Some(m.permutations as u32), Some(m.bands as u32)))
+        .unwrap_or((None, None));
+    let learned_range_epsilon = index
+        .options
+        .learned_range
+        .as_ref()
+        .map(|l| l.epsilon as u32);
+    let (bm25_k1, bm25_b, bm25_lowercase, bm25_stopwords, bm25_stemming) = index
+        .options
+        .bm25
+        .as_ref()
+        .map(|b| {
+            (
+                Some(f64::from(b.k1)),
+                Some(f64::from(b.b)),
+                Some(b.analyzer.lowercase),
+                Some(b.analyzer.stopwords),
+                Some(b.analyzer.stemming),
+            )
+        })
+        .unwrap_or((None, None, None, None, None));
+    IndexSpec {
+        name: index.name.clone(),
+        column_id: index.column_id,
+        kind,
+        ann_quantization,
+        ann_algorithm,
+        diskann,
+        ivf,
+        product,
+        predicate: index.predicate.clone(),
+        ann_m,
+        ann_ef_construction,
+        ann_ef_search,
+        minhash_permutations,
+        minhash_bands,
+        learned_range_epsilon,
+        bm25_k1,
+        bm25_b,
+        bm25_lowercase,
+        bm25_stopwords,
+        bm25_stemming,
+    }
+}
+
 fn index_definition(spec: IndexSpec) -> IndexDef {
     let kind = match spec.kind {
         IndexKindSpec::Bitmap => IndexKind::Bitmap,
@@ -2822,6 +2937,15 @@ impl Database {
         let handle = self.core()?.table(&name).map_err(to_napi)?;
         let g = handle.lock();
         Ok(g.schema().columns.iter().map(from_column_def).collect())
+    }
+
+    /// Return the physical secondary index specs of a table as they exist in
+    /// the database.
+    #[napi]
+    pub fn table_index_specs(&self, name: String) -> napi::Result<Vec<IndexSpec>> {
+        let handle = self.core()?.table(&name).map_err(to_napi)?;
+        let g = handle.lock();
+        Ok(g.schema().indexes.iter().map(from_index_def).collect())
     }
 
     /// Add a column to an existing table. The column must be nullable or supply

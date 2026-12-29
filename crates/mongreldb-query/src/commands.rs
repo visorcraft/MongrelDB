@@ -9,6 +9,7 @@ use arrow::array::{ArrayRef, BooleanArray, Int64Array, StringArray};
 use arrow::datatypes::{DataType as ArrowDataType, Field, Schema as ArrowSchema};
 use arrow::record_batch::RecordBatch;
 use mongreldb_core::constraint::{CheckConstraint as CoreCheckConstraint, CheckExpr};
+use mongreldb_core::index::Bm25Options;
 use mongreldb_core::memtable::{Row, Value};
 use mongreldb_core::procedure::{ProcedureCallOutput, ProcedureCallRow, StoredProcedure};
 use mongreldb_core::rowid::RowId;
@@ -5984,6 +5985,36 @@ fn expr_to_usize(expr: &sqlparser::ast::Expr) -> Option<usize> {
     }
 }
 
+fn expr_to_f32(expr: &sqlparser::ast::Expr) -> Option<f32> {
+    use sqlparser::ast::{Expr, UnaryOperator, Value as SqlValue};
+    match expr {
+        Expr::Value(v) => match &v.value {
+            SqlValue::Number(s, _) => s.parse::<f32>().ok(),
+            _ => None,
+        },
+        Expr::UnaryOp {
+            op: UnaryOperator::Minus,
+            expr,
+        } => expr_to_f32(expr).map(|v| -v),
+        Expr::UnaryOp {
+            op: UnaryOperator::Plus,
+            expr,
+        } => expr_to_f32(expr),
+        _ => None,
+    }
+}
+
+fn expr_to_bool(expr: &sqlparser::ast::Expr) -> Option<bool> {
+    use sqlparser::ast::{Expr, Value as SqlValue};
+    match expr {
+        Expr::Value(v) => match &v.value {
+            SqlValue::Boolean(b) => Some(*b),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 /// Sort rows by ORDER BY expressions. Each `OrderByExpr` maps to a column
 /// name; we resolve the name to a column id via the schema, then compare
 /// the encoded key bytes for ordering.
@@ -8530,12 +8561,12 @@ fn parse_index_options(kind: IndexKind, expressions: &[Expr]) -> Result<IndexOpt
     for expression in expressions {
         let Expr::BinaryOp { left, op, right } = expression else {
             return Err(MongrelQueryError::Schema(
-                "index WITH options must use name = integer".into(),
+                "index WITH options must use name = value".into(),
             ));
         };
         if *op != BinaryOperator::Eq {
             return Err(MongrelQueryError::Schema(
-                "index WITH options must use name = integer".into(),
+                "index WITH options must use name = value".into(),
             ));
         };
         let Expr::Identifier(name) = left.as_ref() else {
@@ -8544,6 +8575,74 @@ fn parse_index_options(kind: IndexKind, expressions: &[Expr]) -> Result<IndexOpt
             ));
         };
         let option_name = name.value.to_ascii_lowercase();
+        // BM25 options: decimal `k1`/`b` and boolean analyzer flags.
+        if kind == IndexKind::Bm25 {
+            match option_name.as_str() {
+                "k1" => {
+                    let value = expr_to_f32(right).ok_or_else(|| {
+                        MongrelQueryError::Schema(format!(
+                            "index option {} must be a number",
+                            name.value
+                        ))
+                    })?;
+                    options.bm25.get_or_insert_with(Bm25Options::default).k1 = value;
+                }
+                "b" => {
+                    let value = expr_to_f32(right).ok_or_else(|| {
+                        MongrelQueryError::Schema(format!(
+                            "index option {} must be a number",
+                            name.value
+                        ))
+                    })?;
+                    options.bm25.get_or_insert_with(Bm25Options::default).b = value;
+                }
+                "lowercase" => {
+                    let value = expr_to_bool(right).ok_or_else(|| {
+                        MongrelQueryError::Schema(format!(
+                            "index option {} must be a boolean",
+                            name.value
+                        ))
+                    })?;
+                    options
+                        .bm25
+                        .get_or_insert_with(Bm25Options::default)
+                        .analyzer
+                        .lowercase = value;
+                }
+                "stopwords" => {
+                    let value = expr_to_bool(right).ok_or_else(|| {
+                        MongrelQueryError::Schema(format!(
+                            "index option {} must be a boolean",
+                            name.value
+                        ))
+                    })?;
+                    options
+                        .bm25
+                        .get_or_insert_with(Bm25Options::default)
+                        .analyzer
+                        .stopwords = value;
+                }
+                "stemming" => {
+                    let value = expr_to_bool(right).ok_or_else(|| {
+                        MongrelQueryError::Schema(format!(
+                            "index option {} must be a boolean",
+                            name.value
+                        ))
+                    })?;
+                    options
+                        .bm25
+                        .get_or_insert_with(Bm25Options::default)
+                        .analyzer
+                        .stemming = value;
+                }
+                other => {
+                    return Err(MongrelQueryError::Schema(format!(
+                        "unsupported {kind:?} index option: {other}"
+                    )));
+                }
+            }
+            continue;
+        }
         // String-valued ANN options: `quantization` and `algorithm`.
         if kind == IndexKind::Ann && (option_name == "quantization" || option_name == "algorithm") {
             let string_value = match right.as_ref() {
@@ -11344,6 +11443,85 @@ mod tests {
             panic!("expected CREATE INDEX")
         };
         assert!(parse_index_options(IndexKind::Ann, &index.with).is_err());
+    }
+
+    #[test]
+    fn parse_index_options_bm25_parses_scoring_and_analyzer_flags() {
+        let statement = Parser::parse_sql(
+            &GenericDialect {},
+            "CREATE INDEX idx_bm25 ON docs USING bm25 (body) WITH (k1 = 1.6, b = 0.5, lowercase = false, stopwords = false, stemming = true)",
+        )
+        .unwrap()
+        .remove(0);
+        let Statement::CreateIndex(index) = statement else {
+            panic!("expected CREATE INDEX")
+        };
+        let options = parse_index_options(IndexKind::Bm25, &index.with).unwrap();
+        let bm25 = options.bm25.expect("bm25 options");
+        assert!((bm25.k1 - 1.6).abs() < 1e-6);
+        assert!((bm25.b - 0.5).abs() < 1e-6);
+        assert!(!bm25.analyzer.lowercase);
+        assert!(!bm25.analyzer.stopwords);
+        assert!(bm25.analyzer.stemming);
+    }
+
+    #[test]
+    fn parse_index_options_bm25_rejects_bad_types_and_unknown_options() {
+        for sql in [
+            "CREATE INDEX idx ON docs USING bm25 (body) WITH (k1 = true)",
+            "CREATE INDEX idx ON docs USING bm25 (body) WITH (lowercase = 1)",
+            "CREATE INDEX idx ON docs USING bm25 (body) WITH (unknown_opt = 1)",
+        ] {
+            let statement = Parser::parse_sql(&GenericDialect {}, sql)
+                .unwrap()
+                .remove(0);
+            let Statement::CreateIndex(index) = statement else {
+                panic!("expected CREATE INDEX")
+            };
+            assert!(
+                parse_index_options(IndexKind::Bm25, &index.with).is_err(),
+                "expected error for {sql}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn create_index_bm25_with_options_executes_and_validates() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::create(dir.path()).unwrap());
+        let session = crate::MongrelSession::open(Arc::clone(&db)).unwrap();
+        session
+            .run("CREATE TABLE docs (id BIGINT PRIMARY KEY, body TEXT)")
+            .await
+            .unwrap();
+        // Invalid BM25 scoring parameter is rejected by engine validation.
+        assert!(session
+            .run("CREATE INDEX bad_k1 ON docs USING bm25 (body) WITH (k1 = -0.5)")
+            .await
+            .is_err());
+        assert!(session
+            .run("CREATE INDEX bad_b ON docs USING bm25 (body) WITH (b = 1.5)")
+            .await
+            .is_err());
+        // Valid BM25 options persist onto the schema.
+        session
+            .run("CREATE INDEX docs_bm25 ON docs USING bm25 (body) WITH (k1 = 1.7, b = 0.4, lowercase = false, stopwords = false, stemming = true)")
+            .await
+            .unwrap();
+        let handle = db.table("docs").unwrap();
+        let schema = handle.lock().schema().clone();
+        let idx = schema
+            .indexes
+            .iter()
+            .find(|i| i.name == "docs_bm25")
+            .expect("bm25 index");
+        assert_eq!(idx.kind, IndexKind::Bm25);
+        let bm25 = idx.options.bm25.as_ref().expect("bm25 options");
+        assert!((bm25.k1 - 1.7).abs() < 1e-6);
+        assert!((bm25.b - 0.4).abs() < 1e-6);
+        assert!(!bm25.analyzer.lowercase);
+        assert!(!bm25.analyzer.stopwords);
+        assert!(bm25.analyzer.stemming);
     }
 }
 

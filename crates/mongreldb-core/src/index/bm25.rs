@@ -494,4 +494,25 @@ mod tests {
             first
         );
     }
+
+    #[test]
+    fn bm25_preserves_case_when_lowercasing_disabled_and_stemming_enabled() {
+        let mut index = Bm25Index::with_options(Bm25Options {
+            k1: 1.2,
+            b: 0.75,
+            analyzer: AnalyzerConfig {
+                lowercase: false,
+                stopwords: true,
+                stemming: true,
+            },
+        });
+        index.insert_text("Running engines cleanly", RowId(1));
+        index.insert_text("running engines cleanly", RowId(2));
+        let upper = index.search("Run", 5);
+        assert_eq!(upper.len(), 1);
+        assert_eq!(upper[0].0, RowId(1));
+        let lower = index.search("run", 5);
+        assert_eq!(lower.len(), 1);
+        assert_eq!(lower[0].0, RowId(2));
+    }
 }

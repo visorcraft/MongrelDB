@@ -556,3 +556,282 @@ async fn cluster_mode_sql_without_tablet_is_unavailable() {
 
     control.shutdown().await;
 }
+
+#[tokio::test]
+async fn cluster_mode_kit_bm25_retrieve_and_search_use_tablet_engine() {
+    use mongreldb_consensus::engine_sink::{
+        TabletPartitionBounds, TabletTableBinding, TabletWriteOperation,
+    };
+    use mongreldb_core::schema::{
+        ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema, TypeId,
+    };
+
+    let directory = tempdir().unwrap();
+    let data = directory.path();
+    let listen = free_addr();
+    let identity = bootstrap_cluster(data, &listen);
+
+    let handle = ClusterRuntimeHandle::start(ClusterRuntimeOptions {
+        node_data: data.to_path_buf(),
+        rpc_listen: listen,
+        plaintext_test: true,
+        fast_timing: true,
+    })
+    .await
+    .expect("plaintext runtime starts");
+
+    let table_id = TableId::new(1);
+    let database_id = DatabaseId::from_bytes([0x43; 16]);
+    let tablet_id = seed_single_replica_tablet(&handle, &identity, table_id, database_id).await;
+
+    let schema = Schema {
+        schema_id: 1,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "title".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 3,
+                name: "body".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+        ],
+        indexes: vec![
+            IndexDef {
+                name: "docs_title_bm25".into(),
+                column_id: 2,
+                kind: IndexKind::Bm25,
+                predicate: None,
+                options: IndexOptions::default(),
+            },
+            IndexDef {
+                name: "docs_body_bm25".into(),
+                column_id: 3,
+                kind: IndexKind::Bm25,
+                predicate: None,
+                options: IndexOptions::default(),
+            },
+        ],
+        colocation: Vec::new(),
+        constraints: Default::default(),
+        clustered: true,
+    };
+    let binding = handle
+        .bind_tablet_user_table(
+            tablet_id,
+            TabletTableBinding::new(
+                tablet_id,
+                1,
+                1,
+                "docs",
+                schema,
+                TabletPartitionBounds::default(),
+            ),
+        )
+        .await
+        .expect("bind bm25 tablet");
+
+    handle
+        .write_tablet_ops(
+            tablet_id,
+            vec![
+                TabletWriteOperation::Put {
+                    table_id: binding.local_table_id,
+                    row_id: 1,
+                    cells: vec![
+                        (1, mongreldb_core::Value::Int64(1)),
+                        (2, mongreldb_core::Value::Bytes(b"quarterly review".to_vec())),
+                        (
+                            3,
+                            mongreldb_core::Value::Bytes(b"sunny weather and travel plans".to_vec()),
+                        ),
+                    ],
+                },
+                TabletWriteOperation::Put {
+                    table_id: binding.local_table_id,
+                    row_id: 2,
+                    cells: vec![
+                        (1, mongreldb_core::Value::Int64(2)),
+                        (2, mongreldb_core::Value::Bytes(b"portfolio losses".to_vec())),
+                        (
+                            3,
+                            mongreldb_core::Value::Bytes(
+                                b"earnings losses hit the portfolio hard".to_vec(),
+                            ),
+                        ),
+                    ],
+                },
+                TabletWriteOperation::Put {
+                    table_id: binding.local_table_id,
+                    row_id: 3,
+                    cells: vec![
+                        (1, mongreldb_core::Value::Int64(3)),
+                        (2, mongreldb_core::Value::Bytes(b"earnings memo".to_vec())),
+                        (
+                            3,
+                            mongreldb_core::Value::Bytes(
+                                b"portfolio recovery after losses".to_vec(),
+                            ),
+                        ),
+                    ],
+                },
+            ],
+        )
+        .await
+        .expect("write bm25 rows");
+
+    let (fragment_endpoint, ai_endpoint) =
+        mongreldb_server::fragment_rpc::install_production_cluster_workers(&handle)
+            .await
+            .expect("install workers");
+    let storage =
+        ServerStorageRuntime::cluster_with_workers(handle.clone(), fragment_endpoint, ai_endpoint);
+    let sessions = Arc::new(SessionStore::new(8, Duration::from_secs(30)));
+    let (app, control) = build_app_with_storage(
+        storage,
+        std::iter::empty(),
+        Some("cluster-token".into()),
+        None,
+        false,
+        sessions,
+    );
+    let token = "Bearer cluster-token";
+
+    // 1. Cluster /kit/retrieve routes through tablet engine (never panics on AppState::db).
+    let retrieve_resp = app
+        .clone()
+        .oneshot(authorized(
+            "POST",
+            "/kit/retrieve",
+            json!({
+                "table": "docs",
+                "retriever": {
+                    "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                }
+            }),
+            token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(retrieve_resp.status(), StatusCode::OK);
+    let retrieve_body = json_body(retrieve_resp).await;
+    assert_eq!(retrieve_body["storage_mode"], "cluster", "{retrieve_body}");
+    let retrieve_hits = retrieve_body["hits"].as_array().expect("hits");
+    assert_eq!(retrieve_hits.len(), 2, "must exclude non-matching row 1: {retrieve_body}");
+    for hit in retrieve_hits {
+        assert_ne!(hit["row_id"], "1", "{retrieve_body}");
+        assert_eq!(hit["score"]["kind"], "bm25", "{retrieve_body}");
+        assert!(hit["score"]["value"].as_f64().unwrap_or(0.0) > 0.0, "{retrieve_body}");
+    }
+
+    // 2. Cluster /kit/search single BM25 retriever uses real BM25 scoring.
+    let single_resp = app
+        .clone()
+        .oneshot(authorized(
+            "POST",
+            "/kit/search",
+            json!({
+                "table": "docs",
+                "retrievers": [{
+                    "name": "body_bm25",
+                    "weight": 1.0,
+                    "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                }],
+                "fusion": { "reciprocal_rank": { "constant": 60 } },
+                "limit": 5
+            }),
+            token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(single_resp.status(), StatusCode::OK);
+    let single_body = json_body(single_resp).await;
+    assert_eq!(single_body["execution_path"], "tablet_engine", "{single_body}");
+    let single_hits = single_body["hits"].as_array().expect("hits");
+    assert_eq!(single_hits.len(), 2, "must exclude non-matching row 1: {single_body}");
+    assert_eq!(single_hits[0]["components"][0]["raw_score"]["kind"], "bm25");
+    assert_ne!(single_hits[0]["score"].as_f64().unwrap_or(1.0), 1.0);
+
+    // 3. Cluster /kit/search hybrid BM25+BM25 fuses real per-retriever ranks.
+    // Row 2 matches both title and body, so it must rank strictly ahead of row 3
+    // (which only matches body), and row 1 must be excluded (not ordered first).
+    let hybrid_resp = app
+        .clone()
+        .oneshot(authorized(
+            "POST",
+            "/kit/search",
+            json!({
+                "table": "docs",
+                "retrievers": [
+                    {
+                        "name": "title_bm25",
+                        "weight": 1.0,
+                        "bm25": { "column_id": 2, "query": "portfolio", "k": 5 }
+                    },
+                    {
+                        "name": "body_bm25",
+                        "weight": 1.0,
+                        "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                    }
+                ],
+                "fusion": { "reciprocal_rank": { "constant": 60 } },
+                "limit": 5
+            }),
+            token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(hybrid_resp.status(), StatusCode::OK);
+    let hybrid_body = json_body(hybrid_resp).await;
+    assert_eq!(hybrid_body["production_path"], "fuse_distributed_hits", "{hybrid_body}");
+    assert_eq!(hybrid_body["execution_path"], "tablet_engine", "{hybrid_body}");
+    let hybrid_hits = hybrid_body["hits"].as_array().expect("hits");
+    assert_eq!(hybrid_hits.len(), 2, "must exclude non-matching row 1: {hybrid_body}");
+    assert_eq!(hybrid_hits[0]["row"]["id"], 2, "row 2 must outrank row 3: {hybrid_body}");
+    assert_eq!(hybrid_hits[1]["row"]["id"], 3, "{hybrid_body}");
+    assert!(
+        hybrid_hits[0]["final_score"].as_f64().unwrap()
+            > hybrid_hits[1]["final_score"].as_f64().unwrap(),
+        "{hybrid_body}"
+    );
+
+    // 4. BM25 against an unindexed column fails closed (never falls back to dummy score 1.0).
+    let missing_resp = app
+        .clone()
+        .oneshot(authorized(
+            "POST",
+            "/kit/search",
+            json!({
+                "table": "docs",
+                "retrievers": [{
+                    "name": "bad_bm25",
+                    "weight": 1.0,
+                    "bm25": { "column_id": 1, "query": "portfolio", "k": 5 }
+                }],
+                "fusion": { "reciprocal_rank": { "constant": 60 } },
+                "limit": 5
+            }),
+            token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
+
+    control.shutdown().await;
+}

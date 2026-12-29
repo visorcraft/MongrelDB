@@ -10381,6 +10381,19 @@ impl Table {
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::RetrieverHit>> {
         self.require_select()?;
+        self.retrieve_at_authorized_on_generation(retriever, snapshot, authorization, context)
+    }
+
+    /// Retrieval after `Database::authorized_search_attempt` has verified
+    /// column-level `Select` grants (including `Permission::SelectColumns`)
+    /// and built any RLS `CandidateAuthorization`.
+    pub(crate) fn retrieve_at_authorized_on_generation(
+        &self,
+        retriever: &crate::query::Retriever,
+        snapshot: Snapshot,
+        authorization: Option<&crate::security::CandidateAuthorization<'_>>,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Vec<crate::query::RetrieverHit>> {
         self.validate_retriever(retriever)?;
         self.retrieve_filtered(retriever, snapshot, None, None, authorization, context)
     }
@@ -12039,6 +12052,7 @@ impl Table {
         context: Option<&crate::query::AiExecutionContext>,
         after: Option<crate::query::SearchAfter>,
     ) -> Result<Vec<crate::query::SearchHit>> {
+        self.require_select()?;
         self.search_at_with_filters_and_context_inner(
             request,
             snapshot,
@@ -12067,7 +12081,6 @@ impl Table {
         };
         let total_started = std::time::Instant::now();
         let rank_offset = after.map_or(0, |after| after.returned_count);
-        self.require_select()?;
         if request.limit == 0 {
             return Err(MongrelError::InvalidArgument(
                 "search limit must be > 0".into(),

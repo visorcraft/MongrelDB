@@ -25,6 +25,7 @@ pub enum mongreldb_retriever_kind {
     Ann = 0,
     Sparse = 1,
     MinHash = 2,
+    Bm25 = 3,
 }
 
 #[repr(i32)]
@@ -51,6 +52,7 @@ pub struct mongreldb_retriever {
     pub embedding: EmbeddingSlice,
     pub sparse_terms: crate::query::SparseTermArray,
     pub minhash_members: crate::value::MinHashMembers,
+    pub bm25_query: *const c_char,
 }
 
 #[repr(C)]
@@ -134,6 +136,7 @@ unsafe fn build_retriever(r: &mongreldb_retriever) -> Result<NamedRetriever, Err
         0 => mongreldb_retriever_kind::Ann,
         1 => mongreldb_retriever_kind::Sparse,
         2 => mongreldb_retriever_kind::MinHash,
+        3 => mongreldb_retriever_kind::Bm25,
         value => {
             return Err(set_error_msg(
                 ErrorCode::InvalidArgument,
@@ -223,6 +226,28 @@ unsafe fn build_retriever(r: &mongreldb_retriever) -> Result<NamedRetriever, Err
             Retriever::MinHash {
                 column_id: r.column_id,
                 members,
+                k: r.k as usize,
+            }
+        }
+        mongreldb_retriever_kind::Bm25 => {
+            if r.bm25_query.is_null() {
+                return Err(set_error_msg(
+                    ErrorCode::InvalidArgument,
+                    "BM25 retriever requires a non-null bm25_query",
+                ));
+            }
+            let bytes = std::ffi::CStr::from_ptr(r.bm25_query).to_bytes();
+            let query = std::str::from_utf8(bytes)
+                .map(str::to_owned)
+                .map_err(|_| {
+                    set_error_msg(
+                        ErrorCode::InvalidArgument,
+                        "BM25 retriever query was not valid UTF-8",
+                    )
+                })?;
+            Retriever::Bm25 {
+                column_id: r.column_id,
+                query,
                 k: r.k as usize,
             }
         }
@@ -473,8 +498,17 @@ mod tests {
             },
             sparse_terms: Default::default(),
             minhash_members: Default::default(),
+            bm25_query: std::ptr::null(),
         };
         assert!(unsafe { build_retriever(&leg) }.is_err());
+        leg.kind = mongreldb_retriever_kind::Bm25 as i32;
+        assert!(unsafe { build_retriever(&leg) }.is_err());
+        leg.bm25_query = c"portfolio losses".as_ptr();
+        let bm25_built = unsafe { build_retriever(&leg) }.expect("valid bm25 retriever");
+        assert!(matches!(
+            bm25_built.retriever,
+            Retriever::Bm25 { column_id: 1, k: 1, ref query } if query == "portfolio losses"
+        ));
         leg.kind = 0;
         let mut req = mongreldb_search_request {
             must: mongreldb_condition_array {

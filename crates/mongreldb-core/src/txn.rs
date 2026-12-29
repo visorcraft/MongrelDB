@@ -375,6 +375,7 @@ pub struct Transaction<'db> {
     principal_catalog_bound: bool,
     external_trigger_bridge: Option<&'db dyn ExternalTriggerBridge>,
     _active: Option<ActiveTxnGuard<'db>>,
+    _snapshot: Option<crate::SnapshotGuard<'db>>,
 }
 
 impl<'db> Transaction<'db> {
@@ -385,6 +386,7 @@ impl<'db> Transaction<'db> {
         isolation: IsolationLevel,
     ) -> Self {
         let guard = db.register_active(read.epoch);
+        let snapshot_guard = db.register_snapshot(read.epoch);
         // §8.2: the transaction's read timestamp is a commit-timestamp
         // participant. Skew rejection defers allocation to the commit path,
         // which fails closed there instead.
@@ -412,6 +414,7 @@ impl<'db> Transaction<'db> {
             principal_catalog_bound: false,
             external_trigger_bridge: None,
             _active: Some(guard),
+            _snapshot: Some(snapshot_guard),
         }
     }
 
