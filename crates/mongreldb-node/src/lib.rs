@@ -939,7 +939,10 @@ fn index_definition(spec: IndexSpec) -> IndexDef {
             bm25: (kind == IndexKind::Bm25).then_some({
                 let defaults = mongreldb_core::index::Bm25Options::default();
                 mongreldb_core::index::Bm25Options {
-                    k1: spec.bm25_k1.map(|value| value as f32).unwrap_or(defaults.k1),
+                    k1: spec
+                        .bm25_k1
+                        .map(|value| value as f32)
+                        .unwrap_or(defaults.k1),
                     b: spec.bm25_b.map(|value| value as f32).unwrap_or(defaults.b),
                     analyzer: mongreldb_core::index::AnalyzerConfig {
                         lowercase: spec.bm25_lowercase.unwrap_or(defaults.analyzer.lowercase),

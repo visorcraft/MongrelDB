@@ -3,6 +3,7 @@
 use crate::epoch::{Epoch, Snapshot, VersionStamp};
 use crate::index::analyzer::{analyze_text, AnalyzerConfig};
 use crate::rowid::RowId;
+use mongreldb_types::hlc::HlcTimestamp;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -56,6 +57,12 @@ struct History {
     versions: Vec<Document>,
 }
 
+/// Snapshot identity used to accumulate BM25 corpus totals.
+type Bm25SnapshotKey = (Epoch, Option<HlcTimestamp>);
+/// Live document count and summed token length for one snapshot.
+type Bm25CorpusStats = (usize, u64);
+type Bm25Totals = Arc<HashMap<Bm25SnapshotKey, Bm25CorpusStats>>;
+
 #[derive(Clone, Default)]
 struct Bm25Layer {
     postings: HashMap<Arc<str>, Postings>,
@@ -71,8 +78,8 @@ pub struct Bm25Index {
     frozen: Vec<Arc<Bm25Layer>>,
     active: Bm25Layer,
     revisions: Arc<HashMap<RowId, History>>,
-    totals: Arc<HashMap<(Epoch, Option<mongreldb_types::hlc::HlcTimestamp>), (usize, u64)>>,
-    live: (usize, u64),
+    totals: Bm25Totals,
+    live: Bm25CorpusStats,
     next_serial: usize,
 }
 

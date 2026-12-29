@@ -272,8 +272,7 @@ fn measure_scifact(root: &Path) {
     let mut table = Table::create(dir.path(), text_schema(), 1).unwrap();
     let mut id_map = HashMap::new();
     let file = BufReader::new(File::open(&corpus_path).unwrap());
-    let mut next_id = 1i64;
-    for line in file.lines() {
+    for (next_id, line) in (1i64..).zip(file.lines()) {
         let value: serde_json::Value = serde_json::from_str(&line.unwrap()).unwrap();
         let doc_id = value["_id"].as_str().unwrap().to_string();
         let title = value["title"].as_str().unwrap_or("");
@@ -286,7 +285,6 @@ fn measure_scifact(root: &Path) {
             ])
             .unwrap();
         id_map.insert(row_id.0, doc_id);
-        next_id += 1;
     }
     table.commit().unwrap();
 
@@ -336,11 +334,7 @@ fn measure_scifact(root: &Path) {
         scores.push(ndcg_at_10(&ranked, rel));
     }
     let mean = scores.iter().sum::<f64>() / scores.len().max(1) as f64;
-    println!(
-        "scifact bm25 ndcg@10={:.4} queries={}",
-        mean,
-        scores.len()
-    );
+    println!("scifact bm25 ndcg@10={:.4} queries={}", mean, scores.len());
 }
 
 fn measure_as_of() {
