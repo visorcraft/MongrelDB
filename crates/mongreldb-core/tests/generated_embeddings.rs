@@ -443,3 +443,123 @@ fn replication_applies_committed_vectors_without_provider() {
     let row = follower.rows_for("documents", None).unwrap().remove(0);
     assert_generated(row.columns.get(&3).unwrap(), &[3.0, 312.0], "cat");
 }
+
+#[test]
+fn managed_writes_reject_supplied_vectors_but_preserve_update_preimages() {
+    use mongreldb_core::MongrelError;
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.embedding_providers()
+        .register_new(Arc::new(TextProvider::valid()))
+        .unwrap();
+    let mut definition = schema();
+    definition.columns.push(ColumnDef {
+        id: 4,
+        name: "counter".into(),
+        ty: TypeId::Int64,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    db.create_table("docs", definition).unwrap();
+    let source = |id| {
+        vec![
+            (1, Value::Int64(id)),
+            (2, Value::Bytes(b"cat".to_vec())),
+            (4, Value::Int64(0)),
+        ]
+    };
+    db.bulk_load("docs", vec![source(1)]).unwrap();
+    let old = db.rows_for("docs", None).unwrap().remove(0);
+    let generated = old.columns[&3].clone();
+    let mut forged = generated.clone();
+    let Value::GeneratedEmbedding(ref mut value) = forged else {
+        panic!()
+    };
+    value.metadata.semantic_identity.model_artifact_sha256 = [7; 32];
+    for vector in [Value::Embedding(vec![9.0, 9.0]), generated.clone(), forged] {
+        let mut cells = source(2);
+        cells.push((3, vector.clone()));
+        let mut tx = db.begin();
+        tx.put("docs", cells.clone()).unwrap();
+        assert!(matches!(
+            tx.commit(),
+            Err(MongrelError::EmbeddingIdentity(_))
+        ));
+        assert!(matches!(
+            db.bulk_load("docs", vec![cells.clone()]),
+            Err(MongrelError::EmbeddingIdentity(_))
+        ));
+        let handle = db.table("docs").unwrap();
+        assert!(matches!(
+            handle.lock().put(cells.clone()),
+            Err(MongrelError::EmbeddingIdentity(_))
+        ));
+        assert!(matches!(
+            handle.lock().put_batch(vec![cells]),
+            Err(MongrelError::EmbeddingIdentity(_))
+        ));
+        if vector != generated {
+            let mut tx = db.begin();
+            tx.update_many("docs", vec![(old.row_id, vec![(3, vector)])])
+                .unwrap();
+            assert!(matches!(
+                tx.commit(),
+                Err(MongrelError::EmbeddingIdentity(_))
+            ));
+        }
+    }
+    let mut tx = db.begin();
+    tx.update_many(
+        "docs",
+        vec![(
+            old.row_id,
+            vec![(3, generated.clone()), (4, Value::Int64(1))],
+        )],
+    )
+    .unwrap();
+    tx.commit().unwrap();
+    let rows = db.rows_for("docs", None).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].columns[&3], generated);
+    assert_eq!(rows[0].columns[&4], Value::Int64(1));
+}
+
+#[test]
+fn legacy_embedding_sources_require_an_explicit_input_mapping() {
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    for (name, source) in [
+        (
+            "configured",
+            EmbeddingSource::ConfiguredModel {
+                provider_id: "p".into(),
+                model_id: "m".into(),
+                model_version: "1".into(),
+            },
+        ),
+        (
+            "generated",
+            EmbeddingSource::GeneratedColumn {
+                provider: "p".into(),
+            },
+        ),
+        (
+            "local",
+            EmbeddingSource::LocalModel {
+                model_id: "m".into(),
+                model_path: Default::default(),
+            },
+        ),
+    ] {
+        let mut definition = schema();
+        definition.columns[2].embedding_source = Some(source);
+        db.create_table(name, definition).unwrap();
+        let mut cells = vec![(1, Value::Int64(1)), (2, Value::Bytes(b"cat".to_vec()))];
+        for _ in 0..2 {
+            let error = db.bulk_load(name, vec![cells.clone()]).unwrap_err();
+            assert!(error.to_string().contains("GeneratedColumnSpec"), "{error}");
+            cells.push((3, Value::Embedding(vec![1.0, 2.0])));
+        }
+    }
+}

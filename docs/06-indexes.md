@@ -14,10 +14,14 @@ are internal and require no schema declaration.
 default analyzer lowercases, drops English stopwords, and applies the Porter
 stemmer. Search uses Robertson/Sparck Jones IDF, term-frequency saturation
 `k1` (default 1.2), and length normalization `b` (default 0.75). Postings are
-maintained incrementally on insert and update. Snapshot visibility filters
-stale row ids, and historical reads rescore from the visible document text so
-IDF and average document length stay consistent with the pinned epoch. Hybrid
-search accepts a `bm25` retriever and fuses it with dense ANN through
+maintained incrementally on insert, update, and delete. Each query reads
+postings for its search terms. Document count, average length, and document
+frequency reflect the visible indexed corpus at the requested snapshot.
+Hard filters and row policies restrict which documents can win a place in
+the top k. Reopen and compaction rebuild the in-memory index from retained
+row versions, so BM25 uses the table's existing history retention window.
+
+Hybrid search accepts a `bm25` retriever and fuses it with dense ANN through
 reciprocal rank fusion under the same eligibility and row-level security
 filters as the other retrievers.
 

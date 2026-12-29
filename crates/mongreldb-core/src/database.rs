@@ -1996,6 +1996,7 @@ pub struct DatabaseCore {
     memory_governor: crate::memory::MemoryGovernor,
     page_cache: Arc<crate::cache::Sharded<crate::cache::PageCache>>,
     decoded_cache: Arc<crate::cache::Sharded<crate::cache::DecodedPageCache>>,
+    embedding_pages: Arc<crate::cache::Sharded<crate::cache::PageCache>>,
     /// S1E-004: the node-level spill manager, rooted at `<db-root>/temp/spill`
     /// and sealed with the database meta DEK when encryption is enabled. Its
     /// startup sweep ran during open; per-query sessions draw from it.
@@ -4119,6 +4120,14 @@ impl Database {
             },
         ));
         memory_governor.register_reclaimable(&decoded_cache);
+        // One shard fits a full embedding page. Decoded plaintext must never spill.
+        let embedding_pages = Arc::new(crate::cache::Sharded::new(1, || {
+            crate::cache::PageCache::new(crate::engine::EMBEDDING_CACHE_CAPACITY).with_governor(
+                memory_governor.clone(),
+                crate::memory::MemoryClass::DecodedCache,
+            )
+        }));
+        memory_governor.register_reclaimable(&embedding_pages);
         let commit_lock = Arc::new(Mutex::new(()));
         let shared_wal = Arc::new(Mutex::new(if existing {
             let (_, layout) =
@@ -4235,6 +4244,7 @@ impl Database {
                 epoch: Arc::clone(&epoch),
                 page_cache: Arc::clone(&page_cache),
                 decoded_cache: Arc::clone(&decoded_cache),
+                embedding_pages: Arc::clone(&embedding_pages),
                 snapshots: Arc::clone(&snapshots),
                 kek: kek.clone(),
                 commit_lock: Arc::clone(&commit_lock),
@@ -4343,6 +4353,7 @@ impl Database {
             memory_governor,
             page_cache,
             decoded_cache,
+            embedding_pages,
             spill_manager,
             resource_groups: crate::resource::ResourceGroupRegistry::with_defaults(),
             embedding_providers: crate::embedding::EmbeddingProviderRegistry::new(),
@@ -4457,6 +4468,7 @@ impl Database {
     fn materialize_generated_embeddings(
         &self,
         staging: &mut [(u64, crate::txn::Staged)],
+        snapshot: Snapshot,
         control: Option<&crate::ExecutionControl>,
     ) -> Result<()> {
         let schemas = {
@@ -4470,18 +4482,29 @@ impl Database {
         let fallback_control = crate::ExecutionControl::new(None);
         let control = control.unwrap_or(&fallback_control);
         for (table_id, staged) in &mut *staging {
-            let (cells, mut update_changed_columns) = match staged {
-                crate::txn::Staged::Put(cells) => (cells, None),
-                crate::txn::Staged::Update {
-                    new_row,
-                    changed_columns,
-                    ..
-                } => (new_row, Some(changed_columns)),
-                crate::txn::Staged::Delete(_) | crate::txn::Staged::Truncate => continue,
-            };
             let schema = schemas.get(table_id).ok_or_else(|| {
                 MongrelError::Schema(format!("table id {table_id} disappeared during embedding"))
             })?;
+            if !schema.columns.iter().any(|c| {
+                c.embedding_source
+                    .as_ref()
+                    .is_some_and(crate::embedding::EmbeddingSource::requires_model_identity)
+            }) {
+                continue;
+            }
+            let (cells, mut update_changed_columns, previous) = match staged {
+                crate::txn::Staged::Put(cells) => (cells, None, None),
+                crate::txn::Staged::Update {
+                    row_id,
+                    new_row,
+                    changed_columns,
+                } => {
+                    let previous = self.table_by_id(*table_id)?.lock().get(*row_id, snapshot);
+                    (new_row, Some(changed_columns), previous)
+                }
+                crate::txn::Staged::Delete(_) | crate::txn::Staged::Truncate => continue,
+            };
+            schema.validate_embedding_inputs(cells, previous.as_ref())?;
             for target in &schema.columns {
                 let Some(crate::embedding::EmbeddingSource::GeneratedColumnSpec { spec }) =
                     target.embedding_source.as_ref()
@@ -5424,6 +5447,7 @@ impl Database {
             epoch: Arc::clone(&self.epoch),
             page_cache: Arc::clone(&self.page_cache),
             decoded_cache: Arc::clone(&self.decoded_cache),
+            embedding_pages: Arc::clone(&self.embedding_pages),
             snapshots: Arc::clone(&self.snapshots),
             kek: self.kek.clone(),
             commit_lock: Arc::clone(&self.commit_lock),
@@ -12104,7 +12128,7 @@ impl Database {
             });
             if !any_constraints {
                 drop(catalog);
-                self.materialize_generated_embeddings(staging, control)?;
+                self.materialize_generated_embeddings(staging, snapshot, control)?;
                 return Ok(());
             }
             let live: Vec<(u64, String, crate::schema::Schema)> = catalog
@@ -12421,7 +12445,7 @@ impl Database {
         // materialize vectors before Phase B validates the committed cells.
         self.validate_write_permissions(staging, principal, control)?;
         self.validate_security_writes(staging, read_epoch, principal, control)?;
-        self.materialize_generated_embeddings(staging, control)?;
+        self.materialize_generated_embeddings(staging, snapshot, control)?;
 
         // Rows staged for deletion in THIS transaction (now including cascaded
         // deletes). Used to exclude the old version of an updated row from
@@ -13323,6 +13347,7 @@ impl Database {
                     // stay in the memtable to preserve exact within-epoch order.
                     continue;
                 }
+                t.compact_ann_deltas();
                 spill_guard.get_or_insert_with(|| self.active_spills.register(txn_id));
                 let tdir = t.table_dir().to_path_buf();
                 let txn_dir = tdir.join("_txn").join(txn_id.to_string());
@@ -13437,6 +13462,7 @@ impl Database {
                 #[cfg(test)]
                 PREBUILD_TABLE_LOCKS.with(|count| count.set(count.get() + 1));
                 let mut t = handle.lock();
+                t.compact_ann_deltas();
                 for (prepare_index, index) in indexes.into_iter().enumerate() {
                     commit_prepare_checkpoint(control, prepare_index)?;
                     match &staging[index].1 {
@@ -14739,6 +14765,7 @@ impl Database {
             epoch: Arc::clone(&self.epoch),
             page_cache: Arc::clone(&self.page_cache),
             decoded_cache: Arc::clone(&self.decoded_cache),
+            embedding_pages: Arc::clone(&self.embedding_pages),
             snapshots: Arc::clone(&self.snapshots),
             kek: self.kek.clone(),
             commit_lock: Arc::clone(&self.commit_lock),

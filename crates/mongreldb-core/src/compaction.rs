@@ -472,7 +472,8 @@ impl Table {
                     trace.index_rebuild = crate::trace::IndexRebuild::AlreadyComplete;
                 }
             });
-            self.build_learned_ranges()
+            self.rebuild_bm25(None)
+                .and_then(|_| self.build_learned_ranges())
         } else {
             self.rebuild_indexes_from_runs()
                 .and_then(|_| self.build_learned_ranges())

@@ -256,9 +256,15 @@ pub enum EmbeddingError {
     NoActiveAnnIdentity(u16),
     #[error("raw vector write rejected for model-bound embedding column '{column}'")]
     RawVectorRejected { column: String },
+    #[error("caller-supplied generated vector rejected for column '{column}', omit it and write through a database transaction")]
+    GeneratedVectorRejected { column: String },
+    #[error("legacy embedding column '{column}' has no input mapping, migrate to GeneratedColumnSpec with explicit source_columns before writing")]
+    MissingInputMapping { column: String },
     #[error("raw vector query rejected for model-bound embedding column {column_id}; supply matching model identity or use retrieve_text")]
     RawQueryRejected { column_id: u16 },
-    #[error("embedding query dimension mismatch for column {column_id}: expected {expected}, got {got}")]
+    #[error(
+        "embedding query dimension mismatch for column {column_id}: expected {expected}, got {got}"
+    )]
     QueryDimensionMismatch {
         column_id: u16,
         expected: u32,

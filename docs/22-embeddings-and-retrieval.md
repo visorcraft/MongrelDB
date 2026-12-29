@@ -37,6 +37,18 @@ version, source columns, input template, dimension, normalization, and failure
 policy. It never stores a node-local model path. MongrelDB-Kit exposes this
 schema in Rust, TypeScript, and Python.
 
+For managed writes, omit the vector from the transaction. An update may carry
+the unchanged stored vector. The database rejects supplied raw vectors and
+caller-built `GeneratedEmbedding` values, including values with copied identity
+metadata. Use a database transaction for generation. Direct table writes
+cannot invoke a registered provider.
+
+Legacy `ConfiguredModel`, `GeneratedColumn`, and `LocalModel` declarations
+lack the input mapping needed for automatic generation. To migrate, register
+the provider, declare a `GeneratedColumnSpec` with explicit `source_columns`
+and matching model identity, and write the source cells through transactions.
+Application-managed columns still accept raw vectors.
+
 During insert or update, the commit path expands triggers and constraint
 actions, applies write permissions and row-level security, builds canonical
 provider input from the final source cells, reserves AI memory, validates the

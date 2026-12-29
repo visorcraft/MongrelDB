@@ -327,7 +327,7 @@ impl MongrelProvider {
         db: TableHandle,
         snapshot: Snapshot,
         retention: OwnedSnapshotGuard,
-        security: Option<ProviderSecurity>,
+        security: ProviderSecurity,
     ) -> Result<Self> {
         let full_schema = {
             let db = db.lock();
@@ -341,7 +341,7 @@ impl MongrelProvider {
             core_schema,
             snapshot: Some(snapshot),
             _retention: Some(Arc::new(retention)),
-            security,
+            security: Some(security),
         })
     }
 
@@ -391,32 +391,13 @@ impl TableProvider for MongrelProvider {
         filters: &[&Expr],
     ) -> DFResult<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
         use datafusion::logical_expr::TableProviderFilterPushDown;
-        if self.snapshot.is_some() {
-            let schema_ref = self.db.lock().schema().clone();
-            return Ok(filters
-                .iter()
-                .map(|f| match translate_filter(f, &schema_ref) {
-                    Some(
-                        mongreldb_core::Condition::FmContains { .. }
-                        | mongreldb_core::Condition::FmContainsAll { .. },
-                    ) => TableProviderFilterPushDown::Inexact,
-                    Some(_) => TableProviderFilterPushDown::Exact,
-                    None => match translate_ann_search(f, &schema_ref)
-                        .or_else(|| translate_sparse_match(f, &schema_ref))
-                    {
-                        Some(_) => TableProviderFilterPushDown::Exact,
-                        None => TableProviderFilterPushDown::Unsupported,
-                    },
-                })
-                .collect());
-        }
-        let schema_ref = self.db.lock().schema().clone();
-        if self.security.is_some() {
+        let schema_ref = &self.core_schema;
+        if self.security.is_some() && self.snapshot.is_none() {
             return Ok(filters
                 .iter()
                 .map(|filter| {
-                    if translate_ann_search(filter, &schema_ref).is_some()
-                        || translate_sparse_match(filter, &schema_ref).is_some()
+                    if translate_ann_search(filter, schema_ref).is_some()
+                        || translate_sparse_match(filter, schema_ref).is_some()
                     {
                         TableProviderFilterPushDown::Exact
                     } else {
@@ -425,22 +406,49 @@ impl TableProvider for MongrelProvider {
                 })
                 .collect());
         }
-        Ok(filters
-            .iter()
-            .map(|f| match translate_filter(f, &schema_ref) {
-                Some(
-                    mongreldb_core::Condition::FmContains { .. }
-                    | mongreldb_core::Condition::FmContainsAll { .. },
-                ) => TableProviderFilterPushDown::Inexact,
+        use mongreldb_core::Condition;
+        let mut blocked = HashSet::new();
+        if let Some(security) = &self.security {
+            let masks = security.database.security_catalog().masks;
+            for column in &schema_ref.columns {
+                let masked = masks
+                    .iter()
+                    .any(|m| m.table == security.table && m.column == column.id);
+                let partial = schema_ref
+                    .indexes
+                    .iter()
+                    .any(|i| i.column_id == column.id && i.predicate.is_some());
+                if masked || partial {
+                    blocked.insert(column.name.as_str());
+                }
+            }
+        }
+        Ok(filters.iter().map(|f| {
+            if self.snapshot.is_some() {
+                // These expressions require evaluation on the projected, masked values.
+                let cast = matches!(f, Expr::BinaryExpr(b) if
+                    matches!(b.left.as_ref(), Expr::Cast(_)) || matches!(b.right.as_ref(), Expr::Cast(_)));
+                if cast || matches!(f, Expr::Like(_))
+                    || f.column_refs().iter().any(|c| blocked.contains(c.name.as_str())) {
+                    return TableProviderFilterPushDown::Unsupported;
+                }
+            }
+            let condition = translate_filter(f, schema_ref)
+                .or_else(|| translate_ann_search(f, schema_ref))
+                .or_else(|| translate_sparse_match(f, schema_ref));
+            match condition {
+                // SQL distinguishes an empty string from the null bitmap key.
+                Some(Condition::BitmapEq { value, .. }) if self.snapshot.is_some() && value.is_empty() => {
+                    TableProviderFilterPushDown::Unsupported
+                }
+                Some(Condition::BitmapIn { values, .. }) if self.snapshot.is_some() && values.iter().any(Vec::is_empty) => {
+                    TableProviderFilterPushDown::Unsupported
+                }
+                Some(Condition::FmContains { .. } | Condition::FmContainsAll { .. }) => TableProviderFilterPushDown::Inexact,
                 Some(_) => TableProviderFilterPushDown::Exact,
-                None => match translate_ann_search(f, &schema_ref)
-                    .or_else(|| translate_sparse_match(f, &schema_ref))
-                {
-                    Some(_) => TableProviderFilterPushDown::Exact,
-                    None => TableProviderFilterPushDown::Unsupported,
-                },
-            })
-            .collect())
+                None => TableProviderFilterPushDown::Unsupported,
+            }
+        }).collect())
     }
 
     async fn scan(
@@ -486,103 +494,89 @@ impl TableProvider for MongrelProvider {
                     )
                     .map_err(core_err)?;
             }
-            let ai_conditions = filters
+            let conditions = filters
                 .iter()
-                .filter_map(|filter| {
+                .map(|filter| {
                     translate_ann_search(filter, &self.core_schema)
                         .or_else(|| translate_sparse_match(filter, &self.core_schema))
+                        .or_else(|| translate_filter(filter, &self.core_schema))
+                        .ok_or_else(|| DataFusionError::Plan("unsupported pushed predicate".into()))
                 })
-                .collect::<Vec<_>>();
-            let mut required_columns = projected.clone();
-            required_columns.extend(mongreldb_core::query::condition_columns(&ai_conditions));
+                .collect::<DFResult<Vec<_>>>()?;
+            let mut predicate_columns = mongreldb_core::query::condition_columns(&conditions);
+            if conditions
+                .iter()
+                .any(|c| matches!(c, mongreldb_core::Condition::Pk(_)))
+            {
+                if let Some(pk) = self.core_schema.primary_key() {
+                    predicate_columns.push(pk.id);
+                }
+            }
+            let mut required_columns = projected;
+            required_columns.extend_from_slice(&predicate_columns);
             required_columns.sort_unstable();
             required_columns.dedup();
-            let rows = if let Some(snapshot) = self.snapshot {
-                security
-                    .database
-                    .with_authorized_read(
-                        &security.table,
-                        principal.as_ref(),
-                        security.principal_catalog_bound,
-                        |table, _live, allowed, effective_principal| {
-                            security.database.require_columns_for(
-                                &security.table,
-                                mongreldb_core::ColumnOperation::Select,
-                                &required_columns,
-                                effective_principal,
-                            )?;
-                            let rows = if ai_conditions.is_empty() {
-                                table.query_at_with_allowed(
-                                    &mongreldb_core::Query {
-                                        conditions: filters
-                                            .iter()
-                                            .filter_map(|f| translate_filter(f, &self.core_schema))
-                                            .collect(),
-                                        limit: None,
-                                        offset: 0,
-                                    },
-                                    snapshot,
-                                    allowed,
-                                )?
-                            } else {
-                                table.query_at_with_allowed(
-                                    &mongreldb_core::Query {
-                                        conditions: ai_conditions.clone(),
-                                        limit: Some(mongreldb_core::query::MAX_FINAL_LIMIT),
-                                        offset: 0,
-                                    },
-                                    snapshot,
-                                    allowed,
-                                )?
-                            };
-                            security.database.secure_rows_for(
-                                &security.table,
-                                rows,
-                                effective_principal,
-                            )
-                        },
-                    )
-                    .map_err(core_err)?
-            } else {
-                security
-                    .database
-                    .with_authorized_read(
-                        &security.table,
-                        principal.as_ref(),
-                        security.principal_catalog_bound,
-                        |table, snapshot, allowed, effective_principal| {
-                            security.database.require_columns_for(
-                                &security.table,
-                                mongreldb_core::ColumnOperation::Select,
-                                &required_columns,
-                                effective_principal,
-                            )?;
-                            let rows = if ai_conditions.is_empty() {
-                                let mut rows = table.visible_rows(snapshot)?;
-                                if let Some(allowed) = allowed {
-                                    rows.retain(|row| allowed.contains(&row.row_id));
-                                }
-                                rows
-                            } else {
-                                table.query_at_with_allowed(
-                                    &mongreldb_core::Query {
-                                        conditions: ai_conditions.clone(),
-                                        limit: Some(mongreldb_core::query::MAX_FINAL_LIMIT),
-                                        offset: 0,
-                                    },
-                                    snapshot,
-                                    allowed,
-                                )?
-                            };
-                            security.database.secure_rows_for(
-                                &security.table,
-                                rows,
-                                effective_principal,
-                            )
-                        },
-                    )
-                    .map_err(core_err)?
+            let ranked = conditions.iter().any(|condition| {
+                matches!(
+                    condition,
+                    mongreldb_core::Condition::Ann { .. }
+                        | mongreldb_core::Condition::SparseMatch { .. }
+                )
+            });
+            let query = mongreldb_core::Query {
+                conditions,
+                limit: ranked.then_some(mongreldb_core::query::MAX_FINAL_LIMIT),
+                offset: 0,
             };
+            let rows = security
+                .database
+                .with_authorized_read_context(
+                    &security.table,
+                    principal.as_ref(),
+                    security.principal_catalog_bound,
+                    None,
+                    None,
+                    self.snapshot,
+                    |table, snapshot, allowed, effective_principal| {
+                        security.database.require_columns_for(
+                            &security.table,
+                            mongreldb_core::ColumnOperation::Select,
+                            &required_columns,
+                            effective_principal,
+                        )?;
+                        // A mask may have been installed after filter pushdown was planned.
+                        if self.snapshot.is_some()
+                            && security
+                                .database
+                                .security_catalog()
+                                .masks
+                                .iter()
+                                .any(|mask| {
+                                    mask.table == security.table
+                                        && predicate_columns.contains(&mask.column)
+                                })
+                        {
+                            return Err(mongreldb_core::MongrelError::InvalidArgument(
+                                "cannot push a historical predicate through a column mask".into(),
+                            ));
+                        }
+                        let rows = if query.conditions.is_empty() {
+                            let mut rows = table.visible_rows(snapshot)?;
+                            if let Some(allowed) = allowed {
+                                rows.retain(|row| allowed.contains(&row.row_id));
+                            }
+                            rows
+                        } else {
+                            table.query_at_with_allowed(&query, snapshot, allowed)?
+                        };
+                        security.database.secure_rows_for(
+                            &security.table,
+                            rows,
+                            effective_principal,
+                        )
+                    },
+                )
+                .map_err(core_err)?;
             enforce_source_rows_limit(&rows, registered_query.as_ref())?;
             if projection.is_some_and(<[usize]>::is_empty) {
                 return Ok(Arc::new(scan::MongrelScanExec::new_row_count(rows.len())));
@@ -608,8 +602,7 @@ impl TableProvider for MongrelProvider {
         // count_conditions, or full scan_cursor). On a credentialless database
         // this is a no-op.
         db.require_select().map_err(core_err)?;
-        let historical = self.snapshot.is_some();
-        let snap = self.snapshot.unwrap_or_else(|| db.snapshot());
+        let snap = db.snapshot();
         let schema_ref = db.schema().clone();
 
         // Translate WHERE filters into index-backed Conditions.
@@ -621,7 +614,6 @@ impl TableProvider for MongrelProvider {
                     .or_else(|| translate_sparse_match(f, &schema_ref))
             })
             .collect();
-        let _ = historical;
 
         // Index-served conditions require complete live indexes; a deferred
         // bulk load pays its one-time build here (Phase 14.7 lazy contract).
@@ -634,9 +626,7 @@ impl TableProvider for MongrelProvider {
         // WHERE ⇒ decode one column through the pushdown path to count survivors.
         let empty_proj = projection.map(|p| p.is_empty()).unwrap_or(false);
         if empty_proj {
-            let total: usize = if historical {
-                db.visible_rows(snap).map_err(core_err)?.len()
-            } else if translated.is_empty() {
+            let total: usize = if translated.is_empty() {
                 mongreldb_core::trace::QueryTrace::record(|t| {
                     t.scan_mode = mongreldb_core::trace::ScanMode::CountMetadata;
                 });
@@ -708,7 +698,7 @@ impl TableProvider for MongrelProvider {
         // Phase 7.1: exact per-column min/max from page stats, but only for an
         // unfiltered full scan over an insert-only table (gated in core). A
         // pushed WHERE or a table with deletes ⇒ all-Absent (DataFusion scans).
-        let col_stats_map = if !historical && translated.is_empty() {
+        let col_stats_map = if translated.is_empty() {
             db.exact_column_stats(snap, &col_ids).map_err(core_err)?
         } else {
             None
@@ -721,8 +711,7 @@ impl TableProvider for MongrelProvider {
         // Phase 15.5: Arrow IPC shadow — zero-copy scan for clean single-run
         // unfiltered tables. The shadow is a derived Arrow IPC file that was
         // written on a prior scan; reading it avoids per-column decode entirely.
-        if !historical
-            && translated.is_empty()
+        if translated.is_empty()
             && db.run_count() == 1
             && db.memtable_is_empty()
             && db.mutable_run_len() == 0
@@ -809,8 +798,7 @@ impl TableProvider for MongrelProvider {
             u128,
             Vec<arrow::array::ArrayRef>,
             SchemaRef,
-        )> = if !historical
-            && translated.is_empty()
+        )> = if translated.is_empty()
             && db.run_count() == 1
             && db.memtable_is_empty()
             && db.mutable_run_len() == 0
@@ -1345,9 +1333,9 @@ fn flip_op(op: datafusion::logical_expr::Operator) -> Option<datafusion::logical
 fn int_bounds(op: datafusion::logical_expr::Operator, v: i64) -> Option<(i64, i64)> {
     use datafusion::logical_expr::Operator;
     Some(match op {
-        Operator::Gt => (v.saturating_add(1), i64::MAX),
+        Operator::Gt => (v.checked_add(1)?, i64::MAX),
         Operator::GtEq => (v, i64::MAX),
-        Operator::Lt => (i64::MIN, v.saturating_sub(1)),
+        Operator::Lt => (i64::MIN, v.checked_sub(1)?),
         Operator::LtEq => (i64::MIN, v),
         _ => return None,
     })
@@ -3501,12 +3489,12 @@ impl MongrelSession {
             handle,
             snapshot,
             retention,
-            Some(ProviderSecurity {
+            ProviderSecurity {
                 database: Arc::clone(database),
                 table: table_name.to_string(),
                 principal: self.principal.clone(),
                 principal_catalog_bound: self.principal_catalog_bound,
-            }),
+            },
         )?;
         self.ctx
             .register_table(&temp_name, Arc::new(provider))
@@ -3622,6 +3610,47 @@ impl MongrelSession {
         Ok(batches)
     }
 
+    async fn historical_dataframe(
+        &self,
+        sql: &str,
+        query: &RegisteredSqlQuery,
+    ) -> Result<datafusion::dataframe::DataFrame> {
+        use datafusion::logical_expr::LogicalPlan;
+        let dataframe = self.dataframe_with_query(sql, query).await?;
+        if contains_boolean_ai_predicate(sql) {
+            // A residual filter above the scan would run after top-k.
+            let plan = dataframe
+                .clone()
+                .into_optimized_plan()
+                .map_err(map_datafusion_error)?;
+            let mut node = &plan;
+            let supported = loop {
+                match node {
+                    LogicalPlan::TableScan(scan) => {
+                        let ranked = scan.filters.iter().filter(|f| match f {
+                            Expr::ScalarFunction(sf) => {
+                                matches!(sf.func.name(), "ann_search" | "sparse_match")
+                            }
+                            _ => false,
+                        });
+                        break scan.table_name.table().starts_with("__mongrel_as_of_")
+                            && ranked.count() == 1;
+                    }
+                    LogicalPlan::Filter(_) => break false,
+                    _ => match node.inputs().as_slice() {
+                        [input] => node = input,
+                        _ => break false,
+                    },
+                }
+            };
+            if !supported {
+                return Err(MongrelQueryError::Schema(
+                    "AS OF EPOCH requires one ranked predicate and exact prefilters on the historical table".into()));
+            }
+        }
+        Ok(dataframe)
+    }
+
     async fn run_as_of(
         &self,
         query: AsOfQuery,
@@ -3630,7 +3659,7 @@ impl MongrelSession {
         let AsOfQuery { sql, registration } = query;
         let _registration = registration;
         let plan_start = std::time::Instant::now();
-        let dataframe = self.dataframe_with_query(&sql, sql_query).await?;
+        let dataframe = self.historical_dataframe(&sql, sql_query).await?;
         mongreldb_core::trace::QueryTrace::record(|trace| {
             trace.planning_nanos = plan_start.elapsed().as_nanos() as u64;
         });
@@ -3645,7 +3674,7 @@ impl MongrelSession {
         use futures::StreamExt;
 
         let AsOfQuery { sql, registration } = query;
-        let dataframe = self.dataframe_with_query(&sql, sql_query).await?;
+        let dataframe = self.historical_dataframe(&sql, sql_query).await?;
         let stream = self.execute_dataframe_stream(dataframe, sql_query).await?;
         let schema = stream.schema();
         let guarded = futures::stream::unfold(

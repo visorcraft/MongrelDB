@@ -36,6 +36,18 @@ let batches = session.run("SELECT * FROM users WHERE score > 90").await?;
 `batches` is a `Vec<RecordBatch>` - Arrow's in-memory columnar format. Each
 batch holds up to 65,536 rows.
 
+### Historical reads
+
+Use `SELECT id FROM docs AS OF EPOCH 42 WHERE owner = 'alice'` to read a
+retained epoch. Current permissions and row policies apply to the row values
+at that epoch. Column masks also apply to historical results.
+
+When combining `ann_search` with a historical filter, use one ranked predicate
+on one table. An indexed equality or a numeric range can narrow the authorized
+candidates before top-k. A filter that requires evaluation after ranking,
+such as a modulo expression or a comparison on a masked column, causes a
+planning error.
+
 ### Query IDs, deadlines, and cancellation
 
 Controlled execution registers the query before it waits for SQL admission or

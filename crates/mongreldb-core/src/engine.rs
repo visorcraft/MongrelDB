@@ -1285,6 +1285,7 @@ pub fn clustered_row_id(primary_key: &Value) -> RowId {
 
 const DEFAULT_SYNC_BYTE_THRESHOLD: u64 = 0; // manual commit only (pure group commit)
 pub(crate) const PAGE_CACHE_CAPACITY: u64 = 64 * 1024 * 1024; // 64 MiB shared page cache
+pub(crate) const EMBEDDING_CACHE_CAPACITY: u64 = 32 * 1024 * 1024;
 pub(crate) const DECODED_CACHE_CAPACITY: u64 = 64 * 1024 * 1024; // 64 MiB shared decoded-page cache (Phase 15.4)
 /// Default byte watermark at which the PMA mutable-run tier spills to an
 /// immutable `.sr` sorted run (Phase 11.1). Coalesces many small flushes into
@@ -1740,6 +1741,7 @@ pub struct Table {
     /// Shared decoded-page cache (Phase 15.4): the post-decompress/decrypt typed
     /// page, so repeat scans skip decode. Keyed by `(run_id, column_id, page)`.
     decoded_cache: Arc<crate::cache::Sharded<crate::cache::DecodedPageCache>>,
+    embedding_pages: Arc<crate::cache::Sharded<crate::cache::PageCache>>,
     /// `run_id`s whose on-disk footer checksum has already been verified by a
     /// `RunReader` construction in this process. `.sr` runs are immutable once
     /// written, so re-hashing an already-verified run's full body on every
@@ -3391,6 +3393,7 @@ pub(crate) struct SharedCtx {
     pub epoch: Arc<EpochAuthority>,
     pub page_cache: Arc<crate::cache::Sharded<crate::cache::PageCache>>,
     pub decoded_cache: Arc<crate::cache::Sharded<crate::cache::DecodedPageCache>>,
+    pub embedding_pages: Arc<crate::cache::Sharded<crate::cache::PageCache>>,
     pub snapshots: Arc<crate::retention::SnapshotRegistry>,
     pub kek: Option<Arc<Kek>>,
     /// Serializes the commit critical section across all tables sharing this
@@ -3482,6 +3485,9 @@ impl SharedCtx {
                 crate::cache::PageCache::new(per_shard)
             }))
         };
+        let embedding_pages = Arc::new(crate::cache::Sharded::new(1, || {
+            crate::cache::PageCache::new(EMBEDDING_CACHE_CAPACITY)
+        }));
         let decoded_per_shard = DECODED_CACHE_CAPACITY / crate::cache::CACHE_SHARDS as u64;
         let decoded_cache = Arc::new(crate::cache::Sharded::new(
             crate::cache::CACHE_SHARDS,
@@ -3492,6 +3498,7 @@ impl SharedCtx {
             epoch: Arc::new(EpochAuthority::new(0)),
             page_cache,
             decoded_cache,
+            embedding_pages,
             snapshots: Arc::new(crate::retention::SnapshotRegistry::new()),
             kek,
             commit_lock: Arc::new(parking_lot::Mutex::new(())),
@@ -3545,9 +3552,15 @@ impl Table {
     where
         F: FnMut(usize, usize) -> Result<()>,
     {
+        if definition.kind == IndexKind::Bm25 {
+            let index = self.build_bm25_index(definition, || checkpoint(0, rows.len()))?;
+            checkpoint(rows.len(), rows.len())?;
+            return Ok(SecondaryIndexArtifact::Bm25(definition.column_id, index));
+        }
         let mut build_schema = self.schema.clone();
         build_schema.indexes = vec![definition.clone()];
-        let (mut bitmap, mut ann, mut fm, mut sparse, mut minhash, mut bm25) = empty_indexes(&build_schema);
+        let (mut bitmap, mut ann, mut fm, mut sparse, mut minhash, _) =
+            empty_indexes(&build_schema);
         let name_to_id: HashMap<&str, u16> = self
             .schema
             .columns
@@ -3601,7 +3614,6 @@ impl Table {
                     &mut fm,
                     &mut sparse,
                     &mut minhash,
-                    &mut bm25,
                 );
             }
         }
@@ -3628,9 +3640,7 @@ impl Table {
             IndexKind::MinHash => minhash
                 .remove(&column_id)
                 .map(|index| SecondaryIndexArtifact::MinHash(column_id, index)),
-            IndexKind::Bm25 => bm25
-                .remove(&column_id)
-                .map(|index| SecondaryIndexArtifact::Bm25(column_id, index)),
+            IndexKind::Bm25 => unreachable!("built from retained versions above"),
             IndexKind::LearnedRange => {
                 let epsilon = definition
                     .options
@@ -3905,6 +3915,7 @@ impl Table {
             flushed_epoch: 0,
             page_cache: ctx.page_cache,
             decoded_cache: ctx.decoded_cache,
+            embedding_pages: ctx.embedding_pages,
             verified_runs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             run_readers: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             run_max_commit_ts: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -4277,6 +4288,7 @@ impl Table {
             flushed_epoch: manifest.flushed_epoch,
             page_cache: ctx.page_cache,
             decoded_cache: ctx.decoded_cache,
+            embedding_pages: ctx.embedding_pages,
             verified_runs: Arc::new(parking_lot::Mutex::new(
                 preverified_runs
                     .iter()
@@ -4387,7 +4399,6 @@ impl Table {
                 for (cid, idx) in bm250 {
                     db.bm25.entry(cid).or_insert(idx);
                 }
-                db.rebuild_bm25_from_visible()?;
                 db.checkpoint_format_needs_upgrade = loaded.format_version
                     < global_idx::IDX_VERSION
                     || (!db.bitmap.is_empty() && !loaded_bitmap_current_only);
@@ -4477,6 +4488,9 @@ impl Table {
             }
         }
 
+        if checkpoint_valid || !replayed_puts.is_empty() || !replayed_deletes.is_empty() {
+            db.rebuild_bm25(None)?;
+        }
         if recovered_manifest_dirty {
             let rows = db.visible_rows(Snapshot::unbounded())?;
             db.live_count = rows.len() as u64;
@@ -5177,7 +5191,6 @@ impl Table {
                     &mut self.fm,
                     &mut self.sparse,
                     &mut self.minhash,
-                    &mut self.bm25,
                 );
                 continue;
             }
@@ -5204,7 +5217,6 @@ impl Table {
                     &mut self.fm,
                     &mut self.sparse,
                     &mut self.minhash,
-                    &mut self.bm25,
                 );
             }
         }
@@ -5220,6 +5232,7 @@ impl Table {
                 }
             }
         }
+        self.rebuild_bm25(control)?;
         self.recent_delete_preimages.clear();
         self.refresh_pk_by_row_from_hot();
         Ok(())
@@ -5264,7 +5277,6 @@ impl Table {
                 &mut self.fm,
                 &mut self.sparse,
                 &mut self.minhash,
-                &mut self.bm25,
             );
         }
     }
@@ -5415,7 +5427,6 @@ impl Table {
         });
         self.rebuild_indexes_from_runs()?;
         self.build_learned_ranges()?;
-        self.rebuild_bm25_from_visible()?;
         self.indexes_complete = true;
         let epoch = self.current_epoch();
         self.checkpoint_indexes(epoch);
@@ -5461,7 +5472,6 @@ impl Table {
         let maintenance_epoch = self.current_epoch();
         self.rebuild_indexes_from_runs_inner(Some(control))?;
         self.build_learned_ranges_inner(Some(control))?;
-        self.rebuild_bm25_from_visible()?;
         control.checkpoint()?;
         if !before_publish() {
             return Err(MongrelError::Cancelled);
@@ -5592,6 +5602,7 @@ impl Table {
         crate::schema::validate_no_duplicate_columns(&columns)?;
         let assigned = self.fill_auto_inc(&mut columns)?;
         self.apply_defaults(&mut columns)?;
+        self.schema.validate_embedding_inputs(&columns, None)?;
         self.schema.validate_values(&columns)?;
         // For clustered (WITHOUT ROWID) tables, derive RowId deterministically
         // from the PK value so the same PK always maps to the same row, while
@@ -5635,6 +5646,7 @@ impl Table {
             filled.push((cols, assigned));
         }
         for (cols, _) in &filled {
+            self.schema.validate_embedding_inputs(cols, None)?;
             self.schema.validate_values(cols)?;
         }
         let epoch = self.pending_epoch();
@@ -6499,6 +6511,7 @@ impl Table {
     /// Index HOT + every non-Bitmap secondary for `row`. Bitmap secondaries are
     /// assumed already maintained by a delta plan on the replace path.
     fn index_row_non_bitmap(&mut self, row: &Row) {
+        self.index_bm25_row(row);
         if row.deleted {
             return;
         }
@@ -6522,7 +6535,6 @@ impl Table {
                 &mut self.fm,
                 &mut self.sparse,
                 &mut self.minhash,
-                &mut self.bm25,
             );
         }
         if let Some(pk_col) = self.schema.primary_key() {
@@ -6718,6 +6730,7 @@ impl Table {
                         if !losers.contains(&r.row_id) {
                             track_bitmap_preimage(self, &mut touched_rids, r.row_id)?;
                             self.index_non_bitmap_secondary_only(r);
+                            self.index_bm25_row(r);
                             self.memtable.upsert(r.clone());
                         }
                     }
@@ -6728,6 +6741,16 @@ impl Table {
                         self.agg_cache = Arc::new(HashMap::new());
                     }
                     for rid in row_ids {
+                        for index in self.bm25.values_mut() {
+                            index.insert_version(
+                                rid,
+                                VersionStamp {
+                                    epoch,
+                                    commit_ts: None,
+                                },
+                                None,
+                            );
+                        }
                         self.memtable.tombstone(rid, epoch);
                         self.remove_hot_for_row(rid, epoch);
                     }
@@ -7493,7 +7516,66 @@ impl Table {
             .iter()
             .map(|key| self.index_lookup_key_bytes(column_id, key))
             .collect();
-        let candidates = self.snapshot_visible_row_ids(snapshot, context)?;
+        // Any retained version can nominate a row. Resolve only those candidates
+        // against the full snapshot, including newer nonmatches and tombstones.
+        let candidates = if !self.column_keys.contains_key(&column_id)
+            && self
+                .schema
+                .columns
+                .iter()
+                .any(|c| c.id == column_id && c.ty == TypeId::Bytes)
+        {
+            let mut ids = Vec::new();
+            for run in &self.run_refs {
+                self.with_run_reader(run.run_id, |reader| -> Result<()> {
+                    let mut read = |id| {
+                        if reader.has_mmap() {
+                            reader.column_native_shared(id)
+                        } else {
+                            reader.column_native(id)
+                        }
+                    };
+                    let column = read(column_id)?;
+                    let columnar::NativeColumn::Int64 { data, .. } =
+                        read(crate::sorted_run::SYS_ROW_ID)?
+                    else {
+                        return Err(MongrelError::InvalidArgument("sys row_id not int64".into()));
+                    };
+                    for (i, rid) in data.into_iter().enumerate() {
+                        if i % 1024 == 0 {
+                            if let Some(ctx) = context {
+                                ctx.checkpoint()?;
+                            }
+                        }
+                        if lookups
+                            .contains(columnar::native_bytes_at(&column, i).unwrap_or_default())
+                        {
+                            ids.push(RowId(rid as u64));
+                        }
+                    }
+                    Ok(())
+                })??;
+            }
+            ids.extend(
+                self.newest_overlay_rows(snapshot)
+                    .into_values()
+                    .filter(|row| {
+                        !row.deleted
+                            && lookups.contains(
+                                &row.columns
+                                    .get(&column_id)
+                                    .unwrap_or(&Value::Null)
+                                    .encode_key(),
+                            )
+                    })
+                    .map(|row| row.row_id),
+            );
+            ids.sort_unstable();
+            ids.dedup();
+            ids
+        } else {
+            self.snapshot_visible_row_ids(snapshot, context)?
+        };
         self.filter_bitmap_candidates_at(column_id, &candidates, snapshot, context, |lookup| {
             lookups.contains(lookup)
         })
@@ -7705,7 +7787,8 @@ impl Table {
         }
         let mut candidates: Vec<RowId> = ids.into_iter().map(RowId).collect();
         candidates.sort_unstable();
-        let mut read_ctx = SearchReadContext::new(self, snapshot, self.range_query_time_nanos());
+        let mut read_ctx =
+            SearchReadContext::new(self, snapshot, self.effective_query_time_nanos(context));
         let mut live = Vec::with_capacity(candidates.len());
         for row_id in candidates {
             if let Some(context) = context {
@@ -7903,6 +7986,7 @@ impl Table {
             deleted: true,
             commit_ts,
         };
+        self.index_bm25_row(&tombstone);
         self.memtable.upsert(tombstone);
         self.pk_by_row.remove(&row_id);
         if prev_was_live {
@@ -8029,6 +8113,7 @@ impl Table {
     }
 
     fn index_row(&mut self, row: &Row) {
+        self.index_bm25_row(row);
         if row.deleted {
             return;
         }
@@ -8076,7 +8161,6 @@ impl Table {
                     &mut self.fm,
                     &mut self.sparse,
                     &mut self.minhash,
-                    &mut self.bm25,
                 );
             }
             if let Some(pk_col) = self.schema.primary_key() {
@@ -8104,7 +8188,6 @@ impl Table {
                 &mut self.fm,
                 &mut self.sparse,
                 &mut self.minhash,
-                &mut self.bm25,
             );
             return;
         }
@@ -8118,7 +8201,6 @@ impl Table {
             &mut self.fm,
             &mut self.sparse,
             &mut self.minhash,
-            &mut self.bm25,
         );
     }
 
@@ -8188,9 +8270,13 @@ impl Table {
         Ok(epoch)
     }
 
-    fn compact_ann_deltas(&mut self) {
+    pub(crate) fn compact_ann_deltas(&mut self) {
+        let shared = self.is_shared();
         for index in self.ann.values_mut() {
-            index.compact_if_needed(false);
+            // Keep full-rebuild backends out of transaction preparation.
+            if !shared || index.backend_name() == "hnsw" {
+                index.compact_if_needed(false);
+            }
         }
     }
 
@@ -8862,6 +8948,7 @@ impl Table {
             return Ok(self.current_epoch());
         }
         for row in &batch {
+            self.schema.validate_embedding_inputs(row, None)?;
             self.schema.validate_values(row)?;
         }
         let use_native_bulk = self.schema.columns.iter().all(|c| {
@@ -8967,7 +9054,7 @@ impl Table {
         self.live_count = self.live_count.saturating_add(write_n as u64);
         if eager_index_build {
             let row_ids: Vec<u64> = (first..first + write_n as u64).collect();
-            self.index_columns_bulk(&write_columns, &row_ids);
+            self.index_columns_bulk(&write_columns, &row_ids, epoch);
             self.indexes_complete = true;
             self.build_learned_ranges()?;
         } else {
@@ -10118,19 +10205,57 @@ impl Table {
         // `intersect_many` noticed an empty set; now a selective bitmap/PK that
         // eliminates all rows short-circuits the rest. Correctness is unchanged
         // (intersection with an empty set is empty either way).
-        let mut ordered: Vec<&crate::query::Condition> = conditions.iter().collect();
+        use crate::query::Condition;
+        let (ranked, mut ordered): (Vec<_>, Vec<_>) = conditions
+            .iter()
+            .partition(|c| matches!(c, Condition::Ann { .. } | Condition::SparseMatch { .. }));
+        for condition in &ranked {
+            self.validate_condition(condition)?;
+        }
         ordered.sort_by_key(|c| condition_cost_rank(c));
-        let mut sets: Vec<RowIdSet> = Vec::with_capacity(ordered.len());
-        for c in &ordered {
-            control
-                .map(crate::ExecutionControl::checkpoint)
-                .transpose()?;
-            let s = self.resolve_condition_at(c, snapshot, allowed, query_time_nanos, None)?;
-            let empty = s.is_empty();
-            sets.push(s);
-            if empty {
-                break;
+        let mut sets = Vec::with_capacity(ordered.len());
+        for c in ordered {
+            if let Some(control) = control {
+                control.checkpoint()?;
             }
+            let set = self.resolve_condition_at(c, snapshot, allowed, query_time_nanos, None)?;
+            if set.is_empty() {
+                return Ok(Vec::new());
+            }
+            sets.push(set);
+        }
+        // Each ranked predicate sees the same authorized, prefiltered universe.
+        let scope = if !ranked.is_empty() && !sets.is_empty() {
+            Some(
+                RowIdSet::intersect_many(std::mem::take(&mut sets))
+                    .into_sorted_vec()
+                    .into_iter()
+                    .map(RowId)
+                    .filter(|id| allowed.is_none_or(|ids| ids.contains(id)))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let ranked_scope = scope.as_ref().or(allowed);
+        for c in ranked {
+            if matches!(c, Condition::Ann { .. })
+                && ranked_scope.is_some_and(|ids: &HashSet<RowId>| {
+                    ids.len() > crate::query::MAX_RAW_INDEX_CANDIDATES
+                })
+                && self.snapshot_is_historical(snapshot, None)?
+            {
+                return Err(MongrelError::InvalidArgument(
+                    "historical ANN prefilter exceeds the candidate limit".into(),
+                ));
+            }
+            sets.push(self.resolve_condition_at(
+                c,
+                snapshot,
+                ranked_scope,
+                query_time_nanos,
+                None,
+            )?);
         }
         let mut rids = RowIdSet::intersect_many(sets).into_sorted_vec();
         if let Some(allowed) = allowed {
@@ -10273,7 +10398,12 @@ impl Table {
     }
 
     fn reject_raw_ann_if_model_bound(&self, column_id: u16) -> Result<()> {
-        let Some(column) = self.schema.columns.iter().find(|column| column.id == column_id) else {
+        let Some(column) = self
+            .schema
+            .columns
+            .iter()
+            .find(|column| column.id == column_id)
+        else {
             return Ok(());
         };
         if column
@@ -10288,24 +10418,72 @@ impl Table {
         Ok(())
     }
 
-    fn rebuild_bm25_from_visible(&mut self) -> Result<()> {
+    fn index_bm25_row(&mut self, row: &Row) {
         if self.bm25.is_empty() {
-            return Ok(());
+            return;
         }
-        let snapshot = self.snapshot();
-        let rows = self.visible_rows(snapshot)?;
-        for index in self.bm25.values_mut() {
-            *index = Bm25Index::with_options(index.options().clone());
-        }
-        for row in rows {
-            if row.deleted {
-                continue;
+        for definition in self
+            .schema
+            .indexes
+            .iter()
+            .filter(|i| i.kind == IndexKind::Bm25)
+        {
+            if let Some(index) = self.bm25.get_mut(&definition.column_id) {
+                index_bm25_version(index, definition, &self.schema, row);
             }
-            for (column_id, index) in self.bm25.iter_mut() {
-                if let Some(Value::Bytes(bytes)) = row.columns.get(column_id) {
-                    index.insert_bytes(bytes, row.row_id);
+        }
+    }
+
+    fn build_bm25_index(
+        &self,
+        definition: &IndexDef,
+        mut checkpoint: impl FnMut() -> Result<()>,
+    ) -> Result<Bm25Index> {
+        let mut index =
+            Bm25Index::with_options(definition.options.bm25.clone().unwrap_or_default());
+        let mut add = |rows: Vec<Row>| -> Result<()> {
+            for (i, row) in rows.into_iter().enumerate() {
+                if i % 256 == 0 {
+                    checkpoint()?;
                 }
+                index_bm25_version(&mut index, definition, &self.schema, &row);
             }
+            Ok(())
+        };
+        // Read every retained version, including tombstones, in physical write order.
+        for run in &self.run_refs {
+            let mut reader = self.open_reader(run.run_id)?;
+            let positions: Vec<_> = (0..reader.row_count()).collect();
+            let columns = [definition.column_id];
+            let projection = definition.predicate.is_none().then_some(columns.as_slice());
+            if reader.has_mmap() {
+                add(reader.materialize_batch_columns(&positions, projection)?)?;
+            } else {
+                add(positions
+                    .into_iter()
+                    .map(|i| reader.materialize(i))
+                    .collect::<Result<_>>()?)?;
+            }
+        }
+        add(self.mutable_run.snapshot_sorted())?;
+        add(self.memtable.snapshot_sorted())?;
+        Ok(index)
+    }
+
+    pub(crate) fn rebuild_bm25(&mut self, control: Option<&crate::ExecutionControl>) -> Result<()> {
+        for definition in self
+            .schema
+            .indexes
+            .iter()
+            .filter(|i| i.kind == IndexKind::Bm25)
+        {
+            let index = self.build_bm25_index(definition, || {
+                if let Some(control) = control {
+                    control.checkpoint()?;
+                }
+                Ok(())
+            })?;
+            self.bm25.insert(definition.column_id, index);
         }
         Ok(())
     }
@@ -10326,103 +10504,52 @@ impl Table {
         let Some(index) = self.bm25.get(&column_id) else {
             return Ok(Vec::new());
         };
-        let historical = self.snapshot_is_historical(snapshot, context)?;
-        let overfetch = k.saturating_mul(8).max(k + 16);
-        let raw = index.search(query, overfetch.max(k));
-        let unchecked: Vec<RowId> = raw
-            .iter()
-            .map(|(row_id, _)| *row_id)
-            .filter(|row_id| {
-                hard_filter.is_none_or(|filter| filter.contains(row_id.0))
-                    && allowed.is_none_or(|allowed| allowed.contains(row_id))
-            })
-            .collect();
-        let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
-            &unchecked,
-            column_id,
-            snapshot,
-            candidate_authorization,
-            context,
-            read_ctx,
-        )?;
-        if historical || self.has_pending_mutations() || self.schema.clustered {
-            let visible_ids = self.snapshot_visible_row_ids(snapshot, context)?;
-            let options = index.options();
-            let query_terms = crate::index::analyze_text(query, &options.analyzer);
-            let mut df: HashMap<String, f64> = HashMap::new();
-            let mut total_len = 0.0;
-            // Corpus stats come from every visible document at this snapshot so
-            // IDF and avgdl stay MVCC-consistent with the dense index.
-            let corpus =
-                read_ctx.gather_column_for_rids_with_context(&visible_ids, column_id, context)?;
-            for (_, cell) in &corpus {
-                if let Value::Bytes(bytes) = cell {
-                    let terms =
-                        crate::index::analyze_text(&String::from_utf8_lossy(bytes), &options.analyzer);
-                    if terms.is_empty() {
-                        continue;
-                    }
-                    total_len += terms.len() as f64;
-                    let mut seen = HashSet::new();
-                    for term in terms {
-                        if seen.insert(term.clone()) {
-                            *df.entry(term).or_insert(0.0) += 1.0;
-                        }
-                    }
-                }
-            }
-            let doc_count = corpus
-                .iter()
-                .filter(|(_, cell)| matches!(cell, Value::Bytes(_)))
-                .count() as f64;
-            let avgdl = if doc_count == 0.0 {
-                1.0
+        let visible = if self.ttl.is_some() {
+            Some(
+                self.snapshot_visible_row_ids(snapshot, context)?
+                    .into_iter()
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let at =
+            if self.has_pending_mutations() || self.snapshot_is_historical(snapshot, context)? {
+                snapshot
             } else {
-                total_len / doc_count
+                Snapshot::unbounded()
             };
-            let mut rescored: Vec<(RowId, f64)> = Vec::new();
-            for (row_id, cell) in
-                read_ctx.gather_column_for_rids_with_context(&unchecked, column_id, context)?
-            {
-                if !eligible.contains(&row_id) {
-                    continue;
-                }
-                let Value::Bytes(bytes) = cell else {
-                    continue;
-                };
-                let terms =
-                    crate::index::analyze_text(&String::from_utf8_lossy(&bytes), &options.analyzer);
-                let score = crate::index::bm25::score_document(
-                    &query_terms,
-                    &terms,
-                    doc_count.max(1.0),
-                    avgdl,
-                    &df,
-                    options.k1 as f64,
-                    options.b as f64,
-                );
-                if score > 0.0 {
-                    rescored.push((row_id, score));
+        let ranked = index.rank(
+            query,
+            at,
+            visible.as_ref(),
+            |id| {
+                hard_filter.is_none_or(|filter| filter.contains(id.0))
+                    && allowed.is_none_or(|ids| ids.contains(&id))
+            },
+            context,
+        )?;
+        let mut hits = Vec::new();
+        for chunk in ranked.chunks(k.clamp(32, 256)) {
+            let ids: Vec<_> = chunk.iter().map(|&(id, _)| id).collect();
+            let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
+                &ids,
+                column_id,
+                snapshot,
+                candidate_authorization,
+                context,
+                read_ctx,
+            )?;
+            for &(id, score) in chunk {
+                if eligible.contains(&id) {
+                    hits.push((id, crate::query::RetrieverScore::Bm25(score)));
+                    if hits.len() == k {
+                        return Ok(hits);
+                    }
                 }
             }
-            rescored.sort_by(|left, right| {
-                right
-                    .1
-                    .total_cmp(&left.1)
-                    .then_with(|| left.0.cmp(&right.0))
-            });
-            rescored.truncate(k);
-            return Ok(rescored
-                .into_iter()
-                .map(|(row_id, score)| (row_id, crate::query::RetrieverScore::Bm25(score)))
-                .collect());
         }
-        Ok(raw
-            .into_iter()
-            .filter(|(row_id, _)| eligible.contains(row_id))
-            .take(k)
-            .map(|(row_id, score)| (row_id, crate::query::RetrieverScore::Bm25(score)))
-            .collect())
+        Ok(hits)
     }
 
     fn validate_retriever(&self, retriever: &crate::query::Retriever) -> Result<()> {
@@ -15244,7 +15371,7 @@ impl Table {
         self.live_count = self.live_count.saturating_add(write_n as u64);
         if eager_index_build {
             let row_ids: Vec<u64> = (first..first + write_n as u64).collect();
-            self.index_columns_bulk(&write_columns, &row_ids);
+            self.index_columns_bulk(&write_columns, &row_ids, epoch);
             self.indexes_complete = true;
             self.build_learned_ranges()?;
         } else {
@@ -15280,7 +15407,12 @@ impl Table {
     /// embeddings, so an `Embedding` column can never reach this path (a native
     /// bulk load of an embedding schema fails at encode). LearnedRange is built
     /// separately from the runs by [`Self::build_learned_ranges`].
-    fn index_columns_bulk(&mut self, columns: &[(u16, columnar::NativeColumn)], row_ids: &[u64]) {
+    fn index_columns_bulk(
+        &mut self,
+        columns: &[(u16, columnar::NativeColumn)],
+        row_ids: &[u64],
+        epoch: Epoch,
+    ) {
         let n = row_ids.len();
         if n == 0 {
             return;
@@ -15347,7 +15479,14 @@ impl Table {
                     IndexKind::Bm25 => {
                         if let Some(index) = self.bm25.get_mut(&idef.column_id) {
                             if let Some(bytes) = columnar::native_bytes_at(col, i) {
-                                index.insert_bytes(bytes, row_id);
+                                index.insert_version(
+                                    row_id,
+                                    VersionStamp {
+                                        epoch,
+                                        commit_ts: None,
+                                    },
+                                    Some(bytes),
+                                );
                             }
                         }
                     }
@@ -17622,6 +17761,12 @@ impl Table {
         self.fm.retain(|column_id, _| keep_fm.contains(column_id));
         self.sparse
             .retain(|column_id, _| keep_sparse.contains(column_id));
+        self.bm25.retain(|cid, _| {
+            self.schema
+                .indexes
+                .iter()
+                .any(|i| i.column_id == *cid && i.kind == IndexKind::Bm25)
+        });
         self.minhash
             .retain(|column_id, _| keep_minhash.contains(column_id));
         {
@@ -18130,6 +18275,7 @@ impl Table {
                 Some(run_id),
             )?,
         };
+        reader.embedding_pages = Some(self.embedding_pages.clone());
         // Overlay the real commit epoch for uniform-epoch (large-txn spill) runs:
         // their stored `_epoch` is a placeholder; the manifest RunRef carries the
         // assigned epoch. A no-op for ordinary runs.
@@ -18954,6 +19100,31 @@ fn rows_pk_strictly_increasing(rows: &[Row], pk_id: u16) -> bool {
     true
 }
 
+fn index_bm25_version(index: &mut Bm25Index, definition: &IndexDef, schema: &Schema, row: &Row) {
+    let included = !row.deleted
+        && definition.predicate.as_ref().is_none_or(|predicate| {
+            let columns = row.columns.iter().map(|(&id, value)| (id, value)).collect();
+            let names = schema
+                .columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.id))
+                .collect();
+            eval_partial_predicate(predicate, &columns, &names)
+        });
+    let text = match row.columns.get(&definition.column_id) {
+        Some(Value::Bytes(bytes)) if included => Some(bytes.as_slice()),
+        _ => None,
+    };
+    index.insert_version(
+        row.row_id,
+        VersionStamp {
+            epoch: row.committed_epoch,
+            commit_ts: row.commit_ts,
+        },
+        text,
+    );
+}
+
 #[allow(clippy::too_many_arguments)]
 fn index_into(
     schema: &Schema,
@@ -18964,7 +19135,6 @@ fn index_into(
     fm: &mut HashMap<u16, FmIndex>,
     sparse: &mut HashMap<u16, SparseIndex>,
     minhash: &mut HashMap<u16, MinHashIndex>,
-    bm25: &mut HashMap<u16, Bm25Index>,
 ) {
     for idef in &schema.indexes {
         let Some(val) = row.columns.get(&idef.column_id) else {
@@ -19014,11 +19184,6 @@ fn index_into(
                     mh.insert(&tokens, row.row_id);
                 }
             }
-            IndexKind::Bm25 => {
-                if let (Some(index), Value::Bytes(b)) = (bm25.get_mut(&idef.column_id), val) {
-                    index.insert_bytes(b, row.row_id);
-                }
-            }
             _ => {}
         }
     }
@@ -19042,7 +19207,6 @@ fn index_into_single(
     fm: &mut HashMap<u16, FmIndex>,
     sparse: &mut HashMap<u16, SparseIndex>,
     minhash: &mut HashMap<u16, MinHashIndex>,
-    bm25: &mut HashMap<u16, Bm25Index>,
 ) {
     let Some(val) = row.columns.get(&idef.column_id) else {
         return;
@@ -19085,11 +19249,6 @@ fn index_into_single(
             if let (Some(mh), Value::Bytes(b)) = (minhash.get_mut(&idef.column_id), val) {
                 let tokens = crate::index::token_hashes_from_bytes(b);
                 mh.insert(&tokens, row.row_id);
-            }
-        }
-        IndexKind::Bm25 => {
-            if let (Some(index), Value::Bytes(b)) = (bm25.get_mut(&idef.column_id), val) {
-                index.insert_bytes(b, row.row_id);
             }
         }
         _ => {}
@@ -19986,6 +20145,41 @@ mod rebuild_indexes_determinism_tests {
                 }
             })
             .collect()
+    }
+
+    #[test]
+    fn embedding_pages_are_reused_across_readers_and_isolated_by_run() {
+        let dir = tempdir().unwrap();
+        let db = crate::Database::create(dir.path()).unwrap();
+        db.create_table("t", binary_sign_hnsw_schema()).unwrap();
+        let handle = db.table("t").unwrap();
+        let mut table = handle.lock();
+        for salt in [0, 1] {
+            let value = Value::Embedding(embedding(1, salt));
+            table
+                .put(vec![(1, Value::Int64(1)), (2, value.clone())])
+                .unwrap();
+            table.commit().unwrap();
+            table.force_flush().unwrap();
+            let run = table.run_refs.last().unwrap().run_id;
+            table.embedding_pages.reset_stats();
+            for _ in 0..2 {
+                let mut reader = table.open_reader(run).unwrap();
+                let (positions, _) = reader
+                    .visible_positions_with_rids_at(table.snapshot())
+                    .unwrap();
+                assert_eq!(positions.len(), 1);
+                assert_eq!(
+                    reader
+                        .materialize_batch_columns(&positions, Some(&[2]))
+                        .unwrap()[0]
+                        .columns[&2],
+                    value
+                );
+            }
+            assert!(table.embedding_pages.stats().hits > 0);
+            assert!(table.embedding_pages.used_bytes() <= EMBEDDING_CACHE_CAPACITY);
+        }
     }
 
     #[test]

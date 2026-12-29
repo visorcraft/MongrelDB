@@ -911,6 +911,44 @@ impl Schema {
         Ok(())
     }
 
+    // A caller can copy authentic metadata onto arbitrary coordinates. Only
+    // provider materialization and an unchanged update preimage are trusted.
+    pub(crate) fn validate_embedding_inputs(
+        &self,
+        cells: &[(u16, Value)],
+        previous: Option<&crate::memtable::Row>,
+    ) -> Result<()> {
+        use crate::embedding::{EmbeddingError, EmbeddingSource};
+        for column in &self.columns {
+            let Some(source) = &column.embedding_source else {
+                continue;
+            };
+            if !source.requires_model_identity() {
+                continue;
+            }
+            let input = cells
+                .iter()
+                .find(|(id, _)| *id == column.id)
+                .map(|(_, value)| value);
+            if previous.is_some_and(|row| row.columns.get(&column.id) == input) {
+                continue;
+            }
+            let column = column.name.clone();
+            let error = match (source, input) {
+                (EmbeddingSource::GeneratedColumnSpec { .. }, None | Some(Value::Null)) => continue,
+                (EmbeddingSource::GeneratedColumnSpec { .. }, Some(Value::Embedding(_))) => {
+                    EmbeddingError::RawVectorRejected { column }
+                }
+                (EmbeddingSource::GeneratedColumnSpec { .. }, _) => {
+                    EmbeddingError::GeneratedVectorRejected { column }
+                }
+                _ => EmbeddingError::MissingInputMapping { column },
+            };
+            return Err(MongrelError::EmbeddingIdentity(error));
+        }
+        Ok(())
+    }
+
     pub fn validate_values(&self, columns: &[(u16, Value)]) -> Result<()> {
         validate_no_duplicate_columns(columns)?;
         self.validate_not_null(columns)?;
@@ -996,84 +1034,84 @@ impl Schema {
                         )));
                     }
                 },
-            Some(IndexKind::FmIndex) => match value {
-                Value::Null if column.flags.contains(ColumnFlags::NULLABLE) => {}
-                Value::Bytes(_) => {}
-                _ => {
-                    return Err(MongrelError::InvalidArgument(format!(
-                        "FM text column '{}' requires bytes or NULL",
-                        column.name
-                    )));
-                }
-            },
-            Some(IndexKind::Bm25) => match value {
-                Value::Null if column.flags.contains(ColumnFlags::NULLABLE) => {}
-                Value::Bytes(_) => {}
-                _ => {
-                    return Err(MongrelError::InvalidArgument(format!(
-                        "BM25 text column '{}' requires bytes or NULL",
-                        column.name
-                    )));
-                }
-            },
-            _ => {}
-        }
-        if let TypeId::Embedding { dim } = &column.ty {
-            if column
-                .embedding_source
-                .as_ref()
-                .is_some_and(crate::embedding::EmbeddingSource::requires_model_identity)
-            {
-                match value {
+                Some(IndexKind::FmIndex) => match value {
                     Value::Null if column.flags.contains(ColumnFlags::NULLABLE) => {}
-                    Value::GeneratedEmbedding(generated) => {
-                        if generated.vector.len() != *dim as usize {
+                    Value::Bytes(_) => {}
+                    _ => {
+                        return Err(MongrelError::InvalidArgument(format!(
+                            "FM text column '{}' requires bytes or NULL",
+                            column.name
+                        )));
+                    }
+                },
+                Some(IndexKind::Bm25) => match value {
+                    Value::Null if column.flags.contains(ColumnFlags::NULLABLE) => {}
+                    Value::Bytes(_) => {}
+                    _ => {
+                        return Err(MongrelError::InvalidArgument(format!(
+                            "BM25 text column '{}' requires bytes or NULL",
+                            column.name
+                        )));
+                    }
+                },
+                _ => {}
+            }
+            if let TypeId::Embedding { dim } = &column.ty {
+                if column
+                    .embedding_source
+                    .as_ref()
+                    .is_some_and(crate::embedding::EmbeddingSource::requires_model_identity)
+                {
+                    match value {
+                        Value::Null if column.flags.contains(ColumnFlags::NULLABLE) => {}
+                        Value::GeneratedEmbedding(generated) => {
+                            if generated.vector.len() != *dim as usize {
+                                return Err(MongrelError::EmbeddingIdentity(
+                                    crate::embedding::EmbeddingError::DimensionMismatch {
+                                        expected: *dim,
+                                        got: generated.vector.len() as u32,
+                                    },
+                                ));
+                            }
+                            if let Some(expected_model) = column
+                                .embedding_source
+                                .as_ref()
+                                .and_then(crate::embedding::EmbeddingSource::model_id)
+                            {
+                                if generated.metadata.model_id != expected_model {
+                                    return Err(MongrelError::EmbeddingIdentity(
+                                        crate::embedding::EmbeddingError::ModelIdentityMismatch {
+                                            expected: expected_model.to_string(),
+                                            got: generated.metadata.model_id.clone(),
+                                        },
+                                    ));
+                                }
+                            }
+                            if let Some(expected_version) = column
+                                .embedding_source
+                                .as_ref()
+                                .and_then(crate::embedding::EmbeddingSource::model_version)
+                            {
+                                if generated.metadata.model_version != expected_version {
+                                    return Err(MongrelError::EmbeddingIdentity(
+                                        crate::embedding::EmbeddingError::ModelVersionMismatch {
+                                            expected: expected_version.to_string(),
+                                            got: generated.metadata.model_version.clone(),
+                                        },
+                                    ));
+                                }
+                            }
+                        }
+                        Value::Embedding(_) => {
                             return Err(MongrelError::EmbeddingIdentity(
-                                crate::embedding::EmbeddingError::DimensionMismatch {
-                                    expected: *dim,
-                                    got: generated.vector.len() as u32,
+                                crate::embedding::EmbeddingError::RawVectorRejected {
+                                    column: column.name.clone(),
                                 },
                             ));
                         }
-                        if let Some(expected_model) = column
-                            .embedding_source
-                            .as_ref()
-                            .and_then(crate::embedding::EmbeddingSource::model_id)
-                        {
-                            if generated.metadata.model_id != expected_model {
-                                return Err(MongrelError::EmbeddingIdentity(
-                                    crate::embedding::EmbeddingError::ModelIdentityMismatch {
-                                        expected: expected_model.to_string(),
-                                        got: generated.metadata.model_id.clone(),
-                                    },
-                                ));
-                            }
-                        }
-                        if let Some(expected_version) = column
-                            .embedding_source
-                            .as_ref()
-                            .and_then(crate::embedding::EmbeddingSource::model_version)
-                        {
-                            if generated.metadata.model_version != expected_version {
-                                return Err(MongrelError::EmbeddingIdentity(
-                                    crate::embedding::EmbeddingError::ModelVersionMismatch {
-                                        expected: expected_version.to_string(),
-                                        got: generated.metadata.model_version.clone(),
-                                    },
-                                ));
-                            }
-                        }
+                        _ => {}
                     }
-                    Value::Embedding(_) => {
-                        return Err(MongrelError::EmbeddingIdentity(
-                            crate::embedding::EmbeddingError::RawVectorRejected {
-                                column: column.name.clone(),
-                            },
-                        ));
-                    }
-                    _ => {}
                 }
-            }
                 let Some(values) = value.as_embedding() else {
                     if matches!(value, Value::Null) {
                         continue;

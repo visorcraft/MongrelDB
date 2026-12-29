@@ -1,5 +1,20 @@
 # Changelog
 
+## Unreleased
+
+- SQL `AS OF EPOCH` evaluates current row policies against historical values,
+  applies column masks, and filters authorized candidates before ANN top-k.
+  Unsupported ranked prefilters return a planning error.
+- BM25 tracks document lengths and term frequencies across retained versions.
+  Filtered and policy-protected queries continue until they fill the requested
+  result count or exhaust the matches. Reopening and compacting rebuild the
+  index from retained data without changing the storage format.
+- Historical bitmap queries narrow the rows that need version checks. Readers
+  reuse decoded embedding pages in a bounded memory cache.
+- Managed embedding writes reject caller-supplied vectors. Legacy declarations
+  without source mappings report how to migrate to `GeneratedColumnSpec`.
+- Database transactions merge sealed HNSW deltas during write preparation.
+
 ## 0.71.0
 
 Retrieval contract fixes for concurrent ANN maintenance, built-in BM25,

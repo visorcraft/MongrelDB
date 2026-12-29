@@ -2222,12 +2222,8 @@ pub struct RunReader {
     /// Per-run nonce prefix (overlaid per page with column_id + page_seq).
     nonce_prefix: [u8; 12],
     col_cache: HashMap<u16, Vec<Value>>,
-    /// Bounded per-reader decompressed raw buffers for `TypeId::Embedding` pages
-    /// (max `MAX_CACHED_RAW_EMBEDDING_PAGES` FIFO entries) so multi-row point
-    /// lookups (`rows_for_rids`) decompress each embedding page once without
-    /// retaining unbounded memory on wide scans.
-    raw_embedding_pages: HashMap<(u16, usize), Vec<u8>>,
-    raw_embedding_order: std::collections::VecDeque<(u16, usize)>,
+    /// Memory-only, shared across readers of immutable run pages.
+    pub(crate) embedding_pages: Option<Arc<crate::cache::Sharded<crate::cache::PageCache>>>,
     /// Shared, MVCC content-addressed page cache (Phase 9.2). Caches raw page
     /// bytes (ciphertext when encrypted) so all readers share decoded/decrypted
     /// pages. `None` only in standalone tests.
@@ -2658,8 +2654,7 @@ impl RunReader {
             cipher,
             nonce_prefix,
             col_cache: HashMap::new(),
-            raw_embedding_pages: HashMap::new(),
-            raw_embedding_order: std::collections::VecDeque::new(),
+            embedding_pages: None,
             epoch_override: None,
             page_cache,
             decoded_cache,
@@ -4016,32 +4011,38 @@ impl RunReader {
             return Ok(out);
         }
         if let TypeId::Embedding { dim } = ty {
-            if let Some(raw) = self.raw_embedding_pages.get(&(column_id, page_seq)) {
-                return Ok(local_indices
-                    .iter()
-                    .map(|&idx| columnar::decode_embedding_from_raw(raw, page_rows, dim, idx))
-                    .collect());
-            }
-            let page = self.read_page(column_id, page_seq)?;
-            if let Some(raw) = columnar::decompress_plain_embedding_page(dim, &page, page_rows)? {
-                const MAX_CACHED_RAW_EMBEDDING_PAGES: usize = 8;
-                let out: Vec<Option<Value>> = local_indices
-                    .iter()
-                    .map(|&idx| columnar::decode_embedding_from_raw(&raw, page_rows, dim, idx))
-                    .collect();
-                if self.raw_embedding_pages.len() >= MAX_CACHED_RAW_EMBEDDING_PAGES {
-                    if let Some(evict_key) = self.raw_embedding_order.pop_front() {
-                        self.raw_embedding_pages.remove(&evict_key);
+            let key = page_cache_key(self.table_id, self.header.run_id, column_id, page_seq);
+            let cached = self
+                .embedding_pages
+                .as_ref()
+                .and_then(|cache| cache.lock(&key).get(&key, Snapshot::unbounded()));
+            let raw = match cached {
+                Some(raw) => raw,
+                None => {
+                    let page = self.read_page(column_id, page_seq)?;
+                    let Some(raw) =
+                        columnar::decompress_plain_embedding_page(dim, &page, page_rows)?
+                    else {
+                        let decoded = columnar::decode_page(ty, &page, page_rows)?;
+                        return Ok(local_indices
+                            .iter()
+                            .map(|&idx| decoded.get(idx).cloned())
+                            .collect());
+                    };
+                    let raw = bytes::Bytes::from(raw);
+                    if let Some(cache) = &self.embedding_pages {
+                        cache.lock(&key).insert(crate::page::CachedPage {
+                            content_hash: key,
+                            committed_epoch: Epoch(0),
+                            bytes: raw.clone(),
+                        });
                     }
+                    raw
                 }
-                self.raw_embedding_order.push_back((column_id, page_seq));
-                self.raw_embedding_pages.insert((column_id, page_seq), raw);
-                return Ok(out);
-            }
-            let decoded = columnar::decode_page(ty, &page, page_rows)?;
+            };
             return Ok(local_indices
                 .iter()
-                .map(|&idx| decoded.get(idx).cloned())
+                .map(|&idx| columnar::decode_embedding_from_raw(&raw, page_rows, dim, idx))
                 .collect());
         }
         let page = self.read_page(column_id, page_seq)?;
@@ -4060,31 +4061,11 @@ impl RunReader {
         page_rows: usize,
         local_index: usize,
     ) -> Result<Option<Value>> {
-        if let TypeId::Embedding { dim } = ty {
-            if let Some(raw) = self.raw_embedding_pages.get(&(column_id, seq)) {
-                return Ok(columnar::decode_embedding_from_raw(
-                    raw,
-                    page_rows,
-                    dim,
-                    local_index,
-                ));
-            }
-            let page = self.read_page(column_id, seq)?;
-            if let Some(raw) = columnar::decompress_plain_embedding_page(dim, &page, page_rows)? {
-                const MAX_CACHED_RAW_EMBEDDING_PAGES: usize = 8;
-                let val = columnar::decode_embedding_from_raw(&raw, page_rows, dim, local_index);
-                if self.raw_embedding_pages.len() >= MAX_CACHED_RAW_EMBEDDING_PAGES {
-                    if let Some(evict_key) = self.raw_embedding_order.pop_front() {
-                        self.raw_embedding_pages.remove(&evict_key);
-                    }
-                }
-                self.raw_embedding_order.push_back((column_id, seq));
-                self.raw_embedding_pages.insert((column_id, seq), raw);
-                return Ok(val);
-            }
-            return Ok(columnar::decode_page(ty, &page, page_rows)?
-                .into_iter()
-                .nth(local_index));
+        if matches!(ty, TypeId::Embedding { .. }) {
+            return Ok(self
+                .gather_page_positions(column_id, seq, &[local_index])?
+                .pop()
+                .flatten());
         }
         let page = self.read_page(column_id, seq)?;
         Ok(columnar::decode_page(ty, &page, page_rows)?
