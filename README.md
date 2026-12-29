@@ -2,7 +2,7 @@
   <img src="assets/mongrel.png" alt="MongrelDB logo" width="250" />
 </p>
 
-<h1 align="center">MongrelDB</h1>
+<h1 align="center">MongrelDB™</h1>
 
 <p align="center">
   <b>A log-structured columnar database for operational writes, learned indexes, and AI-native access.</b>
@@ -549,6 +549,8 @@ for the distinction between integrated code and exact-SHA qualified evidence.
 - [Mongrel](https://visorcraft.com/mongreldb) — Commercial multi-system workbench with native MongrelDB support.
 - [MongrelDB Viewer](https://github.com/visorcraft/MongrelDB-Viewer) — Free, open-source MongrelDB GUI and MCP server.
 
-## License
+## License & Trademarks
 
-MongrelDB is dual-licensed under MIT or Apache-2.0.
+MongrelDB is dual-licensed under MIT ([`LICENSE-MIT`](LICENSE-MIT)) or Apache-2.0 ([`LICENSE-APACHE`](LICENSE-APACHE)).
+
+**Trademarks:** **MongrelDB™** and the MongrelDB logo are trademarks of VisorCraft. The MIT and Apache-2.0 licenses do not grant trademark rights; see [`TRADEMARKS.md`](TRADEMARKS.md) for permitted uses and guidelines.
