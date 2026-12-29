@@ -2383,7 +2383,9 @@ mod tests {
         assert!(bm25_def(-0.1, 0.75).validate_options().is_err());
         assert!(bm25_def(f32::NAN, 0.75).validate_options().is_err());
         assert!(bm25_def(f32::INFINITY, 0.75).validate_options().is_err());
-        assert!(bm25_def(f32::NEG_INFINITY, 0.75).validate_options().is_err());
+        assert!(bm25_def(f32::NEG_INFINITY, 0.75)
+            .validate_options()
+            .is_err());
         assert!(bm25_def(1.2, -0.01).validate_options().is_err());
         assert!(bm25_def(1.2, 1.01).validate_options().is_err());
         assert!(bm25_def(1.2, f32::NAN).validate_options().is_err());

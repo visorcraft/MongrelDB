@@ -472,6 +472,8 @@ typedef enum {
     MDB_FUSION_RECIPROCAL_RANK = 0,
 } mongreldb_fusion_kind;
 
+/* Legacy v1 retriever layout (frozen ABI; use mongreldb_retriever_v2 +
+ * mongreldb_table_search_v2 for MDB_RETRIEVER_BM25). */
 typedef struct {
     int32_t kind;
     uint16_t column_id;
@@ -481,13 +483,33 @@ typedef struct {
     mongreldb_embedding_view embedding;
     mongreldb_sparse_term_array sparse_terms;
     mongreldb_minhash_members minhash_members;
-    const char *bm25_query;
 } mongreldb_retriever;
 
 typedef struct {
     const mongreldb_retriever *data;
     size_t len;
 } mongreldb_retriever_array;
+
+/* Version 2 retriever layout: adds struct_size, version (= 2), and bm25_query
+ * for MDB_RETRIEVER_BM25 without altering the v1 mongreldb_retriever stride. */
+typedef struct {
+    size_t struct_size;
+    uint32_t version;
+    int32_t kind;
+    uint16_t column_id;
+    const char *name;
+    double weight;
+    uint32_t k;
+    mongreldb_embedding_view embedding;
+    mongreldb_sparse_term_array sparse_terms;
+    mongreldb_minhash_members minhash_members;
+    const char *bm25_query;
+} mongreldb_retriever_v2;
+
+typedef struct {
+    const mongreldb_retriever_v2 *data;
+    size_t len;
+} mongreldb_retriever_v2_array;
 
 typedef struct {
     int32_t kind;
@@ -521,6 +543,20 @@ typedef struct {
     size_t limit;
     mongreldb_projection projection;
 } mongreldb_search_request;
+
+/* Version 2 hybrid search request: set struct_size = sizeof(*req) and
+ * version = 2, with retrievers pointing to mongreldb_retriever_v2 entries.
+ * Use through mongreldb_table_search_v2. */
+typedef struct {
+    size_t struct_size;
+    uint32_t version;
+    mongreldb_condition_array must;
+    mongreldb_retriever_v2_array retrievers;
+    mongreldb_fusion fusion;
+    const mongreldb_rerank *rerank;
+    size_t limit;
+    mongreldb_projection projection;
+} mongreldb_search_request_v2;
 
 /* ── Error accessors ────────────────────────────────────────────────────── */
 
@@ -967,6 +1003,10 @@ mongreldb_search_request_t *mongreldb_search_request_begin(void);
 void mongreldb_search_request_free(mongreldb_search_request_t *req);
 mongreldb_result_t *mongreldb_table_search(
     mongreldb_table_t *t, const mongreldb_search_request *req);
+/* Version 2 hybrid search supporting MDB_RETRIEVER_BM25 via
+ * mongreldb_search_request_v2 / mongreldb_retriever_v2. */
+mongreldb_result_t *mongreldb_table_search_v2(
+    mongreldb_table_t *t, const mongreldb_search_request_v2 *req);
 
 /* ── Transaction (staging buffer) ───────────────────────────────────────── */
 

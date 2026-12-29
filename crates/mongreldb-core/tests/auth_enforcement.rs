@@ -2135,3 +2135,199 @@ fn all_permission_satisfies_all_table_operations() {
         other => panic!("expected PermissionDenied for create_user, got {other:?}"),
     }
 }
+
+/// Column-scoped `Permission::SelectColumns` grants work on `require_auth = true`
+/// databases for `Database::search_for_current_principal_with_schema` and
+/// `Database::retrieve_for_principal_with_context` (with RLS and column masking),
+/// while ungranted columns remain denied.
+#[test]
+fn select_columns_grant_allows_bm25_search_and_retrieve_with_rls_and_masking() {
+    use mongreldb_core::query::{Fusion, NamedRetriever, Retriever, SearchRequest};
+    use mongreldb_core::schema::{IndexDef, IndexKind, IndexOptions};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    {
+        let db = Database::create_with_credentials(&path, "admin", "admin-pw").unwrap();
+        db.create_table(
+            "docs",
+            Schema {
+                schema_id: 1,
+                columns: vec![
+                    ColumnDef {
+                        id: 1,
+                        name: "doc_id".into(),
+                        ty: TypeId::Int64,
+                        flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                        default_value: None,
+                        embedding_source: None,
+                    },
+                    ColumnDef {
+                        id: 2,
+                        name: "owner".into(),
+                        ty: TypeId::Bytes,
+                        flags: ColumnFlags::empty(),
+                        default_value: None,
+                        embedding_source: None,
+                    },
+                    ColumnDef {
+                        id: 3,
+                        name: "body".into(),
+                        ty: TypeId::Bytes,
+                        flags: ColumnFlags::empty(),
+                        default_value: None,
+                        embedding_source: None,
+                    },
+                    ColumnDef {
+                        id: 4,
+                        name: "secret".into(),
+                        ty: TypeId::Bytes,
+                        flags: ColumnFlags::empty(),
+                        default_value: None,
+                        embedding_source: None,
+                    },
+                ],
+                indexes: vec![IndexDef {
+                    name: "docs_body_bm25".into(),
+                    column_id: 3,
+                    kind: IndexKind::Bm25,
+                    predicate: None,
+                    options: IndexOptions::default(),
+                }],
+                colocation: Vec::new(),
+                constraints: Default::default(),
+                clustered: true,
+            },
+        )
+        .unwrap();
+        let mut txn = db.begin();
+        txn.put(
+            "docs",
+            vec![
+                (1, Value::Int64(1)),
+                (2, Value::Bytes(b"alice".to_vec())),
+                (3, Value::Bytes(b"portfolio recovery plan".to_vec())),
+                (4, Value::Bytes(b"alice-secret".to_vec())),
+            ],
+        )
+        .unwrap();
+        txn.put(
+            "docs",
+            vec![
+                (1, Value::Int64(2)),
+                (2, Value::Bytes(b"bob".to_vec())),
+                (3, Value::Bytes(b"portfolio losses memo".to_vec())),
+                (4, Value::Bytes(b"bob-secret".to_vec())),
+            ],
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        db.create_user("alice", "alice-pw").unwrap();
+        db.create_role("bm25_reader").unwrap();
+        db.grant_permission(
+            "bm25_reader",
+            Permission::SelectColumns {
+                table: "docs".into(),
+                columns: vec!["doc_id".into(), "body".into()],
+            },
+        )
+        .unwrap();
+        db.grant_role("alice", "bm25_reader").unwrap();
+        db.set_security_catalog(SecurityCatalog {
+            rls_tables: vec!["docs".into()],
+            policies: vec![RowPolicy {
+                name: "owner_only".into(),
+                table: "docs".into(),
+                command: PolicyCommand::Select,
+                subjects: vec!["public".into()],
+                permissive: true,
+                using: Some(SecurityExpr::ColumnEqCurrentUser { column: 2 }),
+                with_check: None,
+            }],
+            masks: vec![ColumnMask {
+                name: "mask_body".into(),
+                table: "docs".into(),
+                column: 3,
+                strategy: MaskStrategy::Redact {
+                    replacement: "[MASKED]".into(),
+                },
+                exempt_subjects: vec!["admin".into()],
+            }],
+        })
+        .unwrap();
+    }
+
+    let alice_db = Database::open_with_credentials(&path, "alice", "alice-pw").unwrap();
+
+    // Granted projection (`doc_id`, `body`) succeeds, applies RLS (only row 1) and mask.
+    let (hits, _schema) = alice_db
+        .search_for_current_principal_with_schema(
+            "docs",
+            &SearchRequest {
+                must: Vec::new(),
+                retrievers: vec![NamedRetriever {
+                    name: "bm25".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Bm25 {
+                        column_id: 3,
+                        query: "portfolio".into(),
+                        k: 5,
+                    },
+                }],
+                fusion: Fusion::ReciprocalRank { constant: 60 },
+                rerank: None,
+                limit: 5,
+                projection: Some(vec![1, 3]),
+            },
+        )
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(
+        hits[0].cells,
+        vec![
+            (1, Value::Int64(1)),
+            (3, Value::Bytes(b"[MASKED]".to_vec())),
+        ]
+    );
+
+    // Ungranted column (`secret`, id 4) is still denied.
+    let err = alice_db
+        .search_for_current_principal_with_schema(
+            "docs",
+            &SearchRequest {
+                must: Vec::new(),
+                retrievers: vec![NamedRetriever {
+                    name: "bm25".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Bm25 {
+                        column_id: 3,
+                        query: "portfolio".into(),
+                        k: 5,
+                    },
+                }],
+                fusion: Fusion::ReciprocalRank { constant: 60 },
+                rerank: None,
+                limit: 5,
+                projection: Some(vec![1, 4]),
+            },
+        )
+        .unwrap_err();
+    assert!(matches!(err, MongrelError::PermissionDenied { .. }));
+
+    // Principal-aware single retrieve honors SelectColumns + RLS too.
+    let retrieve_hits = alice_db
+        .retrieve_for_principal_with_context(
+            "docs",
+            &Retriever::Bm25 {
+                column_id: 3,
+                query: "portfolio".into(),
+                k: 5,
+            },
+            None,
+            None,
+        )
+        .unwrap();
+    assert_eq!(retrieve_hits.len(), 1);
+    assert_eq!(retrieve_hits[0].row_id, hits[0].row_id);
+}

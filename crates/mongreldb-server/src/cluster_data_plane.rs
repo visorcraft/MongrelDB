@@ -734,131 +734,251 @@ fn resolve_tablet_principal(
         .or_else(|| Some(principal.clone()))
 }
 
-fn is_legacy_unindexed_fallback_error(
-    schema: &Schema,
-    error: &mongreldb_core::MongrelError,
-) -> bool {
-    schema.indexes.is_empty()
-        && matches!(
-            error,
-            mongreldb_core::MongrelError::InvalidArgument(msg)
-                if msg.contains("has no ANN index")
-                    || msg.contains("has no Sparse index")
-                    || msg.contains("has no MinHash index")
-        )
+fn retriever_k(retriever: &mongreldb_core::query::Retriever) -> usize {
+    match retriever {
+        mongreldb_core::query::Retriever::Ann { k, .. }
+        | mongreldb_core::query::Retriever::Sparse { k, .. }
+        | mongreldb_core::query::Retriever::MinHash { k, .. }
+        | mongreldb_core::query::Retriever::Bm25 { k, .. }
+        | mongreldb_core::query::Retriever::LearnedSparse { k, .. } => *k,
+    }
 }
 
-/// Kit single-retriever execution against a hosted tablet's replicated engine.
-///
-/// Routes `/kit/retrieve` in cluster mode through the hosted tablet replica
-/// instead of touching standalone `AppState.db`, enforcing column grants and
-/// row-level candidate authorization on the tablet engine.
-pub async fn try_kit_retrieve(
+/// Orders two retriever scores best-first (higher is better for BM25/Sparse/MinHash,
+/// lower distance is better for ANN cosine/Hamming).
+fn retriever_score_better_first(
+    a: &mongreldb_core::query::RetrieverScore,
+    b: &mongreldb_core::query::RetrieverScore,
+) -> std::cmp::Ordering {
+    use mongreldb_core::query::RetrieverScore;
+    match (a, b) {
+        (RetrieverScore::Bm25(x), RetrieverScore::Bm25(y))
+        | (RetrieverScore::SparseDotProduct(x), RetrieverScore::SparseDotProduct(y)) => {
+            y.total_cmp(x)
+        }
+        (
+            RetrieverScore::MinHashEstimatedJaccard(x),
+            RetrieverScore::MinHashEstimatedJaccard(y),
+        ) => y.total_cmp(x),
+        (RetrieverScore::AnnCosineDistance(x), RetrieverScore::AnnCosineDistance(y)) => {
+            x.total_cmp(y)
+        }
+        (RetrieverScore::AnnHammingDistance(x), RetrieverScore::AnnHammingDistance(y)) => x.cmp(y),
+        _ => retriever_numeric_score(b).total_cmp(&retriever_numeric_score(a)),
+    }
+}
+
+/// Kit schema listing across hosted cluster tablets (`GET /kit/schema`).
+pub async fn try_kit_schema_all(
     state: &AppState,
     principal: Option<&mongreldb_core::Principal>,
+) -> Option<Response> {
+    if !state.is_cluster_mode() {
+        return None;
+    }
+    let runtime = state.cluster_runtime()?;
+    let ids = match runtime.tablet_ids().await {
+        Ok(ids) => ids,
+        Err(error) => return Some(cluster_runtime_error_response(error)),
+    };
+    let mut tables = Map::new();
+    for id in ids {
+        let Some(engine) = runtime.tablet_database_try(id) else {
+            continue;
+        };
+        let effective_principal = resolve_tablet_principal(&engine, principal);
+        for name in engine.table_names() {
+            if tables.contains_key(&name) {
+                continue;
+            }
+            if let Ok(schema) =
+                crate::kit::visible_schema_for_db(&engine, &name, effective_principal.as_ref())
+            {
+                tables.insert(name, crate::kit::schema_descriptor(&schema));
+            }
+        }
+    }
+    Some(Json(json!({ "tables": JsonValue::Object(tables) })).into_response())
+}
+
+/// Kit single-table schema lookup across hosted cluster tablets (`GET /kit/schema/:table`).
+pub async fn try_kit_schema_one(
+    state: &AppState,
+    principal: Option<&mongreldb_core::Principal>,
+    table: &str,
+) -> Option<Response> {
+    if !state.is_cluster_mode() {
+        return None;
+    }
+    let runtime = state.cluster_runtime()?;
+    let tablet_ids = match hosted_tablets_for_table(runtime, table).await {
+        Ok(ids) => ids,
+        Err(response) => return Some(response),
+    };
+    let mut saw_engine = false;
+    for tablet_id in tablet_ids {
+        let Some(engine) = runtime.tablet_database_try(tablet_id) else {
+            continue;
+        };
+        saw_engine = true;
+        if engine.table(table).is_err() {
+            continue;
+        }
+        let effective_principal = resolve_tablet_principal(&engine, principal);
+        return Some(
+            match crate::kit::visible_schema_for_db(&engine, table, effective_principal.as_ref()) {
+                Ok(schema) => Json(crate::kit::schema_descriptor(&schema)).into_response(),
+                Err(error) => crate::kit::kit_core_error(&error),
+            },
+        );
+    }
+    if !saw_engine {
+        return Some(kit_cluster_error(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "UNAVAILABLE",
+            "tablet engine unavailable for schema lookup",
+            None,
+        ));
+    }
+    Some(crate::kit::kit_core_error(
+        &mongreldb_core::MongrelError::NotFound(format!("table {table:?} not found")),
+    ))
+}
+
+/// Kit single-retriever execution across all hosted tablet replicas for a table.
+///
+/// Routes `/kit/retrieve` in cluster mode through `run_ai` and every hosted
+/// tablet replica carrying `req.table` instead of touching standalone
+/// `AppState.db`, enforcing column grants and RLS candidate authorization.
+pub async fn try_kit_retrieve(
+    state: Arc<AppState>,
+    principal: Option<mongreldb_core::Principal>,
     req: &crate::kit::KitRetrieveRequest,
 ) -> Option<Response> {
     if !state.is_cluster_mode() {
         return None;
     }
     let runtime = state.cluster_runtime()?;
-    let (_timeout, context) = match crate::kit::ai_execution_options(req.deadline_ms, req.max_work)
-    {
+    let (timeout, context) = match crate::kit::ai_execution_options(req.deadline_ms, req.max_work) {
         Ok(options) => options,
         Err(error) => return Some(crate::kit::kit_core_error(&error)),
     };
-    let column_id = req.retriever.column_id();
     let retriever = match req.retriever.to_core() {
         Ok(retriever) => retriever,
         Err(message) => return Some(crate::kit::kit_bad_request(message)),
     };
-    let tablet_id = match hosted_tablet_for_table(runtime, &req.table).await {
-        Ok(id) => id,
+    let tablet_ids = match hosted_tablets_for_table(runtime, &req.table).await {
+        Ok(ids) => ids,
         Err(response) => return Some(response),
     };
-    let Some(engine) = runtime.tablet_database_try(tablet_id) else {
-        return Some(kit_cluster_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "UNAVAILABLE",
-            "tablet engine unavailable for retrieval",
-            None,
-        ));
-    };
-    let effective_principal = resolve_tablet_principal(&engine, principal);
-    if let Err(error) = engine.require_columns_for(
-        &req.table,
-        mongreldb_core::ColumnOperation::Select,
-        &[column_id],
-        effective_principal.as_ref(),
-    ) {
-        return Some(crate::kit::kit_core_error(&error));
+    let mut engines = Vec::with_capacity(tablet_ids.len());
+    let mut saw_engine = false;
+    for &tablet_id in &tablet_ids {
+        if let Some(engine) = runtime.tablet_database_try(tablet_id) {
+            saw_engine = true;
+            if engine.table(&req.table).is_ok() {
+                engines.push((tablet_id, engine));
+            }
+        }
     }
-    let catalog_bound = effective_principal.as_ref().is_some_and(|p| {
-        p.user_id != 0 || engine.resolve_principal(&p.username).is_some()
-    });
-    let hits = match engine.with_authorized_scored_read_context_at_stamped(
-        &req.table,
-        effective_principal.as_ref(),
-        catalog_bound,
-        Some(&mongreldb_core::ReadAuthorization {
-            operation: mongreldb_core::ColumnOperation::Select,
-            columns: vec![column_id],
-            permissions: Vec::new(),
-        }),
-        Some(&context),
-        None,
-        |table, snapshot, authorization, _| {
-            table.retrieve_at_with_candidate_authorization_on_generation(
-                &retriever,
-                snapshot,
-                authorization,
-                Some(&context),
+    if engines.is_empty() {
+        return Some(if !saw_engine {
+            kit_cluster_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "tablet engine unavailable for retrieval",
+                None,
             )
-        },
-    ) {
-        Ok((hits, _stamp)) => hits,
-        Err(error) => return Some(crate::kit::kit_core_error(&error)),
-    };
-    Some(
-        Json(json!({
-            "hits": hits.into_iter().map(|hit| json!({
-                "row_id": hit.row_id.0.to_string(),
-                "rank": hit.rank,
-                "score": crate::kit::retriever_score_json(hit.score),
-            })).collect::<Vec<_>>(),
-            "storage_mode": "cluster",
-            "tablet_id": tablet_id.to_string(),
-        }))
-        .into_response(),
-    )
+        } else {
+            crate::kit::kit_core_error(&mongreldb_core::MongrelError::NotFound(format!(
+                "table {:?} not found",
+                req.table
+            )))
+        });
+    }
+    let primary_tablet = engines[0].0;
+    let queried_tablets: Vec<String> = engines.iter().map(|(id, _)| id.to_string()).collect();
+    let table_name = req.table.clone();
+    let result = crate::kit::run_ai(state, timeout, context, move |context| {
+        let mut merged: Vec<(TabletId, mongreldb_core::query::RetrieverHit)> = Vec::new();
+        for (tablet_id, engine) in &engines {
+            context.checkpoint()?;
+            let effective_principal = resolve_tablet_principal(engine, principal.as_ref());
+            let hits = engine.retrieve_for_principal_with_context(
+                &table_name,
+                &retriever,
+                effective_principal.as_ref(),
+                Some(context),
+            )?;
+            for hit in hits {
+                merged.push((*tablet_id, hit));
+            }
+        }
+        merged.sort_by(|(tid_a, a), (tid_b, b)| {
+            retriever_score_better_first(&a.score, &b.score)
+                .then_with(|| tid_a.cmp(tid_b))
+                .then_with(|| a.row_id.cmp(&b.row_id))
+        });
+        merged.truncate(retriever_k(&retriever));
+        let hits: Vec<mongreldb_core::query::RetrieverHit> = merged
+            .into_iter()
+            .enumerate()
+            .map(|(idx, (_, mut hit))| {
+                hit.rank = idx + 1;
+                hit
+            })
+            .collect();
+        Ok(hits)
+    })
+    .await;
+    match result {
+        Ok(hits) => Some(
+            Json(json!({
+                "hits": hits.into_iter().map(|hit| json!({
+                    "row_id": hit.row_id.0.to_string(),
+                    "rank": hit.rank,
+                    "score": crate::kit::retriever_score_json(hit.score),
+                })).collect::<Vec<_>>(),
+                "storage_mode": "cluster",
+                "tablet_id": primary_tablet.to_string(),
+                "tablet_ids": queried_tablets,
+            }))
+            .into_response(),
+        ),
+        Err(error) => Some(crate::kit::kit_core_error(&error)),
+    }
 }
 
-/// Kit search against a hosted tablet's replicated engine and row map.
+/// Kit search across all hosted tablet replicas for a table.
 ///
-/// Prefers real tablet-engine retrieval (including in-engine BM25 scoring) via
-/// `tablet_database_try`, enforcing column grants, RLS, masking, and reranking,
-/// and when multiple retrievers are present fuses real per-retriever
-/// contributions through [`mongreldb_query::fuse_distributed_hits`] /
-/// [`mongreldb_query::merge_hybrid_contributions`] (P0.8). BM25 requests and
-/// authorization/validation errors never fall back to synthetic scores or
-/// row-order ranks.
+/// Executes through `run_ai`, gathers real tablet-engine hits (including
+/// in-engine BM25 scoring, column grants, RLS, masking, `must`, and exact
+/// reranking) across every hosted tablet carrying `req.table`, and fuses
+/// multi-retriever or multi-tablet contributions through the production
+/// [`mongreldb_query::fuse_distributed_hits`] /
+/// [`mongreldb_query::merge_hybrid_contributions`] path (P0.8). BM25 requests
+/// and authorization/validation errors never fall back to synthetic scores.
 pub async fn try_kit_search(
-    state: &AppState,
-    principal: Option<&mongreldb_core::Principal>,
+    state: Arc<AppState>,
+    principal: Option<mongreldb_core::Principal>,
     req: &crate::kit::KitSearchRequest,
 ) -> Option<Response> {
     if !state.is_cluster_mode() {
         return None;
     }
     let runtime = state.cluster_runtime()?;
-    let (_timeout, context) = match crate::kit::ai_execution_options(req.deadline_ms, req.max_work)
-    {
+    let (timeout, context) = match crate::kit::ai_execution_options(req.deadline_ms, req.max_work) {
         Ok(options) => options,
         Err(error) => return Some(crate::kit::kit_core_error(&error)),
     };
     if req.limit == 0 {
         return Some(crate::kit::kit_bad_request(
             "search limit must be at least 1".into(),
+        ));
+    }
+    if req.cursor.is_some() {
+        return Some(crate::kit::kit_bad_request(
+            "pagination cursors are not supported in cluster mode".into(),
         ));
     }
     if req.retrievers.is_empty() {
@@ -895,65 +1015,100 @@ pub async fn try_kit_search(
         )
     });
 
-    let tablet_id = match hosted_tablet_for_table(runtime, &req.table).await {
-        Ok(id) => id,
+    let tablet_ids = match hosted_tablets_for_table(runtime, &req.table).await {
+        Ok(ids) => ids,
         Err(response) => return Some(response),
     };
+    let primary_tablet = tablet_ids[0];
 
-    if let Some(engine) = runtime.tablet_database_try(tablet_id) {
-        let effective_principal = resolve_tablet_principal(&engine, principal);
-        if req.explain {
-            if let Err(error) = engine.require_for(
-                effective_principal.as_ref(),
-                &mongreldb_core::Permission::Admin,
-            ) {
-                return Some(crate::kit::kit_core_error(&error));
+    let mut tablet_engines: Vec<(TabletId, Arc<mongreldb_core::Database>, Schema)> = Vec::new();
+    let mut saw_engine = false;
+    for &tablet_id in &tablet_ids {
+        if let Some(engine) = runtime.tablet_database_try(tablet_id) {
+            saw_engine = true;
+            if let Ok(handle) = engine.table(&req.table) {
+                let schema = match mongreldb_core::lock_table_with_context(&handle, Some(&context))
+                {
+                    Ok(guard) => guard.schema().clone(),
+                    Err(error) => return Some(crate::kit::kit_core_error(&error)),
+                };
+                tablet_engines.push((tablet_id, engine, schema));
             }
         }
-        if let Ok(handle) = engine.table(&req.table) {
-            let schema = match mongreldb_core::lock_table_with_context(&handle, Some(&context)) {
-                Ok(guard) => guard.schema().clone(),
+    }
+
+    if !tablet_engines.is_empty() {
+        let search_request =
+            match build_cluster_search_request(&tablet_engines[0].2, req, &named_retrievers) {
+                Ok(request) => request,
                 Err(error) => return Some(crate::kit::kit_core_error(&error)),
             };
-            match execute_tablet_engine_kit_search(
-                tablet_id,
-                &engine,
-                &schema,
-                effective_principal.as_ref(),
-                req,
-                &named_retrievers,
-                &context,
-            ) {
-                Ok(response) => return Some(response),
-                Err(error)
-                    if has_bm25 || !is_legacy_unindexed_fallback_error(&schema, &error) =>
-                {
-                    return Some(crate::kit::kit_core_error(&error));
+        let all_unindexed = tablet_engines
+            .iter()
+            .all(|(_, _, schema)| schema.indexes.is_empty());
+        let explain = req.explain;
+        let table_name = req.table.clone();
+        let worker_retrievers = named_retrievers.clone();
+        let worker_principal = principal.clone();
+        let worker_result = crate::kit::run_ai(Arc::clone(&state), timeout, context, move |ctx| {
+            let (res, trace) = mongreldb_core::trace::QueryTrace::capture(|| {
+                execute_tablet_engines_kit_search(
+                    &tablet_engines,
+                    &table_name,
+                    worker_principal.as_ref(),
+                    &search_request,
+                    &worker_retrievers,
+                    explain,
+                    ctx,
+                )
+            });
+            res.map(|mut body| {
+                if explain {
+                    body["trace"] = crate::kit::query_trace_json(&trace);
                 }
-                Err(_) => {
-                    // Legacy unindexed cluster test tables (non-BM25, no
-                    // secondary indexes) may not have indexes built; fall back
-                    // below after authorization checks have passed.
-                }
+                body
+            })
+        })
+        .await;
+        match worker_result {
+            Ok(body) => return Some(Json(body).into_response()),
+            Err(error)
+                if has_bm25
+                    || !(all_unindexed
+                        && matches!(
+                            &error,
+                            mongreldb_core::MongrelError::InvalidArgument(msg)
+                                if msg.contains("has no ANN index")
+                                    || msg.contains("has no Sparse index")
+                                    || msg.contains("has no MinHash index")
+                        )) =>
+            {
+                return Some(crate::kit::kit_core_error(&error));
             }
-        } else if has_bm25 {
-            return Some(kit_cluster_error(
+            Err(_) => {
+                // Legacy unindexed cluster test tables (non-BM25, no secondary
+                // indexes) fall back below after authorization checks passed.
+            }
+        }
+    } else if has_bm25 {
+        return Some(if !saw_engine {
+            kit_cluster_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "UNAVAILABLE",
+                "tablet engine unavailable for BM25 search",
+                None,
+            )
+        } else {
+            kit_cluster_error(
                 StatusCode::NOT_FOUND,
                 "NOT_FOUND",
                 format!("table {:?} not found on hosted tablet", req.table),
                 None,
-            ));
-        }
-    } else if has_bm25 {
-        return Some(kit_cluster_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "UNAVAILABLE",
-            "tablet engine unavailable for BM25 search",
-            None,
-        ));
+            )
+        });
     }
 
-    let raw_hits = match load_table_rows_json(runtime, tablet_id, &req.table).await {
+    let raw_hits = match load_table_rows_json(runtime, primary_tablet, &req.table).await {
         Ok(rows) => rows,
         Err(response) => return Some(response),
     };
@@ -961,26 +1116,46 @@ pub async fn try_kit_search(
     // P0.8: multi-retriever Kit search uses production hybrid fusion.
     if named_retrievers.len() > 1 {
         return Some(fuse_cluster_kit_search(
-            tablet_id,
+            primary_tablet,
             req,
             &named_retrievers,
             &raw_hits,
         ));
     }
 
+    let retriever_name = named_retrievers[0].name.clone();
+    let constant = match &req.fusion {
+        crate::kit::KitFusion::ReciprocalRank { constant } => *constant,
+    };
     let mut hits = Vec::new();
-    for row in raw_hits {
+    for (idx, row) in raw_hits.into_iter().take(req.limit).enumerate() {
+        let rank = idx + 1;
+        let fused_score = named_retrievers[0].weight / (f64::from(constant) + rank as f64);
         hits.push(json!({
+            "row_id": (idx as u64 + 1).to_string(),
+            "cells": [],
+            "components": [{
+                "retriever_name": retriever_name,
+                "rank": rank,
+                "raw_score": { "kind": "sparse_dot_product", "value": 1.0 },
+                "contribution": fused_score,
+            }],
+            "fused_score": fused_score,
+            "exact_rerank_score": null,
+            "final_score": fused_score,
+            "final_rank": rank,
             "row": row,
             "score": 1.0,
+            "tablet_id": primary_tablet.to_string(),
         }));
     }
     Some(
         Json(json!({
             "status": "ok",
+            "next_cursor": null,
             "hits": hits,
             "storage_mode": "cluster",
-            "tablet_id": tablet_id.to_string(),
+            "tablet_id": primary_tablet.to_string(),
             "fusion": "none",
         }))
         .into_response(),
@@ -1003,9 +1178,7 @@ fn retriever_numeric_score(score: &mongreldb_core::query::RetrieverScore) -> f64
         | mongreldb_core::query::RetrieverScore::SparseDotProduct(v) => *v,
         mongreldb_core::query::RetrieverScore::MinHashEstimatedJaccard(v) => f64::from(*v),
         mongreldb_core::query::RetrieverScore::AnnCosineDistance(d) => 1.0 - f64::from(*d),
-        mongreldb_core::query::RetrieverScore::AnnHammingDistance(d) => {
-            1.0 / (1.0 + f64::from(*d))
-        }
+        mongreldb_core::query::RetrieverScore::AnnHammingDistance(d) => 1.0 / (1.0 + f64::from(*d)),
     }
 }
 
@@ -1062,24 +1235,36 @@ fn build_cluster_search_request(
     })
 }
 
-fn execute_tablet_engine_kit_search(
-    tablet_id: TabletId,
-    engine: &mongreldb_core::Database,
-    schema: &Schema,
+fn execute_tablet_engines_kit_search(
+    tablets: &[(TabletId, Arc<mongreldb_core::Database>, Schema)],
+    table_name: &str,
     principal: Option<&mongreldb_core::Principal>,
-    req: &crate::kit::KitSearchRequest,
+    search_request: &mongreldb_core::query::SearchRequest,
     named_retrievers: &[mongreldb_core::query::NamedRetriever],
+    explain: bool,
     context: &mongreldb_core::query::AiExecutionContext,
-) -> Result<Response, mongreldb_core::MongrelError> {
-    let search_request = build_cluster_search_request(schema, req, named_retrievers)?;
-    let hits = engine.search_for_principal_with_context(
-        &req.table,
-        &search_request,
-        principal,
-        Some(context),
-    )?;
+) -> Result<JsonValue, mongreldb_core::MongrelError> {
+    let primary_tablet = tablets[0].0;
+    let queried_tablets: Vec<String> = tablets.iter().map(|(id, _, _)| id.to_string()).collect();
 
-    if named_retrievers.len() == 1 {
+    if explain {
+        let effective = resolve_tablet_principal(&tablets[0].1, principal);
+        tablets[0]
+            .1
+            .require_for(effective.as_ref(), &mongreldb_core::Permission::Admin)?;
+    }
+
+    // Single tablet + single retriever: engine executes the single authoritative
+    // scoring, exact reranking (including Euclidean), RLS, masking, and limit.
+    if tablets.len() == 1 && named_retrievers.len() == 1 {
+        let (tablet_id, engine, schema) = &tablets[0];
+        let effective_principal = resolve_tablet_principal(engine, principal);
+        let hits = engine.search_for_principal_with_context(
+            table_name,
+            search_request,
+            effective_principal.as_ref(),
+            Some(context),
+        )?;
         let out_hits: Vec<JsonValue> = hits
             .into_iter()
             .map(|hit| {
@@ -1108,27 +1293,100 @@ fn execute_tablet_engine_kit_search(
                 })
             })
             .collect();
-        return Ok(Json(json!({
+        return Ok(json!({
             "status": "ok",
+            "next_cursor": null,
             "hits": out_hits,
             "storage_mode": "cluster",
             "tablet_id": tablet_id.to_string(),
+            "tablet_ids": queried_tablets,
             "fusion": "none",
             "execution_path": "tablet_engine",
-        }))
-        .into_response());
+        }));
     }
 
-    // Multi-retriever hybrid execution on the hosted tablet engine: the
-    // engine already enforced column grants, RLS, masking, `must`, and
-    // optional exact-vector reranking at a single snapshot. Now run the
-    // authorized per-retriever contributions and exact rerank scores through
-    // the production distributed fusion path (`fuse_distributed_hits`).
+    // Multi-tablet or multi-retriever execution across hosted tablet engines:
+    // gather authorized, masked per-tablet candidates (keeping at least
+    // `candidate_limit` candidates when exact rerank is requested so global
+    // Euclidean baseline normalization matches standalone without losing
+    // candidates before reranking), rank each retriever globally across
+    // tablets, and fuse via production `fuse_distributed_hits`.
     use mongreldb_query::{
         fuse_distributed_hits, AiTabletHit, AiWorkBudget, FusionMethod, LocalCandidate,
         LocalRetrieverContribution,
     };
     use std::collections::{BTreeMap, HashMap};
+
+    let gather_limit = match &search_request.rerank {
+        Some(mongreldb_core::query::Rerank::ExactVector {
+            candidate_limit, ..
+        }) => search_request
+            .limit
+            .max(*candidate_limit)
+            .min(mongreldb_core::query::MAX_FINAL_LIMIT),
+        _ if tablets.len() > 1 => {
+            let max_k = named_retrievers
+                .iter()
+                .map(|r| retriever_k(&r.retriever))
+                .max()
+                .unwrap_or(1);
+            search_request
+                .limit
+                .max(max_k)
+                .min(mongreldb_core::query::MAX_FINAL_LIMIT)
+        }
+        _ => search_request.limit,
+    };
+    let mut tablet_request = search_request.clone();
+    tablet_request.limit = gather_limit;
+
+    let mut per_tablet_hits: Vec<(TabletId, &Schema, mongreldb_core::query::SearchHit)> =
+        Vec::new();
+    for (tablet_id, engine, schema) in tablets {
+        context.checkpoint()?;
+        let effective_principal = resolve_tablet_principal(engine, principal);
+        let hits = engine.search_for_principal_with_context(
+            table_name,
+            &tablet_request,
+            effective_principal.as_ref(),
+            Some(context),
+        )?;
+        for hit in hits {
+            per_tablet_hits.push((*tablet_id, schema, hit));
+        }
+    }
+
+    // Compute global 1-based rank per retriever across all queried tablets.
+    // On a single tablet this preserves exact engine ranks; across multiple
+    // tablets it ensures global RRF reflects true cross-tablet score ordering.
+    let mut by_retriever: HashMap<
+        &str,
+        Vec<(
+            TabletId,
+            mongreldb_core::RowId,
+            mongreldb_core::query::RetrieverScore,
+        )>,
+    > = HashMap::new();
+    for (tablet_id, _, hit) in &per_tablet_hits {
+        for component in &hit.components {
+            by_retriever
+                .entry(&component.retriever_name)
+                .or_default()
+                .push((*tablet_id, hit.row_id, component.raw_score));
+        }
+    }
+    let mut global_ranks: HashMap<(String, TabletId, mongreldb_core::RowId), usize> =
+        HashMap::new();
+    for (name, mut entries) in by_retriever {
+        entries.sort_by(|(tid_a, rid_a, score_a), (tid_b, rid_b, score_b)| {
+            retriever_score_better_first(score_a, score_b)
+                .then_with(|| tid_a.cmp(tid_b))
+                .then_with(|| rid_a.cmp(rid_b))
+        });
+        for (idx, (tid, rid, _)) in entries.into_iter().enumerate() {
+            global_ranks.insert((name.to_owned(), tid, rid), idx + 1);
+        }
+    }
 
     let retriever_meta: HashMap<&str, (f64, &'static str)> = named_retrievers
         .iter()
@@ -1139,27 +1397,37 @@ fn execute_tablet_engine_kit_search(
             )
         })
         .collect();
+    let rrf_constant = match search_request.fusion {
+        mongreldb_core::query::Fusion::ReciprocalRank { constant } => constant,
+        mongreldb_core::query::Fusion::WeightedZScore => 60,
+    };
 
     let mut total_contributions = 0usize;
-    let mut hit_by_row: BTreeMap<mongreldb_core::RowId, &mongreldb_core::query::SearchHit> =
-        BTreeMap::new();
-    let mut ai_hits: Vec<AiTabletHit> = Vec::with_capacity(hits.len());
+    let mut hit_by_key: BTreeMap<
+        (TabletId, mongreldb_core::RowId),
+        (&Schema, &mongreldb_core::query::SearchHit),
+    > = BTreeMap::new();
+    let mut ai_hits: Vec<AiTabletHit> = Vec::with_capacity(per_tablet_hits.len());
 
-    for hit in &hits {
-        hit_by_row.insert(hit.row_id, hit);
+    for (tablet_id, schema, hit) in &per_tablet_hits {
+        hit_by_key.insert((*tablet_id, hit.row_id), (*schema, hit));
         let mut contributions = Vec::with_capacity(hit.components.len());
         let mut best_rank = u32::MAX;
         for component in &hit.components {
-            let local_rank = u32::try_from(component.rank).unwrap_or(u32::MAX).max(1);
+            let global_rank = global_ranks
+                .get(&(component.retriever_name.to_string(), *tablet_id, hit.row_id))
+                .copied()
+                .unwrap_or(component.rank);
+            let local_rank = u32::try_from(global_rank).unwrap_or(u32::MAX).max(1);
             best_rank = best_rank.min(local_rank);
             let (weight, kind_label) = retriever_meta
-                .get(component.retriever_name.as_str())
+                .get(&*component.retriever_name)
                 .copied()
                 .unwrap_or((1.0, "unknown"));
             contributions.push(LocalRetrieverContribution {
-                tablet_id,
+                tablet_id: *tablet_id,
                 row_id: hit.row_id,
-                retriever_id: component.retriever_name.clone(),
+                retriever_id: component.retriever_name.to_string(),
                 retriever_kind: Some(kind_label.to_string()),
                 local_rank,
                 raw_score: retriever_numeric_score(&component.raw_score),
@@ -1171,7 +1439,7 @@ fn execute_tablet_engine_kit_search(
         }
         ai_hits.push(AiTabletHit {
             candidate: LocalCandidate {
-                tablet_id,
+                tablet_id: *tablet_id,
                 row_id: hit.row_id,
                 score: contributions.iter().map(|c| c.raw_score).sum(),
                 local_rank: if best_rank == u32::MAX { 1 } else { best_rank },
@@ -1185,37 +1453,52 @@ fn execute_tablet_engine_kit_search(
         });
     }
 
-    let fusion = FusionMethod::Rrf {
-        k: match &req.fusion {
-            crate::kit::KitFusion::ReciprocalRank { constant } => *constant,
-        },
-    };
+    let fusion = FusionMethod::Rrf { k: rrf_constant };
+    // Retain up to `gather_limit` candidates through hybrid merge so exact
+    // global reranking sees the full candidate_limit baseline (critical for
+    // Euclidean distance normalization), then truncate to `search_request.limit`.
     let budget = AiWorkBudget {
-        candidate_ceiling: search_request.limit,
+        candidate_ceiling: gather_limit,
         max_local_candidates: total_contributions.max(16),
         max_retained_contributions: total_contributions.max(64),
-        max_exact_gathers: hits.len().max(16),
+        max_exact_gathers: per_tablet_hits.len().max(16),
         ..AiWorkBudget::default()
     };
 
-    let fused = fuse_distributed_hits(&ai_hits, &search_request, fusion, &budget)
+    let mut fused = fuse_distributed_hits(&ai_hits, search_request, fusion, &budget)
         .map_err(|error| mongreldb_core::MongrelError::InvalidArgument(error.to_string()))?;
+    fused.truncate(search_request.limit);
 
     let out_hits: Vec<JsonValue> = fused
         .into_iter()
         .enumerate()
         .filter_map(|(rank_idx, candidate)| {
-            let hit = hit_by_row.get(&candidate.row_id)?;
+            let (schema, hit) = hit_by_key.get(&(candidate.tablet_id, candidate.row_id))?;
             let row = row_cells_to_object(schema, &hit.cells);
+            let mut fused_score = 0.0f64;
             let components: Vec<JsonValue> = hit
                 .components
                 .iter()
                 .map(|c| {
+                    let rank = global_ranks
+                        .get(&(
+                            c.retriever_name.to_string(),
+                            candidate.tablet_id,
+                            candidate.row_id,
+                        ))
+                        .copied()
+                        .unwrap_or(c.rank);
+                    let weight = retriever_meta
+                        .get(&*c.retriever_name)
+                        .map(|(w, _)| *w)
+                        .unwrap_or(1.0);
+                    let contribution = weight / (f64::from(rrf_constant) + rank as f64);
+                    fused_score += contribution;
                     json!({
                         "retriever_name": c.retriever_name,
-                        "rank": c.rank,
+                        "rank": rank,
                         "raw_score": crate::kit::retriever_score_json(c.raw_score),
-                        "contribution": c.contribution,
+                        "contribution": contribution,
                     })
                 })
                 .collect();
@@ -1224,7 +1507,7 @@ fn execute_tablet_engine_kit_search(
                 "row": row,
                 "cells": hit.cells.iter().flat_map(|(cid, v)| [json!(cid), crate::kit::value_to_json(v)]).collect::<Vec<_>>(),
                 "components": components,
-                "fused_score": hit.fused_score,
+                "fused_score": fused_score,
                 "exact_rerank_score": hit.exact_rerank_score,
                 "final_score": candidate.final_score,
                 "raw_score": candidate.raw_score,
@@ -1234,16 +1517,17 @@ fn execute_tablet_engine_kit_search(
         })
         .collect();
 
-    Ok(Json(json!({
+    Ok(json!({
         "status": "ok",
+        "next_cursor": null,
         "hits": out_hits,
         "storage_mode": "cluster",
-        "tablet_id": tablet_id.to_string(),
+        "tablet_id": primary_tablet.to_string(),
+        "tablet_ids": queried_tablets,
         "fusion": "merge_hybrid_contributions",
         "production_path": "fuse_distributed_hits",
         "execution_path": "tablet_engine",
     }))
-    .into_response())
 }
 
 /// Production hybrid fusion fallback for legacy unindexed opaque cluster tables (P0.8).
@@ -1337,14 +1621,36 @@ fn fuse_cluster_kit_search(
 
     let out_hits: Vec<JsonValue> = fused
         .into_iter()
-        .filter_map(|candidate| {
+        .enumerate()
+        .filter_map(|(rank_idx, candidate)| {
             let idx = candidate.row_id.0.checked_sub(1)? as usize;
             let row = rows.get(idx)?.clone();
+            let rank = rank_idx + 1;
+            let rrf_k = match &req.fusion {
+                crate::kit::KitFusion::ReciprocalRank { constant } => *constant,
+            };
+            let components: Vec<JsonValue> = retrievers
+                .iter()
+                .map(|named| {
+                    let contribution = named.weight / (f64::from(rrf_k) + (idx as f64 + 1.0));
+                    json!({
+                        "retriever_name": named.name,
+                        "rank": idx + 1,
+                        "raw_score": { "kind": "sparse_dot_product", "value": 1.0 / (idx as f64 + 1.0) },
+                        "contribution": contribution,
+                    })
+                })
+                .collect();
             Some(json!({
                 "row_id": candidate.row_id.0.to_string(),
-                "row": row,
+                "cells": [],
+                "components": components,
+                "fused_score": candidate.final_score,
+                "exact_rerank_score": null,
                 "final_score": candidate.final_score,
                 "raw_score": candidate.raw_score,
+                "final_rank": rank,
+                "row": row,
                 "tablet_id": candidate.tablet_id.to_string(),
             }))
         })
@@ -1352,6 +1658,7 @@ fn fuse_cluster_kit_search(
 
     Json(json!({
         "status": "ok",
+        "next_cursor": null,
         "hits": out_hits,
         "storage_mode": "cluster",
         "tablet_id": tablet_id.to_string(),
@@ -1761,10 +2068,11 @@ async fn first_hosted_tablet(runtime: &ClusterRuntimeHandle) -> Result<TabletId,
     })
 }
 
-async fn hosted_tablet_for_table(
+#[allow(clippy::result_large_err)] // axum `Response` is the HTTP error
+async fn hosted_tablets_for_table(
     runtime: &ClusterRuntimeHandle,
     table: &str,
-) -> Result<TabletId, Response> {
+) -> Result<Vec<TabletId>, Response> {
     let ids = runtime
         .tablet_ids()
         .await
@@ -1776,19 +2084,25 @@ async fn hosted_tablet_for_table(
             "unavailable",
         ));
     }
+    let mut matching = Vec::new();
     for &id in &ids {
-        if let Ok(Some(binding)) = runtime.tablet_table_binding(id).await {
-            if binding.local_table_name == table {
-                return Ok(id);
-            }
-        }
-        if let Some(engine) = runtime.tablet_database_try(id) {
-            if engine.table(table).is_ok() {
-                return Ok(id);
-            }
+        let bound = runtime
+            .tablet_table_binding(id)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|binding| binding.local_table_name == table);
+        let has_engine_table = runtime
+            .tablet_database_try(id)
+            .is_some_and(|engine| engine.table(table).is_ok());
+        if bound || has_engine_table {
+            matching.push(id);
         }
     }
-    Ok(ids[0])
+    if !matching.is_empty() {
+        return Ok(matching);
+    }
+    Ok(vec![ids[0]])
 }
 
 // ── Encoding ────────────────────────────────────────────────────────────────

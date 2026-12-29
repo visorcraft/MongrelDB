@@ -866,11 +866,10 @@ int main(void) {
     }
     printf("20. checkpoint, gc, retention, flush, txn_put_batch, bulk_load, sparse_encode_text_v1\n");
 
-    /* 21. In-engine BM25 index (v4 options) + hybrid search BM25 retriever. */
+    /* 21. In-engine BM25 index (v4 options) + versioned v2 BM25 hybrid search. */
     {
-        char dir[256];
-        snprintf(dir, sizeof(dir), "/tmp/mongreldb_c_bm25_%ld", (long)getpid());
-        remove_tree(dir);
+        char dir[512];
+        assert(make_temp_dir(dir, sizeof(dir), "mongreldb_c_bm25") == 0);
 
         mongreldb_database_t *bdb = mongreldb_create(dir);
         assert(bdb != NULL);
@@ -879,14 +878,21 @@ int main(void) {
         mongreldb_column_def c_id = {
             .id = 1, .name = "id", .ty = MDB_TYPE_INT64, .flags = MDB_COL_PRIMARY_KEY
         };
+        mongreldb_column_def c_title = {
+            .id = 2, .name = "title", .ty = MDB_TYPE_BYTES, .flags = 0
+        };
         mongreldb_column_def c_body = {
-            .id = 2, .name = "body", .ty = MDB_TYPE_BYTES, .flags = 0
+            .id = 3, .name = "body", .ty = MDB_TYPE_BYTES, .flags = 0
         };
         CHECK(mongreldb_schema_add_column(bsb, &c_id));
+        CHECK(mongreldb_schema_add_column(bsb, &c_title));
         CHECK(mongreldb_schema_add_column(bsb, &c_body));
 
-        mongreldb_index_def idx_bm25 = {
-            .name = "docs_body_bm25", .column_id = 2, .kind = MDB_INDEX_BM25
+        mongreldb_index_def idx_title = {
+            .name = "docs_title_bm25", .column_id = 2, .kind = MDB_INDEX_BM25
+        };
+        mongreldb_index_def idx_body = {
+            .name = "docs_body_bm25", .column_id = 3, .kind = MDB_INDEX_BM25
         };
         mongreldb_index_options_v3 opts = {0};
         opts.struct_size = sizeof(opts);
@@ -899,7 +905,8 @@ int main(void) {
         opts.bm25_lowercase = 0;
         opts.bm25_has_stemming = 1;
         opts.bm25_stemming = 1;
-        CHECK(mongreldb_schema_add_index_v4(bsb, &idx_bm25, &opts));
+        CHECK(mongreldb_schema_add_index_v4(bsb, &idx_title, &opts));
+        CHECK(mongreldb_schema_add_index_v4(bsb, &idx_body, &opts));
 
         mongreldb_schema_t *bsch = mongreldb_schema_build(bsb);
         assert(bsch != NULL);
@@ -910,45 +917,84 @@ int main(void) {
         mongreldb_table_t *bt = mongreldb_database_table(bdb, "docs");
         assert(bt != NULL);
 
-        const char *doc1 = "Portfolio losses after earnings";
-        const char *doc2 = "portfolio gains in lowercase";
-        const char *doc3 = "sunny weather and travel plans";
-        const char *docs[3] = { doc1, doc2, doc3 };
+        const char *titles[3] = {
+            "Portfolio Report",
+            "Daily Notes",
+            "Travel Guide"
+        };
+        const char *bodies[3] = {
+            "Portfolio losses after earnings",
+            "portfolio gains in lowercase and Portfolio update",
+            "sunny weather and travel plans"
+        };
         for (int i = 0; i < 3; i++) {
-            mongreldb_cell_input cells[2] = {
+            mongreldb_cell_input cells[3] = {
                 { .column_id = 1, .value = { .tag = MDB_VALUE_INT64, .v.i64 = i + 1 } },
                 { .column_id = 2, .value = { .tag = MDB_VALUE_BYTES, .v.bytes = {
-                    .data = (const uint8_t *)docs[i], .len = strlen(docs[i])
+                    .data = (const uint8_t *)titles[i], .len = strlen(titles[i])
+                } } },
+                { .column_id = 3, .value = { .tag = MDB_VALUE_BYTES, .v.bytes = {
+                    .data = (const uint8_t *)bodies[i], .len = strlen(bodies[i])
                 } } },
             };
-            mongreldb_cell_input_array arr = { .data = cells, .len = 2 };
+            mongreldb_cell_input_array arr = { .data = cells, .len = 3 };
             uint64_t row_id = 0;
             CHECK(mongreldb_table_put(bt, &arr, &row_id));
         }
 
-        mongreldb_retriever ret = {0};
-        ret.kind = MDB_RETRIEVER_BM25;
-        ret.column_id = 2;
-        ret.name = "bm25";
-        ret.weight = 1.0;
-        ret.k = 2;
-        ret.bm25_query = "Portfolio";
+        /* Frozen v1 mongreldb_table_search rejects MDB_RETRIEVER_BM25 cleanly. */
+        mongreldb_retriever v1_ret = {0};
+        v1_ret.kind = MDB_RETRIEVER_BM25;
+        v1_ret.column_id = 3;
+        v1_ret.name = "bm25";
+        v1_ret.weight = 1.0;
+        v1_ret.k = 2;
+        mongreldb_search_request v1_req = {0};
+        v1_req.retrievers.data = &v1_ret;
+        v1_req.retrievers.len = 1;
+        v1_req.fusion.kind = MDB_FUSION_RECIPROCAL_RANK;
+        v1_req.fusion.reciprocal_rank_constant = 60;
+        v1_req.limit = 2;
+        assert(mongreldb_table_search(bt, &v1_req) == NULL);
 
-        mongreldb_search_request req = {0};
-        req.retrievers.data = &ret;
-        req.retrievers.len = 1;
+        /* Versioned v2 multi-retriever array exercises element stride across both entries. */
+        mongreldb_retriever_v2 rets[2] = {0};
+        rets[0].struct_size = sizeof(rets[0]);
+        rets[0].version = 2;
+        rets[0].kind = MDB_RETRIEVER_BM25;
+        rets[0].column_id = 2;
+        rets[0].name = "title_bm25";
+        rets[0].weight = 1.0;
+        rets[0].k = 3;
+        rets[0].bm25_query = "Portfolio";
+
+        rets[1].struct_size = sizeof(rets[1]);
+        rets[1].version = 2;
+        rets[1].kind = MDB_RETRIEVER_BM25;
+        rets[1].column_id = 3;
+        rets[1].name = "body_bm25";
+        rets[1].weight = 1.0;
+        rets[1].k = 3;
+        rets[1].bm25_query = "Portfolio";
+
+        mongreldb_search_request_v2 req = {0};
+        req.struct_size = sizeof(req);
+        req.version = 2;
+        req.retrievers.data = rets;
+        req.retrievers.len = 2;
         req.fusion.kind = MDB_FUSION_RECIPROCAL_RANK;
         req.fusion.reciprocal_rank_constant = 60;
-        req.limit = 2;
+        req.limit = 3;
 
-        mongreldb_result_t *res = mongreldb_table_search(bt, &req);
+        mongreldb_result_t *res = mongreldb_table_search_v2(bt, &req);
         assert(res != NULL);
-        assert(mongreldb_result_count(res) == 1);
+        assert(mongreldb_result_count(res) == 2);
         mongreldb_row hit_row = {0};
         CHECK(mongreldb_result_row(res, 0, &hit_row));
         mongreldb_cell id_cell = {0};
         CHECK(mongreldb_row_cell(&hit_row, 0, &id_cell));
         assert(id_cell.value.tag == MDB_VALUE_INT64);
+        /* Row 1 matches both title and body, so it must rank strictly ahead of row 2. */
         assert(id_cell.value.v.i64 == 1);
         mongreldb_result_free(res);
 
@@ -956,7 +1002,7 @@ int main(void) {
         mongreldb_database_free(bdb);
         remove_tree(dir);
     }
-    printf("21. BM25 index (v4 options) + mongreldb_table_search MDB_RETRIEVER_BM25\n");
+    printf("21. BM25 index (v4 options) + mongreldb_table_search_v2 multi-retriever BM25\n");
     printf("\nAll C smoke tests passed!\n");
     return 0;
 }

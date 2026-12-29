@@ -98,7 +98,7 @@ impl Drop for CancelOnDrop {
     }
 }
 
-async fn run_ai<T, F>(
+pub(crate) async fn run_ai<T, F>(
     state: Arc<AppState>,
     timeout: std::time::Duration,
     context: mongreldb_core::query::AiExecutionContext,
@@ -1221,10 +1221,21 @@ pub async fn schema_all(
     OptionalPrincipal(principal): OptionalPrincipal,
 ) -> Response {
     let principal = request_principal(&state, &principal);
+    #[cfg(feature = "cluster")]
+    if state.is_cluster_mode() {
+        if let Some(response) =
+            crate::cluster_data_plane::try_kit_schema_all(&state, principal.as_ref()).await
+        {
+            return response;
+        }
+        if let Some(response) = crate::refuse_cluster_standalone_data_plane(&state) {
+            return response;
+        }
+    }
     let names = state.db().table_names();
     let mut tables = serde_json::Map::new();
     for name in &names {
-        if let Ok(schema) = visible_schema(&state, name, principal.as_ref()) {
+        if let Ok(schema) = visible_schema_for_db(state.db(), name, principal.as_ref()) {
             tables.insert(name.clone(), schema_descriptor(&schema));
         }
     }
@@ -1237,19 +1248,30 @@ pub async fn schema_one(
     Path(table): Path<String>,
 ) -> Response {
     let principal = request_principal(&state, &principal);
-    match visible_schema(&state, &table, principal.as_ref()) {
+    #[cfg(feature = "cluster")]
+    if state.is_cluster_mode() {
+        if let Some(response) =
+            crate::cluster_data_plane::try_kit_schema_one(&state, principal.as_ref(), &table).await
+        {
+            return response;
+        }
+        if let Some(response) = crate::refuse_cluster_standalone_data_plane(&state) {
+            return response;
+        }
+    }
+    match visible_schema_for_db(state.db(), &table, principal.as_ref()) {
         Ok(schema) => Json(schema_descriptor(&schema)).into_response(),
         Err(error) => kit_core_error(&error),
     }
 }
 
-fn visible_schema(
-    state: &AppState,
+pub(crate) fn visible_schema_for_db(
+    db: &mongreldb_core::Database,
     table: &str,
     principal: Option<&mongreldb_core::Principal>,
 ) -> mongreldb_core::Result<Schema> {
-    let allowed = state.db().select_column_ids_for(table, principal)?;
-    let mut schema = state.db().table(table)?.lock().schema().clone();
+    let allowed = db.select_column_ids_for(table, principal)?;
+    let mut schema = db.table(table)?.lock().schema().clone();
     let restricted = allowed.len() != schema.columns.len();
     schema.columns.retain(|column| allowed.contains(&column.id));
     schema
@@ -1272,7 +1294,7 @@ fn visible_schema(
     Ok(schema)
 }
 
-fn schema_descriptor(schema: &Schema) -> Jval {
+pub(crate) fn schema_descriptor(schema: &Schema) -> Jval {
     let columns: Vec<Jval> = schema
         .columns
         .iter()
@@ -2438,7 +2460,8 @@ pub async fn kit_retrieve(
     #[cfg(feature = "cluster")]
     if state.is_cluster_mode() {
         if let Some(response) =
-            crate::cluster_data_plane::try_kit_retrieve(&state, principal.as_ref(), &req).await
+            crate::cluster_data_plane::try_kit_retrieve(Arc::clone(&state), principal.clone(), &req)
+                .await
         {
             return response;
         }
@@ -2466,22 +2489,11 @@ pub async fn kit_retrieve(
     let table_name = req.table;
     let worker_state = Arc::clone(&state);
     let result = run_ai(state, timeout, context, move |context| {
-        retry_authorized_context(
-            &worker_state,
+        worker_state.db().retrieve_for_principal_with_context(
             &table_name,
+            &retriever,
             principal.as_ref(),
-            &[column_id],
-            &[],
-            context,
-            None,
-            |table, snapshot, authorization, _| {
-                table.retrieve_at_with_candidate_authorization_on_generation(
-                    &retriever,
-                    snapshot,
-                    authorization,
-                    Some(context),
-                )
-            },
+            Some(context),
         )
     })
     .await;
@@ -2917,39 +2929,43 @@ fn execute_kit_search(
         })).collect::<Vec<_>>()
     });
     if req.explain {
-        response["trace"] = json!({
-            "authorization_nanos": trace.authorization_nanos,
-            "rls_cache_hit": trace.rls_cache_hit,
-            "rls_rows_evaluated": trace.rls_rows_evaluated,
-            "rls_policy_columns_decoded": trace.rls_policy_columns_decoded,
-            "authorization_retries": trace.authorization_retries,
-            "hard_filter_nanos": trace.hard_filter_nanos,
-            "ann_algorithm": trace.ann_algorithm.map(|algorithm| match algorithm {
-                mongreldb_core::schema::AnnAlgorithm::Hnsw => "hnsw",
-                mongreldb_core::schema::AnnAlgorithm::DiskAnn => "diskann",
-                mongreldb_core::schema::AnnAlgorithm::Ivf => "ivf",
-            }),
-            "ann_quantization": trace.ann_quantization.map(|quantization| match quantization {
-                mongreldb_core::schema::AnnQuantization::BinarySign => "binary_sign",
-                mongreldb_core::schema::AnnQuantization::Dense => "dense",
-                mongreldb_core::schema::AnnQuantization::Product { .. } => "product",
-            }),
-            "ann_backend": trace.ann_backend,
-            "ann_candidate_nanos": trace.ann_candidate_nanos,
-            "ann_candidate_cap_hit": trace.ann_candidate_cap_hit,
-            "sparse_candidate_nanos": trace.sparse_candidate_nanos,
-            "minhash_candidate_nanos": trace.minhash_candidate_nanos,
-            "candidate_count": trace.candidate_count,
-            "union_size": trace.union_size,
-            "fusion_nanos": trace.fusion_nanos,
-            "projection_nanos": trace.projection_nanos,
-            "projection_rows": trace.projection_rows,
-            "projection_cells": trace.projection_cells,
-            "work_consumed": trace.work_consumed,
-            "total_nanos": trace.total_nanos,
-        });
+        response["trace"] = query_trace_json(&trace);
     }
     Ok(response)
+}
+
+pub(crate) fn query_trace_json(trace: &mongreldb_core::trace::QueryTrace) -> Jval {
+    json!({
+        "authorization_nanos": trace.authorization_nanos,
+        "rls_cache_hit": trace.rls_cache_hit,
+        "rls_rows_evaluated": trace.rls_rows_evaluated,
+        "rls_policy_columns_decoded": trace.rls_policy_columns_decoded,
+        "authorization_retries": trace.authorization_retries,
+        "hard_filter_nanos": trace.hard_filter_nanos,
+        "ann_algorithm": trace.ann_algorithm.map(|algorithm| match algorithm {
+            mongreldb_core::schema::AnnAlgorithm::Hnsw => "hnsw",
+            mongreldb_core::schema::AnnAlgorithm::DiskAnn => "diskann",
+            mongreldb_core::schema::AnnAlgorithm::Ivf => "ivf",
+        }),
+        "ann_quantization": trace.ann_quantization.map(|quantization| match quantization {
+            mongreldb_core::schema::AnnQuantization::BinarySign => "binary_sign",
+            mongreldb_core::schema::AnnQuantization::Dense => "dense",
+            mongreldb_core::schema::AnnQuantization::Product { .. } => "product",
+        }),
+        "ann_backend": trace.ann_backend,
+        "ann_candidate_nanos": trace.ann_candidate_nanos,
+        "ann_candidate_cap_hit": trace.ann_candidate_cap_hit,
+        "sparse_candidate_nanos": trace.sparse_candidate_nanos,
+        "minhash_candidate_nanos": trace.minhash_candidate_nanos,
+        "candidate_count": trace.candidate_count,
+        "union_size": trace.union_size,
+        "fusion_nanos": trace.fusion_nanos,
+        "projection_nanos": trace.projection_nanos,
+        "projection_rows": trace.projection_rows,
+        "projection_cells": trace.projection_cells,
+        "work_consumed": trace.work_consumed,
+        "total_nanos": trace.total_nanos,
+    })
 }
 
 pub async fn kit_search(
@@ -2964,7 +2980,8 @@ pub async fn kit_search(
     #[cfg(feature = "cluster")]
     if state.is_cluster_mode() {
         if let Some(response) =
-            crate::cluster_data_plane::try_kit_search(&state, principal.as_ref(), &req).await
+            crate::cluster_data_plane::try_kit_search(Arc::clone(&state), principal.clone(), &req)
+                .await
         {
             return response;
         }

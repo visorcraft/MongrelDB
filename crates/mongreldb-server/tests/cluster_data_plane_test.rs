@@ -656,10 +656,15 @@ async fn cluster_mode_kit_bm25_retrieve_and_search_use_tablet_engine() {
                     row_id: 1,
                     cells: vec![
                         (1, mongreldb_core::Value::Int64(1)),
-                        (2, mongreldb_core::Value::Bytes(b"quarterly review".to_vec())),
+                        (
+                            2,
+                            mongreldb_core::Value::Bytes(b"quarterly review".to_vec()),
+                        ),
                         (
                             3,
-                            mongreldb_core::Value::Bytes(b"sunny weather and travel plans".to_vec()),
+                            mongreldb_core::Value::Bytes(
+                                b"sunny weather and travel plans".to_vec(),
+                            ),
                         ),
                     ],
                 },
@@ -668,7 +673,10 @@ async fn cluster_mode_kit_bm25_retrieve_and_search_use_tablet_engine() {
                     row_id: 2,
                     cells: vec![
                         (1, mongreldb_core::Value::Int64(2)),
-                        (2, mongreldb_core::Value::Bytes(b"portfolio losses".to_vec())),
+                        (
+                            2,
+                            mongreldb_core::Value::Bytes(b"portfolio losses".to_vec()),
+                        ),
                         (
                             3,
                             mongreldb_core::Value::Bytes(
@@ -733,11 +741,18 @@ async fn cluster_mode_kit_bm25_retrieve_and_search_use_tablet_engine() {
     let retrieve_body = json_body(retrieve_resp).await;
     assert_eq!(retrieve_body["storage_mode"], "cluster", "{retrieve_body}");
     let retrieve_hits = retrieve_body["hits"].as_array().expect("hits");
-    assert_eq!(retrieve_hits.len(), 2, "must exclude non-matching row 1: {retrieve_body}");
+    assert_eq!(
+        retrieve_hits.len(),
+        2,
+        "must exclude non-matching row 1: {retrieve_body}"
+    );
     for hit in retrieve_hits {
         assert_ne!(hit["row_id"], "1", "{retrieve_body}");
         assert_eq!(hit["score"]["kind"], "bm25", "{retrieve_body}");
-        assert!(hit["score"]["value"].as_f64().unwrap_or(0.0) > 0.0, "{retrieve_body}");
+        assert!(
+            hit["score"]["value"].as_f64().unwrap_or(0.0) > 0.0,
+            "{retrieve_body}"
+        );
     }
 
     // 2. Cluster /kit/search single BM25 retriever uses real BM25 scoring.
@@ -762,9 +777,16 @@ async fn cluster_mode_kit_bm25_retrieve_and_search_use_tablet_engine() {
         .unwrap();
     assert_eq!(single_resp.status(), StatusCode::OK);
     let single_body = json_body(single_resp).await;
-    assert_eq!(single_body["execution_path"], "tablet_engine", "{single_body}");
+    assert_eq!(
+        single_body["execution_path"], "tablet_engine",
+        "{single_body}"
+    );
     let single_hits = single_body["hits"].as_array().expect("hits");
-    assert_eq!(single_hits.len(), 2, "must exclude non-matching row 1: {single_body}");
+    assert_eq!(
+        single_hits.len(),
+        2,
+        "must exclude non-matching row 1: {single_body}"
+    );
     assert_eq!(single_hits[0]["components"][0]["raw_score"]["kind"], "bm25");
     assert_ne!(single_hits[0]["score"].as_f64().unwrap_or(1.0), 1.0);
 
@@ -799,11 +821,24 @@ async fn cluster_mode_kit_bm25_retrieve_and_search_use_tablet_engine() {
         .unwrap();
     assert_eq!(hybrid_resp.status(), StatusCode::OK);
     let hybrid_body = json_body(hybrid_resp).await;
-    assert_eq!(hybrid_body["production_path"], "fuse_distributed_hits", "{hybrid_body}");
-    assert_eq!(hybrid_body["execution_path"], "tablet_engine", "{hybrid_body}");
+    assert_eq!(
+        hybrid_body["production_path"], "fuse_distributed_hits",
+        "{hybrid_body}"
+    );
+    assert_eq!(
+        hybrid_body["execution_path"], "tablet_engine",
+        "{hybrid_body}"
+    );
     let hybrid_hits = hybrid_body["hits"].as_array().expect("hits");
-    assert_eq!(hybrid_hits.len(), 2, "must exclude non-matching row 1: {hybrid_body}");
-    assert_eq!(hybrid_hits[0]["row"]["id"], 2, "row 2 must outrank row 3: {hybrid_body}");
+    assert_eq!(
+        hybrid_hits.len(),
+        2,
+        "must exclude non-matching row 1: {hybrid_body}"
+    );
+    assert_eq!(
+        hybrid_hits[0]["row"]["id"], 2,
+        "row 2 must outrank row 3: {hybrid_body}"
+    );
     assert_eq!(hybrid_hits[1]["row"]["id"], 3, "{hybrid_body}");
     assert!(
         hybrid_hits[0]["final_score"].as_f64().unwrap()
@@ -833,5 +868,954 @@ async fn cluster_mode_kit_bm25_retrieve_and_search_use_tablet_engine() {
         .unwrap();
     assert_eq!(missing_resp.status(), StatusCode::BAD_REQUEST);
 
+    // 5. limit == 0 is rejected (never silently coerced to 1).
+    let zero_limit_resp = app
+        .clone()
+        .oneshot(authorized(
+            "POST",
+            "/kit/search",
+            json!({
+                "table": "docs",
+                "retrievers": [{
+                    "name": "body_bm25",
+                    "weight": 1.0,
+                    "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                }],
+                "fusion": { "reciprocal_rank": { "constant": 60 } },
+                "limit": 0
+            }),
+            token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(zero_limit_resp.status(), StatusCode::BAD_REQUEST);
+
+    control.shutdown().await;
+}
+
+#[tokio::test]
+async fn cluster_mode_kit_bm25_enforces_principal_rls_masking_and_rerank() {
+    use mongreldb_consensus::engine_sink::{
+        TabletPartitionBounds, TabletTableBinding, TabletWriteOperation,
+    };
+    use mongreldb_core::schema::{
+        AnnOptions, AnnQuantization, ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions,
+        Schema, TypeId,
+    };
+    use mongreldb_core::{
+        ColumnMask, MaskStrategy, Permission, PolicyCommand, RowPolicy, SecurityCatalog,
+        SecurityExpr,
+    };
+
+    let directory = tempdir().unwrap();
+    let data = directory.path();
+    let listen = free_addr();
+    let identity = bootstrap_cluster(data, &listen);
+
+    let handle = ClusterRuntimeHandle::start(ClusterRuntimeOptions {
+        node_data: data.to_path_buf(),
+        rpc_listen: listen,
+        plaintext_test: true,
+        fast_timing: true,
+    })
+    .await
+    .expect("plaintext runtime starts");
+
+    let table_id = TableId::new(1);
+    let database_id = DatabaseId::from_bytes([0x44; 16]);
+    let tablet_id = seed_single_replica_tablet(&handle, &identity, table_id, database_id).await;
+
+    let schema = Schema {
+        schema_id: 1,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "owner".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 3,
+                name: "body".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 4,
+                name: "secret".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 5,
+                name: "embedding".into(),
+                ty: TypeId::Embedding { dim: 2 },
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+        ],
+        indexes: vec![
+            IndexDef {
+                name: "docs_body_bm25".into(),
+                column_id: 3,
+                kind: IndexKind::Bm25,
+                predicate: None,
+                options: IndexOptions::default(),
+            },
+            IndexDef {
+                name: "docs_emb_ann".into(),
+                column_id: 5,
+                kind: IndexKind::Ann,
+                predicate: None,
+                options: IndexOptions {
+                    ann: Some(AnnOptions {
+                        quantization: AnnQuantization::Dense,
+                        ..AnnOptions::default()
+                    }),
+                    ..IndexOptions::default()
+                },
+            },
+        ],
+        colocation: Vec::new(),
+        constraints: Default::default(),
+        clustered: true,
+    };
+    let binding = handle
+        .bind_tablet_user_table(
+            tablet_id,
+            TabletTableBinding::new(
+                tablet_id,
+                1,
+                1,
+                "docs",
+                schema,
+                TabletPartitionBounds::default(),
+            ),
+        )
+        .await
+        .expect("bind secure bm25 tablet");
+
+    handle
+        .write_tablet_ops(
+            tablet_id,
+            vec![
+                TabletWriteOperation::Put {
+                    table_id: binding.local_table_id,
+                    row_id: 1,
+                    cells: vec![
+                        (1, mongreldb_core::Value::Int64(1)),
+                        (2, mongreldb_core::Value::Bytes(b"alice".to_vec())),
+                        (
+                            3,
+                            mongreldb_core::Value::Bytes(
+                                b"portfolio portfolio earnings report".to_vec(),
+                            ),
+                        ),
+                        (4, mongreldb_core::Value::Bytes(b"alice-secret-1".to_vec())),
+                        (5, mongreldb_core::Value::Embedding(vec![0.0, 1.0])),
+                    ],
+                },
+                TabletWriteOperation::Put {
+                    table_id: binding.local_table_id,
+                    row_id: 2,
+                    cells: vec![
+                        (1, mongreldb_core::Value::Int64(2)),
+                        (2, mongreldb_core::Value::Bytes(b"alice".to_vec())),
+                        (3, mongreldb_core::Value::Bytes(b"portfolio memo".to_vec())),
+                        (4, mongreldb_core::Value::Bytes(b"alice-secret-2".to_vec())),
+                        (5, mongreldb_core::Value::Embedding(vec![1.0, 0.0])),
+                    ],
+                },
+                TabletWriteOperation::Put {
+                    table_id: binding.local_table_id,
+                    row_id: 3,
+                    cells: vec![
+                        (1, mongreldb_core::Value::Int64(3)),
+                        (2, mongreldb_core::Value::Bytes(b"bob".to_vec())),
+                        (
+                            3,
+                            mongreldb_core::Value::Bytes(b"portfolio bob confidential".to_vec()),
+                        ),
+                        (4, mongreldb_core::Value::Bytes(b"bob-secret".to_vec())),
+                        (5, mongreldb_core::Value::Embedding(vec![1.0, 0.0])),
+                    ],
+                },
+            ],
+        )
+        .await
+        .expect("write secure bm25 rows");
+
+    let engine = handle.tablet_database_try(tablet_id).expect("tablet db");
+    let mut cat_ver = engine.catalog_version();
+    let mut apply_cat = |cmd: mongreldb_core::catalog_cmds::CatalogCommand| {
+        cat_ver += 1;
+        engine
+            .apply_replicated_catalog_command(&mongreldb_core::catalog_cmds::CatalogCommandRecord {
+                version: mongreldb_core::catalog_cmds::CATALOG_COMMAND_FORMAT_VERSION,
+                catalog_version: cat_ver,
+                command: cmd,
+            })
+            .unwrap();
+    };
+    apply_cat(mongreldb_core::catalog_cmds::CatalogCommand::CreateUser {
+        username: "alice".into(),
+        password_hash: "test-hash".into(),
+        is_admin: false,
+        created_epoch: 1,
+    });
+    apply_cat(mongreldb_core::catalog_cmds::CatalogCommand::CreateRole {
+        name: "reader".into(),
+        created_epoch: 1,
+    });
+    apply_cat(
+        mongreldb_core::catalog_cmds::CatalogCommand::GrantPermission {
+            role: "reader".into(),
+            permission: Permission::SelectColumns {
+                table: "docs".into(),
+                columns: vec!["id".into(), "body".into(), "embedding".into()],
+            },
+        },
+    );
+    apply_cat(mongreldb_core::catalog_cmds::CatalogCommand::GrantRole {
+        username: "alice".into(),
+        role: "reader".into(),
+    });
+    apply_cat(
+        mongreldb_core::catalog_cmds::CatalogCommand::SetSecurityCatalog {
+            security: SecurityCatalog {
+                rls_tables: vec!["docs".into()],
+                policies: vec![RowPolicy {
+                    name: "owner_only".into(),
+                    table: "docs".into(),
+                    command: PolicyCommand::Select,
+                    subjects: vec!["public".into()],
+                    permissive: true,
+                    using: Some(SecurityExpr::ColumnEqCurrentUser { column: 2 }),
+                    with_check: None,
+                }],
+                masks: vec![ColumnMask {
+                    name: "mask_body".into(),
+                    table: "docs".into(),
+                    column: 3,
+                    strategy: MaskStrategy::Redact {
+                        replacement: "[REDACTED]".into(),
+                    },
+                    exempt_subjects: vec!["admin".into()],
+                }],
+            },
+        },
+    );
+    let alice = engine.resolve_principal("alice").unwrap();
+
+    let (fragment_endpoint, ai_endpoint) =
+        mongreldb_server::fragment_rpc::install_production_cluster_workers(&handle)
+            .await
+            .expect("install workers");
+    let storage =
+        ServerStorageRuntime::cluster_with_workers(handle.clone(), fragment_endpoint, ai_endpoint);
+    let sessions = Arc::new(SessionStore::new(8, Duration::from_secs(30)));
+    let (app, control) = build_app_with_storage(
+        storage,
+        std::iter::empty(),
+        Some("cluster-token".into()),
+        None,
+        false,
+        sessions,
+    );
+    let token = "Bearer cluster-token";
+
+    let with_alice = |uri: &str, body: Value| {
+        let mut req = authorized("POST", uri, body, token);
+        req.extensions_mut().insert(alice.clone());
+        req
+    };
+
+    // 0. /kit/schema and /kit/schema/docs route through cluster tablets without panicking,
+    // and /kit/schema/docs filters ungranted columns for alice.
+    let mut alice_schema_req = Request::builder()
+        .method("GET")
+        .uri("/kit/schema/docs")
+        .header("authorization", token)
+        .body(Body::empty())
+        .unwrap();
+    alice_schema_req.extensions_mut().insert(alice.clone());
+    let schema_resp = app.clone().oneshot(alice_schema_req).await.unwrap();
+    assert_eq!(schema_resp.status(), StatusCode::OK);
+    let schema_body = json_body(schema_resp).await;
+    let col_names: Vec<&str> = schema_body["columns"]
+        .as_array()
+        .expect("columns")
+        .iter()
+        .filter_map(|c| c["name"].as_str())
+        .collect();
+    assert_eq!(col_names, vec!["id", "body", "embedding"], "{schema_body}");
+
+    let all_schemas_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("GET")
+                .uri("/kit/schema")
+                .header("authorization", token)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(all_schemas_resp.status(), StatusCode::OK);
+    let all_schemas_body = json_body(all_schemas_resp).await;
+    assert!(all_schemas_body["tables"]["docs"].is_object());
+
+    // 1. /kit/retrieve enforces RLS for alice (row 3 belonging to bob is excluded).
+    let retrieve_resp = app
+        .clone()
+        .oneshot(with_alice(
+            "/kit/retrieve",
+            json!({
+                "table": "docs",
+                "retriever": {
+                    "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(retrieve_resp.status(), StatusCode::OK);
+    let retrieve_body = json_body(retrieve_resp).await;
+    let retrieve_hits = retrieve_body["hits"].as_array().expect("hits");
+    assert_eq!(retrieve_hits.len(), 2, "{retrieve_body}");
+    for hit in retrieve_hits {
+        assert_ne!(hit["row_id"], "3", "bob row must be hidden by RLS");
+    }
+
+    // 2. /kit/retrieve denies an ungranted column (column 4 `secret`).
+    let denied_retrieve = app
+        .clone()
+        .oneshot(with_alice(
+            "/kit/retrieve",
+            json!({
+                "table": "docs",
+                "retriever": {
+                    "bm25": { "column_id": 4, "query": "secret", "k": 5 }
+                }
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied_retrieve.status(), StatusCode::FORBIDDEN);
+
+    // 3. Hybrid /kit/search (BM25 + ANN + ExactVector rerank) enforces RLS,
+    // column masking, column grants, and applies exact_rerank_score!
+    let hybrid_resp = app
+        .clone()
+        .oneshot(with_alice(
+            "/kit/search",
+            json!({
+                "table": "docs",
+                "retrievers": [
+                    {
+                        "name": "bm25",
+                        "weight": 1.0,
+                        "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                    },
+                    {
+                        "name": "ann",
+                        "weight": 1.0,
+                        "ann": { "column_id": 5, "query": [1.0, 0.0], "k": 5 }
+                    }
+                ],
+                "fusion": { "reciprocal_rank": { "constant": 60 } },
+                "rerank": {
+                    "exact_vector": {
+                        "embedding_column": 5,
+                        "query": [1.0, 0.0],
+                        "metric": "cosine",
+                        "candidate_limit": 5,
+                        "weight": 5.0
+                    }
+                },
+                "limit": 5,
+                "projection": [1, 3]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(hybrid_resp.status(), StatusCode::OK);
+    let hybrid_body = json_body(hybrid_resp).await;
+    assert_eq!(hybrid_body["production_path"], "fuse_distributed_hits");
+    let hybrid_hits = hybrid_body["hits"].as_array().expect("hits");
+    assert_eq!(
+        hybrid_hits.len(),
+        2,
+        "bob row must be filtered by RLS: {hybrid_body}"
+    );
+    // Row 2 has embedding [1.0, 0.0] matching rerank query [1.0, 0.0] (cosine=1.0),
+    // so heavy exact rerank weight=5.0 must promote row 2 ahead of row 1 ([0.0, 1.0]).
+    assert_eq!(hybrid_hits[0]["row"]["id"], 2, "{hybrid_body}");
+    assert_eq!(hybrid_hits[0]["row"]["body"], "[REDACTED]", "{hybrid_body}");
+    assert!(
+        hybrid_hits[0]["exact_rerank_score"].as_f64().is_some(),
+        "hybrid rerank must populate exact_rerank_score: {hybrid_body}"
+    );
+    assert!(
+        hybrid_hits[0]["exact_rerank_score"].as_f64().unwrap()
+            > hybrid_hits[1]["exact_rerank_score"].as_f64().unwrap(),
+        "{hybrid_body}"
+    );
+    assert!(
+        hybrid_hits[0]["components"][0]["contribution"]
+            .as_f64()
+            .is_some(),
+        "hybrid components must include contribution: {hybrid_body}"
+    );
+
+    // 4. Euclidean rerank with limit = 1 and candidate_limit = 5 preserves the
+    // full candidate_limit baseline (does not zero out Euclidean adjustment!).
+    let euc_resp = app
+        .clone()
+        .oneshot(with_alice(
+            "/kit/search",
+            json!({
+                "table": "docs",
+                "retrievers": [
+                    {
+                        "name": "bm25",
+                        "weight": 1.0,
+                        "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                    },
+                    {
+                        "name": "ann",
+                        "weight": 1.0,
+                        "ann": { "column_id": 5, "query": [1.0, 0.0], "k": 5 }
+                    }
+                ],
+                "fusion": { "reciprocal_rank": { "constant": 60 } },
+                "rerank": {
+                    "exact_vector": {
+                        "embedding_column": 5,
+                        "query": [1.0, 0.0],
+                        "metric": "euclidean",
+                        "candidate_limit": 5,
+                        "weight": 5.0
+                    }
+                },
+                "limit": 1,
+                "projection": [1, 3]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(euc_resp.status(), StatusCode::OK);
+    let euc_body = json_body(euc_resp).await;
+    let euc_hits = euc_body["hits"].as_array().expect("hits");
+    assert_eq!(euc_hits.len(), 1, "{euc_body}");
+    assert_eq!(euc_hits[0]["row"]["id"], 2, "{euc_body}");
+    let fused_score = euc_hits[0]["fused_score"].as_f64().unwrap();
+    let final_score = euc_hits[0]["final_score"].as_f64().unwrap();
+    // Row 2 distance = 0.0, Row 1 distance = sqrt(2), so adjustment = 5.0 * sqrt(2) / 61.0 > 0.1.
+    let expected_boost = 5.0 * std::f64::consts::SQRT_2 / 61.0;
+    assert!(
+        (final_score - (fused_score + expected_boost)).abs() < 1e-4,
+        "Euclidean rerank with limit=1 must match full candidate_limit baseline: fused={fused_score}, final={final_score}, expected_boost={expected_boost}, body={euc_body}"
+    );
+
+    // 5. Unsupported pagination cursor fails closed (400), and explain requires Admin
+    // and returns a populated trace when authorized.
+    let cursor_resp = app
+        .clone()
+        .oneshot(authorized(
+            "POST",
+            "/kit/search",
+            json!({
+                "table": "docs",
+                "retrievers": [{
+                    "name": "bm25",
+                    "weight": 1.0,
+                    "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                }],
+                "fusion": { "reciprocal_rank": { "constant": 60 } },
+                "limit": 5,
+                "cursor": "s2:1:0000000000000000:1:dummy"
+            }),
+            token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(cursor_resp.status(), StatusCode::BAD_REQUEST);
+
+    let denied_explain = app
+        .clone()
+        .oneshot(with_alice(
+            "/kit/search",
+            json!({
+                "table": "docs",
+                "retrievers": [{
+                    "name": "bm25",
+                    "weight": 1.0,
+                    "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                }],
+                "fusion": { "reciprocal_rank": { "constant": 60 } },
+                "limit": 5,
+                "explain": true
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied_explain.status(), StatusCode::FORBIDDEN);
+
+    let admin_explain = app
+        .clone()
+        .oneshot(authorized(
+            "POST",
+            "/kit/search",
+            json!({
+                "table": "docs",
+                "retrievers": [{
+                    "name": "bm25",
+                    "weight": 1.0,
+                    "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                }],
+                "fusion": { "reciprocal_rank": { "constant": 60 } },
+                "limit": 5,
+                "explain": true
+            }),
+            token,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(admin_explain.status(), StatusCode::OK);
+    let admin_explain_body = json_body(admin_explain).await;
+    assert!(
+        admin_explain_body["trace"].is_object(),
+        "explain=true must emit search trace: {admin_explain_body}"
+    );
+
+    // 6. Hybrid /kit/search denies projecting ungranted column 4 (`secret`).
+    let denied_search = app
+        .clone()
+        .oneshot(with_alice(
+            "/kit/search",
+            json!({
+                "table": "docs",
+                "retrievers": [
+                    {
+                        "name": "bm25",
+                        "weight": 1.0,
+                        "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+                    },
+                    {
+                        "name": "ann",
+                        "weight": 1.0,
+                        "ann": { "column_id": 5, "query": [1.0, 0.0], "k": 5 }
+                    }
+                ],
+                "fusion": { "reciprocal_rank": { "constant": 60 } },
+                "limit": 5,
+                "projection": [1, 4]
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(denied_search.status(), StatusCode::FORBIDDEN);
+
+    control.shutdown().await;
+}
+
+#[tokio::test]
+async fn cluster_mode_kit_bm25_multi_tablet_and_typed_clients() {
+    use mongreldb_client::{
+        AsyncMongrelClient, KitRetrieveRequest, KitSearchRequest, MongrelClient,
+    };
+    use mongreldb_consensus::engine_sink::{
+        TabletPartitionBounds, TabletTableBinding, TabletWriteOperation,
+    };
+    use mongreldb_core::schema::{
+        ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema, TypeId,
+    };
+
+    let directory = tempdir().unwrap();
+    let data = directory.path();
+    let listen = free_addr();
+    let identity = bootstrap_cluster(data, &listen);
+
+    let handle = ClusterRuntimeHandle::start(ClusterRuntimeOptions {
+        node_data: data.to_path_buf(),
+        rpc_listen: listen,
+        plaintext_test: true,
+        fast_timing: true,
+    })
+    .await
+    .expect("plaintext runtime starts");
+
+    let table_id = TableId::new(1);
+    let database_id = DatabaseId::from_bytes([0x45; 16]);
+    let tablet_1 = seed_single_replica_tablet(&handle, &identity, table_id, database_id).await;
+
+    // Seed a second hosted tablet for the same partitioned table ("docs").
+    let tablet_2 = {
+        let mutex = handle.runtime_mutex();
+        let mut guard = mutex.lock().await;
+        let runtime: &mut NodeRuntime = guard.as_mut().expect("runtime live");
+        let meta = runtime.meta_group().expect("meta present");
+        let control = ExecutionControl::default();
+        let raft_ids = meta.allocate_raft_node_ids(1, &control).await.unwrap();
+        let tid = TabletId::from_bytes([0xB1; 16]);
+        let gid = RaftGroupId::from_bytes([0xB2; 16]);
+        let descriptor = TabletDescriptor {
+            tablet_id: tid,
+            table_id,
+            database_id,
+            raft_group_id: gid,
+            partition: mongreldb_cluster::tablet::PartitionBounds::unbounded(),
+            replicas: vec![ReplicaDescriptor {
+                node_id: identity.node_id,
+                role: ReplicaRole::Voter,
+                raft_node_id: raft_ids[0],
+            }],
+            leader_hint: Some(identity.node_id),
+            generation: 1,
+            state: TabletState::Active,
+        };
+        let address = runtime.rpc_address().to_owned();
+        let peers = [(identity.node_id, address)];
+        let partitioning =
+            TablePartitioningRecord::automatic_default(table_id, vec![ColumnId::new(1)], 16);
+        runtime
+            .create_tablet(&descriptor, &partitioning, Some(&peers), true, &control)
+            .await
+            .expect("create second tablet");
+        runtime
+            .tablet_group(tid)
+            .expect("second tablet opened")
+            .wait_leader(LEADER_TIMEOUT)
+            .await
+            .expect("second tablet leader");
+        tid
+    };
+
+    let schema = Schema {
+        schema_id: 1,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "title".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 3,
+                name: "body".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+        ],
+        indexes: vec![
+            IndexDef {
+                name: "docs_title_bm25".into(),
+                column_id: 2,
+                kind: IndexKind::Bm25,
+                predicate: None,
+                options: IndexOptions::default(),
+            },
+            IndexDef {
+                name: "docs_body_bm25".into(),
+                column_id: 3,
+                kind: IndexKind::Bm25,
+                predicate: None,
+                options: IndexOptions::default(),
+            },
+        ],
+        colocation: Vec::new(),
+        constraints: Default::default(),
+        clustered: true,
+    };
+
+    let bind_1 = handle
+        .bind_tablet_user_table(
+            tablet_1,
+            TabletTableBinding::new(
+                tablet_1,
+                1,
+                1,
+                "docs",
+                schema.clone(),
+                TabletPartitionBounds::default(),
+            ),
+        )
+        .await
+        .expect("bind tablet 1");
+    let bind_2 = handle
+        .bind_tablet_user_table(
+            tablet_2,
+            TabletTableBinding::new(
+                tablet_2,
+                1,
+                1,
+                "docs",
+                schema,
+                TabletPartitionBounds::default(),
+            ),
+        )
+        .await
+        .expect("bind tablet 2");
+
+    // Tablet 1 holds a weak match (row 1) and a non-match (row 2).
+    handle
+        .write_tablet_ops(
+            tablet_1,
+            vec![
+                TabletWriteOperation::Put {
+                    table_id: bind_1.local_table_id,
+                    row_id: 1,
+                    cells: vec![
+                        (1, mongreldb_core::Value::Int64(1)),
+                        (2, mongreldb_core::Value::Bytes(b"general notes".to_vec())),
+                        (
+                            3,
+                            mongreldb_core::Value::Bytes(
+                                b"one brief mention of portfolio in a long unrelated travel essay"
+                                    .to_vec(),
+                            ),
+                        ),
+                    ],
+                },
+                TabletWriteOperation::Put {
+                    table_id: bind_1.local_table_id,
+                    row_id: 2,
+                    cells: vec![
+                        (1, mongreldb_core::Value::Int64(2)),
+                        (2, mongreldb_core::Value::Bytes(b"weather log".to_vec())),
+                        (
+                            3,
+                            mongreldb_core::Value::Bytes(b"sunny clear skies".to_vec()),
+                        ),
+                    ],
+                },
+            ],
+        )
+        .await
+        .expect("write tablet 1 rows");
+
+    // Tablet 2 holds a strong match (row 3) and a non-match (row 4).
+    handle
+        .write_tablet_ops(
+            tablet_2,
+            vec![
+                TabletWriteOperation::Put {
+                    table_id: bind_2.local_table_id,
+                    row_id: 3,
+                    cells: vec![
+                        (1, mongreldb_core::Value::Int64(3)),
+                        (
+                            2,
+                            mongreldb_core::Value::Bytes(b"portfolio review".to_vec()),
+                        ),
+                        (
+                            3,
+                            mongreldb_core::Value::Bytes(
+                                b"portfolio portfolio portfolio allocation".to_vec(),
+                            ),
+                        ),
+                    ],
+                },
+                TabletWriteOperation::Put {
+                    table_id: bind_2.local_table_id,
+                    row_id: 4,
+                    cells: vec![
+                        (1, mongreldb_core::Value::Int64(4)),
+                        (2, mongreldb_core::Value::Bytes(b"cooking".to_vec())),
+                        (3, mongreldb_core::Value::Bytes(b"bread recipe".to_vec())),
+                    ],
+                },
+            ],
+        )
+        .await
+        .expect("write tablet 2 rows");
+
+    let (fragment_endpoint, ai_endpoint) =
+        mongreldb_server::fragment_rpc::install_production_cluster_workers(&handle)
+            .await
+            .expect("install workers");
+    let storage =
+        ServerStorageRuntime::cluster_with_workers(handle.clone(), fragment_endpoint, ai_endpoint);
+    let sessions = Arc::new(SessionStore::new(8, Duration::from_secs(30)));
+    let (app, control) = build_app_with_storage(
+        storage,
+        std::iter::empty(),
+        Some("cluster-token".into()),
+        None,
+        false,
+        sessions,
+    );
+
+    // Serve over real TCP so both blocking and async MongrelClient exercise full serde decoding.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+    let server_task = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+
+    let retrieve_req = KitRetrieveRequest {
+        table: "docs".into(),
+        retriever: json!({ "bm25": { "column_id": 3, "query": "portfolio", "k": 5 } }),
+    };
+    let empty_retrieve_req = KitRetrieveRequest {
+        table: "docs".into(),
+        retriever: json!({ "bm25": { "column_id": 3, "query": "nonexistenttokenxyz", "k": 5 } }),
+    };
+    let single_search_req = KitSearchRequest {
+        table: "docs".into(),
+        must: vec![],
+        retrievers: vec![json!({
+            "name": "body_bm25",
+            "weight": 1.0,
+            "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+        })],
+        fusion: json!({ "reciprocal_rank": { "constant": 60 } }),
+        rerank: None,
+        limit: 5,
+        projection: None,
+        deadline_ms: None,
+        max_work: None,
+        explain: true,
+        cursor: None,
+    };
+    let hybrid_search_req = KitSearchRequest {
+        table: "docs".into(),
+        must: vec![],
+        retrievers: vec![
+            json!({
+                "name": "title_bm25",
+                "weight": 1.0,
+                "bm25": { "column_id": 2, "query": "portfolio", "k": 5 }
+            }),
+            json!({
+                "name": "body_bm25",
+                "weight": 1.0,
+                "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+            }),
+        ],
+        fusion: json!({ "reciprocal_rank": { "constant": 60 } }),
+        rerank: None,
+        limit: 5,
+        projection: None,
+        deadline_ms: None,
+        max_work: None,
+        explain: false,
+        cursor: None,
+    };
+    let empty_search_req = KitSearchRequest {
+        table: "docs".into(),
+        must: vec![],
+        retrievers: vec![json!({
+            "name": "body_bm25",
+            "weight": 1.0,
+            "bm25": { "column_id": 3, "query": "nonexistenttokenxyz", "k": 5 }
+        })],
+        fusion: json!({ "reciprocal_rank": { "constant": 60 } }),
+        rerank: None,
+        limit: 5,
+        projection: None,
+        deadline_ms: None,
+        max_work: None,
+        explain: false,
+        cursor: None,
+    };
+
+    // 1. AsyncMongrelClient decodes /kit/schema, /kit/retrieve, and /kit/search across both tablets!
+    let async_client = AsyncMongrelClient::builder(base_url.clone())
+        .bearer_token("cluster-token")
+        .build()
+        .unwrap();
+    let schema_desc = async_client.kit_schema("docs").await.unwrap();
+    assert!(schema_desc.indexes.iter().any(|i| i.kind == "bm25"));
+
+    let ret_resp = async_client.kit_retrieve(&retrieve_req).await.unwrap();
+    assert_eq!(ret_resp.hits.len(), 2, "must gather hits from both tablets");
+    // Tablet 2's row 3 has higher BM25 score than Tablet 1's row 1.
+    assert_eq!(ret_resp.hits[0].row_id, "3");
+    assert_eq!(ret_resp.hits[0].rank, 1);
+    assert_eq!(ret_resp.hits[1].row_id, "1");
+    assert_eq!(ret_resp.hits[1].rank, 2);
+    assert!(ret_resp.hits[0].score.value > ret_resp.hits[1].score.value);
+
+    let empty_ret = async_client
+        .kit_retrieve(&empty_retrieve_req)
+        .await
+        .unwrap();
+    assert!(empty_ret.hits.is_empty());
+
+    let single_resp = async_client.kit_search(&single_search_req).await.unwrap();
+    assert_eq!(single_resp.hits.len(), 2);
+    assert_eq!(single_resp.hits[0].row_id, "3");
+    assert_eq!(single_resp.hits[1].row_id, "1");
+    assert!(single_resp.trace.is_some());
+    assert!(single_resp.next_cursor.is_none());
+
+    let hybrid_resp = async_client.kit_search(&hybrid_search_req).await.unwrap();
+    assert_eq!(hybrid_resp.hits.len(), 2);
+    assert_eq!(hybrid_resp.hits[0].row_id, "3");
+    assert_eq!(hybrid_resp.hits[1].row_id, "1");
+    assert!(hybrid_resp.hits[0].final_score.unwrap() > hybrid_resp.hits[1].final_score.unwrap());
+
+    let empty_search = async_client.kit_search(&empty_search_req).await.unwrap();
+    assert!(empty_search.hits.is_empty());
+
+    // 2. Blocking MongrelClient decodes every cluster response identically!
+    let blocking_url = base_url.clone();
+    tokio::task::spawn_blocking(move || {
+        let client = MongrelClient::builder(blocking_url)
+            .bearer_token("cluster-token")
+            .build()
+            .unwrap();
+        let s = client.kit_schema("docs").unwrap();
+        assert!(s.indexes.iter().any(|i| i.kind == "bm25"));
+        let r = client.kit_retrieve(&retrieve_req).unwrap();
+        assert_eq!(r.hits.len(), 2);
+        assert_eq!(r.hits[0].row_id, "3");
+        let e_r = client.kit_retrieve(&empty_retrieve_req).unwrap();
+        assert!(e_r.hits.is_empty());
+        let sr = client.kit_search(&single_search_req).unwrap();
+        assert_eq!(sr.hits.len(), 2);
+        assert_eq!(sr.hits[0].row_id, "3");
+        assert!(sr.trace.is_some());
+        let hr = client.kit_search(&hybrid_search_req).unwrap();
+        assert_eq!(hr.hits.len(), 2);
+        assert_eq!(hr.hits[0].row_id, "3");
+        let e_s = client.kit_search(&empty_search_req).unwrap();
+        assert!(e_s.hits.is_empty());
+    })
+    .await
+    .unwrap();
+
+    server_task.abort();
     control.shutdown().await;
 }

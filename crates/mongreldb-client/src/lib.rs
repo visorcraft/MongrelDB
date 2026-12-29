@@ -3063,6 +3063,12 @@ pub struct KitRetrieveRequest {
 #[serde(deny_unknown_fields)]
 pub struct KitRetrieveResponse {
     pub hits: Vec<KitRetrieverHit>,
+    #[serde(default)]
+    pub storage_mode: Option<String>,
+    #[serde(default)]
+    pub tablet_id: Option<String>,
+    #[serde(default)]
+    pub tablet_ids: Option<Vec<String>>,
 }
 
 /// Text → embed → ANN retrieve (`POST /kit/retrieve_text`, 0.64+).
@@ -3203,6 +3209,20 @@ pub struct KitSearchResponse {
     pub trace: Option<serde_json::Value>,
     #[serde(default)]
     pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub storage_mode: Option<String>,
+    #[serde(default)]
+    pub tablet_id: Option<String>,
+    #[serde(default)]
+    pub tablet_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub fusion: Option<String>,
+    #[serde(default)]
+    pub production_path: Option<String>,
+    #[serde(default)]
+    pub execution_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3218,6 +3238,14 @@ pub struct KitSearchHit {
     pub final_score: Option<f64>,
     #[serde(default)]
     pub final_rank: Option<usize>,
+    #[serde(default)]
+    pub row: Option<serde_json::Map<String, serde_json::Value>>,
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub raw_score: Option<f64>,
+    #[serde(default)]
+    pub tablet_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]

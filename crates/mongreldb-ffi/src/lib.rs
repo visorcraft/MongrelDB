@@ -134,7 +134,9 @@ pub use table::{
 
 // Hybrid search request.
 pub use search::{
-    mongreldb_search_request_begin, mongreldb_search_request_free, mongreldb_table_search,
+    mongreldb_retriever_v2, mongreldb_retriever_v2_array, mongreldb_search_request_begin,
+    mongreldb_search_request_free, mongreldb_search_request_v2, mongreldb_table_search,
+    mongreldb_table_search_v2,
 };
 
 // Transaction (staging buffer).

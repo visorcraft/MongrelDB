@@ -7318,6 +7318,40 @@ impl Database {
         .map(|(hits, schema)| (hits, schema.expect("schema requested")))
     }
 
+    /// Run a principal-aware single-retriever query with column-grant and RLS
+    /// candidate authorization at one consistent snapshot.
+    pub fn retrieve_for_principal_with_context(
+        &self,
+        table_name: &str,
+        retriever: &crate::query::Retriever,
+        principal: Option<&crate::auth::Principal>,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Vec<crate::query::RetrieverHit>> {
+        let column_id = retriever.column_id();
+        let catalog_bound = principal.is_some_and(|principal| principal.user_id != 0);
+        self.authorized_search_attempt(
+            table_name,
+            principal,
+            catalog_bound,
+            Some(&ReadAuthorization {
+                operation: crate::auth::ColumnOperation::Select,
+                columns: vec![column_id],
+                permissions: Vec::new(),
+            }),
+            context,
+            None,
+            |table, snapshot, authorization, _, _, _| {
+                table.retrieve_at_authorized_on_generation(
+                    retriever,
+                    snapshot,
+                    authorization,
+                    context,
+                )
+            },
+        )
+        .map(|(hits, _)| hits)
+    }
+
     /// Run a hybrid scored search as an explicitly validated principal.
     ///
     /// Protocol adapters use this after validating their session-bound
