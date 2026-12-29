@@ -951,13 +951,14 @@ impl Schema {
                                     | IndexKind::Sparse
                                     | IndexKind::MinHash
                                     | IndexKind::FmIndex
+                                    | IndexKind::Bm25
                             )
                     })
                     .count()
                     > 1
                 {
                     return Err(MongrelError::Schema(format!(
-                        "column '{}' may have only one ANN, Sparse, MinHash, or FM representation index",
+                        "column '{}' may have only one ANN, Sparse, MinHash, FM, or BM25 representation index",
                         column.name
                     )));
                 }
@@ -1766,6 +1767,33 @@ mod tests {
             },
         };
         assert!(invalid.validate_options().is_err());
+    }
+
+    #[test]
+    fn duplicate_bm25_indexes_on_one_column_are_rejected() {
+        let schema = Schema {
+            schema_id: 1,
+            columns: vec![col(0, "body", TypeId::Bytes, ColumnFlags::empty())],
+            indexes: vec![
+                IndexDef {
+                    name: "body_bm25_a".into(),
+                    column_id: 0,
+                    kind: IndexKind::Bm25,
+                    predicate: None,
+                    options: IndexOptions::default(),
+                },
+                IndexDef {
+                    name: "body_bm25_b".into(),
+                    column_id: 0,
+                    kind: IndexKind::Bm25,
+                    predicate: None,
+                    options: IndexOptions::default(),
+                },
+            ],
+            ..Default::default()
+        };
+        let err = schema.validate_ai().expect_err("duplicate BM25");
+        assert!(err.to_string().contains("BM25"), "unexpected error: {err}");
     }
 
     #[test]

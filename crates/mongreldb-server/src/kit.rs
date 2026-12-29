@@ -2221,6 +2221,11 @@ pub enum JsonRetriever {
         members: Vec<Jval>,
         k: usize,
     },
+    Bm25 {
+        column_id: u16,
+        query: String,
+        k: usize,
+    },
 }
 
 impl JsonRetriever {
@@ -2228,7 +2233,8 @@ impl JsonRetriever {
         match self {
             Self::Ann { column_id, .. }
             | Self::Sparse { column_id, .. }
-            | Self::MinHash { column_id, .. } => *column_id,
+            | Self::MinHash { column_id, .. }
+            | Self::Bm25 { column_id, .. } => *column_id,
         }
     }
 
@@ -2259,6 +2265,15 @@ impl JsonRetriever {
             } => Retriever::MinHash {
                 column_id: *column_id,
                 members: members.iter().map(set_member).collect::<Result<_, _>>()?,
+                k: *k,
+            },
+            Self::Bm25 {
+                column_id,
+                query,
+                k,
+            } => Retriever::Bm25 {
+                column_id: *column_id,
+                query: query.clone(),
                 k: *k,
             },
         })
@@ -4089,6 +4104,30 @@ mod tests {
             serde_json::json!({"learned_sparse":{"column_id":1,"query":"red","k":1}})
         )
         .is_err());
+        let bm25 = serde_json::from_value::<JsonRetriever>(
+            serde_json::json!({"bm25":{"column_id":2,"query":"portfolio loss","k":3}}),
+        )
+        .expect("BM25 retriever");
+        assert_eq!(bm25.column_id(), 2);
+        match bm25.to_core().expect("core BM25") {
+            Retriever::Bm25 {
+                column_id,
+                query,
+                k,
+            } => {
+                assert_eq!(column_id, 2);
+                assert_eq!(query, "portfolio loss");
+                assert_eq!(k, 3);
+            }
+            other => panic!("expected BM25 retriever, got {other:?}"),
+        }
+        assert!(
+            serde_json::from_value::<KitNamedRetriever>(serde_json::json!({
+                "name": "text",
+                "bm25": {"column_id": 2, "query": "earnings", "k": 2}
+            }))
+            .is_ok()
+        );
     }
 
     #[test]
