@@ -580,6 +580,10 @@ pub(crate) struct SparseCandidates {
 }
 
 impl SparseCandidates {
+    pub(crate) fn into_scores(self) -> Vec<(RowId, f64)> {
+        self.scored
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.scored.len()
     }

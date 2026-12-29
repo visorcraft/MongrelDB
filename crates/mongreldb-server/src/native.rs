@@ -1252,6 +1252,11 @@ impl native::catalog_service_server::CatalogService for NativeRuntime {
                 .map_err(|error| {
                     Status::invalid_argument(format!("invalid schema_json: {error}"))
                 })?;
+            if schema.has_managed_sparse() {
+                return Err(Status::invalid_argument(
+                    "managed sparse columns require local Rust schema creation",
+                ));
+            }
             if schema.schema_id != request.schema_id {
                 return Err(Status::invalid_argument(
                     "schema_json schema_id does not match request schema_id",

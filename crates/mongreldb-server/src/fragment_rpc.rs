@@ -70,6 +70,11 @@ impl AiTabletExecutor for DatabaseAiTabletExecutor {
         request: &mongreldb_query::AiTabletQuery,
         control: mongreldb_core::ExecutionControl,
     ) -> Result<Vec<mongreldb_query::AiTabletHit>, AiRetrievalError> {
+        if request.search.requires_local_search() {
+            return Err(AiRetrievalError::Protocol(
+                "tablet search does not support local hybrid modes".into(),
+            ));
+        }
         let database = self.databases.database(request.tablet_id).ok_or_else(|| {
             AiRetrievalError::Transport(format!(
                 "this node does not host tablet {}",

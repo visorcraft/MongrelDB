@@ -218,6 +218,8 @@ pub struct QueryTrace {
     /// Concrete backend executing the ANN candidate search.
     pub ann_backend: Option<&'static str>,
     pub ann_candidate_nanos: u64,
+    /// Time inside sparse encoding and reranking callbacks.
+    pub provider_nanos: u64,
     pub ann_candidate_cap_hit: bool,
     pub sparse_candidate_nanos: u64,
     pub minhash_candidate_nanos: u64,

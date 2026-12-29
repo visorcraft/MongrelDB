@@ -152,6 +152,11 @@ pub fn cluster_import_prepare(source: impl AsRef<Path>, database: &str) -> Resul
         let handle = db.table(&name)?;
         let (schema, rows) = {
             let table = handle.lock();
+            if table.schema().has_managed_sparse() {
+                return Err(MongrelError::InvalidArgument(
+                    "cluster import does not support managed sparse columns".into(),
+                ));
+            }
             (table.schema().clone(), table.visible_rows(snapshot)?)
         };
         tables.push(ImportTablePlan {

@@ -878,6 +878,7 @@ pub fn apply(catalog: &Catalog, command: &CatalogCommand) -> Result<CatalogDelta
             let mut schema = schema.clone();
             schema.columns.retain(|existing| existing.id != dropped_id);
             schema.indexes.retain(|index| index.column_id != dropped_id);
+            schema.validate_ai()?;
             Ok(CatalogDelta::SchemaReplaced {
                 table_id: entry.table_id,
                 schema,
@@ -917,6 +918,7 @@ pub fn apply(catalog: &Catalog, command: &CatalogCommand) -> Result<CatalogDelta
             }
             let mut schema = schema.clone();
             schema.indexes.retain(|index| index.name != *name);
+            schema.validate_ai()?;
             bump_schema_sequence(&mut schema)?;
             Ok(CatalogDelta::SchemaReplaced {
                 table_id: entry.table_id,

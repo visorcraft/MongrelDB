@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Local Rust search supports weighted population z-scores, managed learned
+  sparse retrieval, cross-encoder reranking and BM25 adjacent-pair scoring.
+  The new modes use one authorized snapshot and reject masked scoring inputs.
+  See [Embeddings and retrieval](docs/22-embeddings-and-retrieval.md).
+- Large decoded text pages can now use the full bounded decoded cache.
+  Repeated projections and reranking reuse the same pages until eviction.
+
 - SQL `AS OF EPOCH` evaluates current row policies against historical values,
   applies column masks, and filters authorized candidates before ANN top-k.
   Unsupported ranked prefilters return a planning error.

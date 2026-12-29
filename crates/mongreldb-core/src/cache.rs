@@ -527,6 +527,9 @@ impl DecodedPageCache {
     /// cold entries (CLOCK) when over capacity.
     pub fn insert(&mut self, key: [u8; 32], col: std::sync::Arc<crate::columnar::NativeColumn>) {
         let size = col.approx_bytes();
+        if size > self.capacity_bytes {
+            return;
+        }
         let was_new = !self.map.contains_key(&key);
         if let Some(old) = self.map.insert(key, col) {
             self.used_bytes = self.used_bytes.saturating_sub(old.approx_bytes());

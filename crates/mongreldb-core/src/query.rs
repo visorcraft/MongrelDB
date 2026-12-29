@@ -241,6 +241,11 @@ pub enum Retriever {
         query: String,
         k: usize,
     },
+    LearnedSparse {
+        column_id: u16,
+        query: String,
+        k: usize,
+    },
 }
 
 impl Retriever {
@@ -249,6 +254,7 @@ impl Retriever {
             Self::Ann { column_id, .. }
             | Self::Sparse { column_id, .. }
             | Self::MinHash { column_id, .. }
+            | Self::LearnedSparse { column_id, .. }
             | Self::Bm25 { column_id, .. } => *column_id,
         }
     }
@@ -401,6 +407,32 @@ pub enum Rerank {
         candidate_limit: usize,
         weight: f64,
     },
+    CrossEncoder {
+        text_column: u16,
+        query: String,
+        provider: crate::EmbeddingProviderRef,
+        candidate_limit: usize,
+        weight: f64,
+    },
+    AdjacentPairs {
+        candidate_limit: usize,
+        weight: f64,
+    },
+}
+
+impl SearchRequest {
+    /// These modes require local authorization and a single pinned generation.
+    pub fn requires_local_search(&self) -> bool {
+        matches!(self.fusion, Fusion::WeightedZScore)
+            || matches!(
+                self.rerank,
+                Some(Rerank::CrossEncoder { .. } | Rerank::AdjacentPairs { .. })
+            )
+            || self
+                .retrievers
+                .iter()
+                .any(|leg| matches!(leg.retriever, Retriever::LearnedSparse { .. }))
+    }
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -413,6 +445,7 @@ pub struct NamedRetriever {
 #[derive(Debug, Clone, Copy, serde::Serialize, serde::Deserialize)]
 pub enum Fusion {
     ReciprocalRank { constant: u32 },
+    WeightedZScore,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -890,8 +923,17 @@ fn cursor_retriever(retriever: &Retriever) -> Vec<u8> {
             column_id,
             query,
             k,
+        }
+        | Retriever::LearnedSparse {
+            column_id,
+            query,
+            k,
         } => {
-            out.push(3);
+            out.push(if matches!(retriever, Retriever::Bm25 { .. }) {
+                3
+            } else {
+                4
+            });
             cursor_u16(&mut out, *column_id);
             cursor_u64(&mut out, *k as u64);
             cursor_bytes(&mut out, query.as_bytes());
@@ -944,12 +986,38 @@ pub fn canonical_search_cursor_hash(table: &str, request: &SearchRequest) -> [u8
         cursor_bytes(&mut out, &retriever);
     }
     match request.fusion {
+        Fusion::WeightedZScore => out.push(1),
         Fusion::ReciprocalRank { constant } => {
             out.push(0);
             cursor_u32(&mut out, constant);
         }
     }
     match &request.rerank {
+        Some(Rerank::CrossEncoder {
+            text_column,
+            query,
+            provider,
+            candidate_limit,
+            weight,
+        }) => {
+            out.push(2);
+            cursor_u16(&mut out, *text_column);
+            cursor_bytes(&mut out, query.as_bytes());
+            cursor_bytes(
+                &mut out,
+                &bincode::serialize(provider).expect("serializable model identity"),
+            );
+            cursor_u64(&mut out, *candidate_limit as u64);
+            cursor_u64(&mut out, weight.to_bits());
+        }
+        Some(Rerank::AdjacentPairs {
+            candidate_limit,
+            weight,
+        }) => {
+            out.push(3);
+            cursor_u64(&mut out, *candidate_limit as u64);
+            cursor_u64(&mut out, weight.to_bits());
+        }
         Some(Rerank::ExactVector {
             embedding_column,
             query,

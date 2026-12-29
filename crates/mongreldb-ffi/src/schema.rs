@@ -586,6 +586,12 @@ impl SchemaBuilder {
                 format!("embedding source column {column_id} is not an embedding"),
             ));
         }
+        if matches!(source, EmbeddingSource::GeneratedSparse { .. }) {
+            return Err(set_error_msg(
+                ErrorCode::InvalidArgument,
+                "managed sparse columns require local Rust schema creation",
+            ));
+        }
         column.embedding_source = Some(source);
         Ok(())
     }

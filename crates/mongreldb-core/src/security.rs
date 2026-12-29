@@ -136,6 +136,23 @@ impl SecurityCatalog {
         has_permissive && permissive_allowed && restrictive_allowed
     }
 
+    pub(crate) fn masked_input(
+        &self,
+        table: &str,
+        columns: &[u16],
+        principal: Option<&Principal>,
+    ) -> bool {
+        self.masks.iter().any(|mask| {
+            mask.table == table
+                && columns.contains(&mask.column)
+                && !principal.is_some_and(|p| {
+                    p.is_admin
+                        || (!mask.exempt_subjects.is_empty()
+                            && subject_matches(&mask.exempt_subjects, p))
+                })
+        })
+    }
+
     pub fn apply_masks(&self, table: &str, row: &mut Row, principal: &Principal) {
         if principal.is_admin {
             return;

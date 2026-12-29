@@ -4107,18 +4107,14 @@ impl Database {
             },
         ));
         memory_governor.register_reclaimable(&page_cache);
-        let decoded_cache = Arc::new(crate::cache::Sharded::new(
-            crate::cache::CACHE_SHARDS,
-            || {
-                crate::cache::DecodedPageCache::new(
-                    crate::engine::DECODED_CACHE_CAPACITY / crate::cache::CACHE_SHARDS as u64,
-                )
+        // A single decoded Bytes page can exceed 32 MiB including offsets.
+        let decoded_cache = Arc::new(crate::cache::Sharded::new(1, || {
+            crate::cache::DecodedPageCache::new(crate::engine::DECODED_CACHE_CAPACITY)
                 .with_governor(
                     memory_governor.clone(),
                     crate::memory::MemoryClass::DecodedCache,
                 )
-            },
-        ));
+        }));
         memory_governor.register_reclaimable(&decoded_cache);
         // One shard fits a full embedding page. Decoded plaintext must never spill.
         let embedding_pages = Arc::new(crate::cache::Sharded::new(1, || {
@@ -4465,10 +4461,23 @@ impl Database {
             .map_err(embedding_error)
     }
 
+    fn check_retrieval_security(&self, version: u64) -> Result<()> {
+        if self.security_coordinator.version.load(Ordering::Acquire) != version
+            || self.security_version() != version
+        {
+            return Err(MongrelError::Conflict(
+                "security policy changed during retrieval".into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn materialize_generated_embeddings(
         &self,
         staging: &mut [(u64, crate::txn::Staged)],
         snapshot: Snapshot,
+        principal: Option<&crate::Principal>,
+        security_version: u64,
         control: Option<&crate::ExecutionControl>,
     ) -> Result<()> {
         let schemas = {
@@ -4584,6 +4593,101 @@ impl Database {
             if let Some(changed_columns) = update_changed_columns {
                 changed_columns.sort_unstable();
                 changed_columns.dedup();
+            }
+        }
+        let providers = crate::embedding::RetrievalProviders {
+            registry: &self.embedding_providers,
+            governor: &self.memory_governor,
+            control,
+            check_security: &|| self.check_retrieval_security(security_version),
+        };
+        for (table_id, schema) in schemas.iter().filter(|(_, s)| s.has_managed_sparse()) {
+            for target in &schema.columns {
+                let Some(source @ crate::EmbeddingSource::GeneratedSparse { source_column, .. }) =
+                    target.embedding_source.as_ref()
+                else {
+                    continue;
+                };
+                // Sixteen maximum-size inputs fit the per-call byte budget.
+                for chunk in staging.chunks_mut(
+                    crate::embedding::DEFAULT_MAX_EMBEDDING_INPUT_BYTES
+                        / crate::embedding::DEFAULT_MAX_EMBEDDING_TEXT_BYTES,
+                ) {
+                    let mut rows = Vec::new();
+                    for (id, staged) in chunk {
+                        if id != table_id {
+                            continue;
+                        }
+                        let cells = match staged {
+                            crate::txn::Staged::Put(cells) => cells,
+                            crate::txn::Staged::Update {
+                                new_row,
+                                changed_columns,
+                                ..
+                            } => {
+                                if changed_columns.contains(&target.id) {
+                                    return Err(MongrelError::EmbeddingIdentity(
+                                        crate::EmbeddingError::GeneratedVectorRejected {
+                                            column: target.name.clone(),
+                                        },
+                                    ));
+                                }
+                                if !changed_columns.contains(source_column) {
+                                    continue;
+                                }
+                                changed_columns.push(target.id);
+                                changed_columns.sort_unstable();
+                                new_row
+                            }
+                            _ => continue,
+                        };
+                        rows.push(cells);
+                    }
+                    if rows.is_empty() {
+                        continue;
+                    }
+                    {
+                        let catalog = self.catalog.read();
+                        let table = catalog
+                            .tables
+                            .iter()
+                            .find(|entry| entry.table_id == *table_id)
+                            .ok_or_else(|| MongrelError::Conflict("sparse table changed".into()))?;
+                        if catalog.security.masked_input(
+                            &table.name,
+                            &[*source_column, target.id],
+                            principal,
+                        ) {
+                            return Err(MongrelError::InvalidArgument(
+                                "masked sparse generation input".into(),
+                            ));
+                        }
+                    }
+                    let texts = rows
+                        .iter()
+                        .map(
+                            |cells| match cells.iter().find(|(id, _)| id == source_column) {
+                                Some((_, Value::Bytes(bytes))) => std::str::from_utf8(bytes)
+                                    .map_err(|_| {
+                                        MongrelError::InvalidArgument(
+                                            "sparse source must be UTF-8".into(),
+                                        )
+                                    }),
+                                _ => Err(MongrelError::InvalidArgument(
+                                    "missing sparse source text".into(),
+                                )),
+                            },
+                        )
+                        .collect::<Result<Vec<_>>>()?;
+                    let vectors = providers.sparse(source, crate::SparseRole::Document, &texts)?;
+                    for (cells, vector) in rows.into_iter().zip(vectors) {
+                        cells.retain(|(column, _)| *column != target.id);
+                        cells.push((
+                            target.id,
+                            Value::Bytes(crate::query::encode_sparse_vector(&vector)?),
+                        ));
+                    }
+                }
             }
         }
         self.validate_staged_generated_embedding_identities(staging)?;
@@ -5235,6 +5339,11 @@ impl Database {
                             ))
                         })?;
                     let schema = handle.lock().schema().clone();
+                    if schema.has_managed_sparse() {
+                        return Err(MongrelError::InvalidArgument(
+                            "distributed writes do not support managed sparse columns".into(),
+                        ));
+                    }
                     for row in &rows {
                         validate_recovered_row(&schema, row).map_err(|error| {
                             MongrelError::InvalidArgument(format!(
@@ -5305,6 +5414,16 @@ impl Database {
         for write in writes {
             let op = match write {
                 StagedTxnWrite::Put { table_id, rows } => {
+                    if self
+                        .table_by_id(table_id)?
+                        .lock()
+                        .schema()
+                        .has_managed_sparse()
+                    {
+                        return Err(MongrelError::InvalidArgument(
+                            "distributed writes do not support managed sparse columns".into(),
+                        ));
+                    }
                     // `Row::commit_ts` is `#[serde(skip)]` (0.63.1 WAL bincode
                     // layout), so the shared decision HLC cannot ride the Put
                     // payload. It travels in the trailing `Op::CommitTimestamp`
@@ -6623,6 +6742,40 @@ impl Database {
             Option<&crate::auth::Principal>,
         ) -> Result<T>,
     {
+        self.authorized_search_attempt(
+            table_name,
+            principal,
+            catalog_bound,
+            authorization,
+            context,
+            snapshot_override,
+            |table, snapshot, authorization, principal, _, _| {
+                read(table, snapshot, authorization, principal)
+            },
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn authorized_search_attempt<T, F>(
+        &self,
+        table_name: &str,
+        principal: Option<&crate::auth::Principal>,
+        catalog_bound: bool,
+        authorization: Option<&ReadAuthorization>,
+        context: Option<&crate::query::AiExecutionContext>,
+        snapshot_override: Option<Snapshot>,
+        mut read: F,
+    ) -> Result<(T, AuthorizedReadStamp)>
+    where
+        F: FnMut(
+            &Table,
+            Snapshot,
+            Option<&crate::security::CandidateAuthorization<'_>>,
+            Option<&crate::auth::Principal>,
+            &crate::SecurityCatalog,
+            u64,
+        ) -> Result<T>,
+    {
         if principal.is_none() && self.principal.read().is_some() {
             self.refresh_principal()?;
         }
@@ -6680,6 +6833,8 @@ impl Database {
                     snapshot,
                     candidate_authorization.as_ref(),
                     effective_principal.as_ref(),
+                    &security,
+                    security_version,
                 )?;
                 (result, stamp)
             };
@@ -7181,6 +7336,26 @@ impl Database {
         .map(|(hits, _)| hits)
     }
 
+    /// Run a principal-aware search at a retained snapshot, with the same work and security checks.
+    pub fn search_for_principal_at_snapshot_with_context(
+        &self,
+        table_name: &str,
+        request: &crate::query::SearchRequest,
+        principal: Option<&crate::auth::Principal>,
+        context: Option<&crate::query::AiExecutionContext>,
+        snapshot: Snapshot,
+    ) -> Result<Vec<crate::query::SearchHit>> {
+        self.search_for_principal_with_context_inner(
+            table_name,
+            request,
+            principal,
+            context,
+            false,
+            Some(snapshot),
+        )
+        .map(|(hits, _)| hits)
+    }
+
     fn search_for_principal_with_context_inner(
         &self,
         table_name: &str,
@@ -7200,30 +7375,80 @@ impl Database {
         {
             columns.push(*embedding_column);
         }
+        if let Some(crate::query::Rerank::CrossEncoder { text_column, .. }) = &request.rerank {
+            columns.push(*text_column);
+        }
+        let local = request.requires_local_search();
+        let fallback = (local && context.is_none())
+            .then(|| crate::query::AiExecutionContext::new(None, usize::MAX));
+        let context = context.or(fallback.as_ref());
+        let inputs = local.then(|| columns.clone());
         if let Some(proj) = &request.projection {
             columns.extend(proj);
         }
         columns.sort_unstable();
         columns.dedup();
         let catalog_bound = principal.is_some_and(|principal| principal.user_id != 0);
-        self.with_authorized_scored_read_context_at(
+        self.authorized_search_attempt(
             table_name,
             principal,
             catalog_bound,
             Some(&ReadAuthorization {
                 operation: crate::auth::ColumnOperation::Select,
-                columns: columns.clone(),
+                columns,
                 permissions: Vec::new(),
             }),
             context,
             snapshot_override,
-            |table, snapshot, authorization, principal| {
-                let mut hits = table.search_at_with_candidate_authorization_on_generation(
+            |table, snapshot, authorization, principal, security, version| {
+                if let Some(inputs) = &inputs {
+                    let mut scoring = inputs.clone();
+                    for column in &table.schema().columns {
+                        if !inputs.contains(&column.id) {
+                            continue;
+                        }
+                        match &column.embedding_source {
+                            Some(crate::EmbeddingSource::GeneratedSparse {
+                                source_column, ..
+                            }) => scoring.push(*source_column),
+                            Some(crate::EmbeddingSource::GeneratedColumnSpec { spec }) => {
+                                scoring.extend(&spec.source_columns)
+                            }
+                            _ => {}
+                        }
+                    }
+                    self.require_columns_for(
+                        table_name,
+                        crate::auth::ColumnOperation::Select,
+                        &scoring,
+                        principal,
+                    )?;
+                    if security.masked_input(table_name, &scoring, principal) {
+                        return Err(MongrelError::InvalidArgument("masked scoring input".into()));
+                    }
+                    self.check_retrieval_security(version)?;
+                }
+                let check_security = || self.check_retrieval_security(version);
+                let providers = local.then(|| crate::embedding::RetrievalProviders {
+                    registry: &self.embedding_providers,
+                    governor: &self.memory_governor,
+                    control: context
+                        .expect("hybrid execution context")
+                        .execution_control(),
+                    check_security: &check_security,
+                });
+                let mut hits = table.search_at_with_filters_and_context_inner(
                     request,
                     snapshot,
+                    None,
                     authorization,
                     context,
+                    None,
+                    providers.as_ref(),
                 )?;
+                if local {
+                    self.check_retrieval_security(version)?;
+                }
                 let allowed_columns = self.select_column_ids_for(table_name, principal)?;
                 if allowed_columns.len() < table.schema().columns.len() {
                     for hit in &mut hits {
@@ -7236,6 +7461,7 @@ impl Database {
                 Ok((hits, schema))
             },
         )
+        .map(|(result, _)| result)
     }
 
     /// Embed `text` with the active semantic identity for `embedding_column` and
@@ -12106,6 +12332,7 @@ impl Database {
         staging: &mut Vec<(u64, crate::txn::Staged)>,
         read_epoch: Epoch,
         principal: Option<&crate::auth::Principal>,
+        security_version: u64,
         control: Option<&crate::ExecutionControl>,
     ) -> Result<()> {
         use crate::constraint::{encode_composite_key, validate_checks, FkAction};
@@ -12128,7 +12355,13 @@ impl Database {
             });
             if !any_constraints {
                 drop(catalog);
-                self.materialize_generated_embeddings(staging, snapshot, control)?;
+                self.materialize_generated_embeddings(
+                    staging,
+                    snapshot,
+                    principal,
+                    security_version,
+                    control,
+                )?;
                 return Ok(());
             }
             let live: Vec<(u64, String, crate::schema::Schema)> = catalog
@@ -12445,7 +12678,13 @@ impl Database {
         // materialize vectors before Phase B validates the committed cells.
         self.validate_write_permissions(staging, principal, control)?;
         self.validate_security_writes(staging, read_epoch, principal, control)?;
-        self.materialize_generated_embeddings(staging, snapshot, control)?;
+        self.materialize_generated_embeddings(
+            staging,
+            snapshot,
+            principal,
+            security_version,
+            control,
+        )?;
 
         // Rows staged for deletion in THIS transaction (now including cascaded
         // deletes). Used to exclude the old version of an updated row from
@@ -13160,6 +13399,7 @@ impl Database {
             &mut staging,
             read_epoch,
             security_principal.as_ref(),
+            observed_security_version,
             control,
         )?;
         let mut normalized = Vec::with_capacity(staging.len() * 2);
@@ -21518,6 +21758,28 @@ mod core_resource_tests {
         );
         // Driving an eviction through the governor is safe at any level.
         let _ = db.memory_governor().evict_reclaimable(1024 * 1024);
+    }
+
+    #[test]
+    fn decoded_cache_keeps_large_text_pages_until_reclaimed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        let key = [7; 32];
+        let page = Arc::new(crate::columnar::NativeColumn::Bytes {
+            offsets: vec![0, 5 << 20],
+            values: vec![0; 5 << 20],
+            validity: vec![],
+        });
+        db.decoded_cache.lock(&key).insert(key, Arc::clone(&page));
+        assert!(db.decoded_cache.lock(&key).try_get(&key).is_some());
+        assert_eq!(
+            db.memory_governor()
+                .stats()
+                .usage_for(crate::memory::MemoryClass::DecodedCache),
+            page.approx_bytes()
+        );
+        db.memory_governor().evict_reclaimable(64 << 20);
+        assert!(db.decoded_cache.lock(&key).try_get(&key).is_none());
     }
 
     #[test]

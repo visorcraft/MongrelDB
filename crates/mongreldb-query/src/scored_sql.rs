@@ -108,6 +108,7 @@ impl ScoredRuntime {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HybridSpec {
     #[serde(default)]
     must: Vec<HybridCondition>,
@@ -122,6 +123,7 @@ fn default_rrf_constant() -> u32 {
 }
 
 #[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
 struct HybridNamedRetriever {
     name: String,
     #[serde(default = "default_weight")]
@@ -145,7 +147,7 @@ impl HybridNamedRetriever {
 }
 
 #[derive(serde::Deserialize)]
-#[serde(rename_all = "snake_case")]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
 enum HybridRetriever {
     Ann {
         column: String,
@@ -1691,6 +1693,26 @@ mod tests {
         AnnOptions, ColumnDef, ColumnFlags, IndexDef, IndexOptions, Schema,
     };
     use mongreldb_core::TypeId;
+
+    #[test]
+    fn sql_hybrid_rejects_unsupported_modes() {
+        let valid = serde_json::json!({"retrievers":[{"name":"a","bm25":{"column":"text","query":"words","k":1}}],"limit":1});
+        assert!(serde_json::from_value::<HybridSpec>(valid.clone()).is_ok());
+        let mut mixed = valid.clone();
+        mixed["retrievers"][0]["learned_sparse"] =
+            serde_json::json!({"column":"terms","query":"words","k":1});
+        assert!(serde_json::from_value::<HybridSpec>(mixed).is_err());
+        for (field, tag) in [
+            ("fusion", "weighted_z_score"),
+            ("rerank", "cross_encoder"),
+            ("rerank", "adjacent_pairs"),
+        ] {
+            let mut invalid = valid.clone();
+            invalid[field] = tag.into();
+            assert!(serde_json::from_value::<HybridSpec>(invalid).is_err());
+        }
+        assert!(serde_json::from_value::<HybridSpec>(serde_json::json!({"retrievers":[{"name":"s","learned_sparse":{"column":"terms","query":"words","k":1}}],"limit":1})).is_err());
+    }
 
     fn schema_with_ann(quantization: AnnQuantization) -> Schema {
         Schema {

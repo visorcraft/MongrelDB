@@ -125,8 +125,9 @@ pub use embedding::{
     EmbeddingLimits, EmbeddingModelMeta, EmbeddingNormalization, EmbeddingProvider,
     EmbeddingProviderRef, EmbeddingProviderRegistry, EmbeddingRequest, EmbeddingResponse,
     EmbeddingSource, FixedVectorProvider, GeneratedEmbeddingMetadata, GeneratedEmbeddingSpec,
-    GeneratedEmbeddingValue, ProviderExecutionMode, ProviderHealth, ProviderStatus,
-    TextRetrieveProvenance, TextRetrieveResult, TextSearchOptions,
+    GeneratedEmbeddingValue, ProviderExecutionMode, ProviderHealth, ProviderStatus, RerankProvider,
+    SparseEmbeddingProvider, SparseRole, TextRetrieveProvenance, TextRetrieveResult,
+    TextSearchOptions,
 };
 pub use embedding_jobs::{
     check_provider_readiness, embedding_status_is_ann_eligible, EmbeddingGenerationSlot,

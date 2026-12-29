@@ -1643,6 +1643,14 @@ pub async fn kit_create_table(
         if c.encrypted_indexable {
             flags = flags.with(ColumnFlags::ENCRYPTED_INDEXABLE);
         }
+        if matches!(
+            c.embedding_source,
+            Some(EmbeddingSource::GeneratedSparse { .. })
+        ) {
+            return kit_bad_request(
+                "managed sparse columns require local Rust schema creation".into(),
+            );
+        }
         columns.push(ColumnDef {
             id: c.id,
             name: c.name.clone(),
@@ -2525,6 +2533,7 @@ pub async fn kit_ann_rerank(
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KitSearchRequest {
     pub table: String,
     #[serde(default)]
@@ -2615,6 +2624,7 @@ pub enum KitRerank {
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KitNamedRetriever {
     pub name: String,
     #[serde(default = "default_retriever_weight")]
@@ -2726,6 +2736,11 @@ fn execute_kit_search(
                     | Retriever::Sparse { k, .. }
                     | Retriever::MinHash { k, .. }
                     | Retriever::Bm25 { k, .. } => *k,
+                    Retriever::LearnedSparse { .. } => {
+                        return Err(MongrelError::InvalidArgument(
+                            "Kit does not support LearnedSparse".into(),
+                        ))
+                    }
                 };
                 total.checked_add(k).ok_or(MongrelError::WorkBudgetExceeded)
             },
@@ -4059,6 +4074,22 @@ pub(crate) fn value_to_json(v: &Value) -> Jval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn kit_search_rejects_local_modes() {
+        let mut mixed = serde_json::json!({"name":"a","ann":{"column_id":1,"query":[1.0],"k":1}});
+        assert!(serde_json::from_value::<KitNamedRetriever>(mixed.clone()).is_ok());
+        mixed["learned_sparse"] = serde_json::json!({"column_id":2,"query":"red","k":1});
+        assert!(serde_json::from_value::<KitNamedRetriever>(mixed).is_err());
+        assert!(serde_json::from_str::<KitFusion>(r#""weighted_z_score""#).is_err());
+        for name in ["cross_encoder", "adjacent_pairs"] {
+            assert!(serde_json::from_value::<KitRerank>(serde_json::json!({name: {}})).is_err());
+        }
+        assert!(serde_json::from_value::<JsonRetriever>(
+            serde_json::json!({"learned_sparse":{"column_id":1,"query":"red","k":1}})
+        )
+        .is_err());
+    }
 
     #[test]
     fn ann_candidate_distance_json_uses_tagged_kinds() {

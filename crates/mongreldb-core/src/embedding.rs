@@ -57,6 +57,28 @@ pub struct EmbeddingProviderRef {
 }
 
 impl EmbeddingProviderRef {
+    pub(crate) fn validate_retrieval(&self) -> Result<(), EmbeddingError> {
+        if [
+            &self.provider_id,
+            &self.provider_version,
+            &self.model_id,
+            &self.model_version,
+        ]
+        .iter()
+        .any(|s| s.trim().is_empty() || s.contains('\0'))
+            || self.model_artifact_sha256 == [0; 32]
+            || self.tokenizer_sha256 == [0; 32]
+            || self.preprocessing_sha256 == [0; 32]
+            || self.dimension == 0
+            || self.normalization != EmbeddingNormalization::None
+        {
+            return Err(EmbeddingError::Execution(
+                "invalid retrieval model identity".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn fingerprint_sha256(&self) -> [u8; 32] {
         let mut hasher = Sha256::new();
         hasher.update(self.provider_id.as_bytes());
@@ -147,11 +169,18 @@ pub enum EmbeddingSource {
     GeneratedColumnSpec {
         spec: GeneratedEmbeddingSpec,
     },
+    GeneratedSparse {
+        source_column: u16,
+        provider: EmbeddingProviderRef,
+        max_terms_doc: usize,
+        max_terms_query: usize,
+    },
 }
 
 impl EmbeddingSource {
     pub fn label(&self) -> &str {
         match self {
+            Self::GeneratedSparse { .. } => "generated_sparse",
             Self::SuppliedByApplication => "supplied_by_application",
             Self::LocalModel { .. } | Self::ConfiguredModel { .. } => "local_model",
             Self::GeneratedColumn { .. } | Self::GeneratedColumnSpec { .. } => "generated_column",
@@ -165,6 +194,7 @@ impl EmbeddingSource {
             Self::GeneratedColumn { provider } => Some(provider),
             Self::ConfiguredModel { provider_id, .. } => Some(provider_id),
             Self::GeneratedColumnSpec { spec } => Some(&spec.provider_id),
+            Self::GeneratedSparse { provider, .. } => Some(&provider.provider_id),
         }
     }
 
@@ -175,6 +205,7 @@ impl EmbeddingSource {
             Self::GeneratedColumn { .. } => None,
             Self::ConfiguredModel { model_id, .. } => Some(model_id),
             Self::GeneratedColumnSpec { spec } => Some(&spec.model_id),
+            Self::GeneratedSparse { provider, .. } => Some(&provider.model_id),
         }
     }
 
@@ -184,6 +215,7 @@ impl EmbeddingSource {
             Self::LocalModel { .. } | Self::GeneratedColumn { .. } => None,
             Self::ConfiguredModel { model_version, .. } => Some(model_version),
             Self::GeneratedColumnSpec { spec } => Some(&spec.model_version),
+            Self::GeneratedSparse { provider, .. } => Some(&provider.model_version),
         }
     }
 
@@ -398,7 +430,65 @@ pub trait EmbeddingProvider: Send + Sync {
 #[derive(Clone)]
 struct ProviderEntry {
     generation: u64,
-    provider: Arc<dyn EmbeddingProvider>,
+    provider: Provider,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SparseRole {
+    Document,
+    Query,
+}
+
+/// The identity dimension is the vocabulary size. Return one vector per input, in order.
+pub trait SparseEmbeddingProvider: Send + Sync {
+    fn semantic_identity(&self) -> EmbeddingProviderRef;
+    fn health(&self) -> ProviderHealth {
+        ProviderHealth::Ready
+    }
+    fn embed_sparse(
+        &self,
+        role: SparseRole,
+        texts: &[&str],
+        control: &crate::ExecutionControl,
+    ) -> Result<Vec<Vec<(u32, f32)>>, EmbeddingError>;
+}
+
+/// Return one raw logit per document in input order.
+pub trait RerankProvider: Send + Sync {
+    fn semantic_identity(&self) -> EmbeddingProviderRef;
+    fn health(&self) -> ProviderHealth {
+        ProviderHealth::Ready
+    }
+    fn rerank(
+        &self,
+        query: &str,
+        documents: &[&str],
+        control: &crate::ExecutionControl,
+    ) -> Result<Vec<f64>, EmbeddingError>;
+}
+
+#[derive(Clone)]
+enum Provider {
+    Dense(Arc<dyn EmbeddingProvider>),
+    Sparse(Arc<dyn SparseEmbeddingProvider>),
+    Rerank(Arc<dyn RerankProvider>),
+}
+
+impl Provider {
+    fn semantic_identity(&self) -> EmbeddingProviderRef {
+        match self {
+            Self::Dense(p) => p.semantic_identity(),
+            Self::Sparse(p) => p.semantic_identity(),
+            Self::Rerank(p) => p.semantic_identity(),
+        }
+    }
+    fn health(&self) -> ProviderHealth {
+        match self {
+            Self::Dense(p) => p.health(),
+            Self::Sparse(p) => p.health(),
+            Self::Rerank(p) => p.health(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -455,7 +545,28 @@ impl EmbeddingProviderRegistry {
         &self,
         provider: Arc<dyn EmbeddingProvider>,
     ) -> Result<u64, EmbeddingError> {
-        let id = provider.provider_id().to_owned();
+        self.insert(provider.provider_id().to_owned(), Provider::Dense(provider))
+    }
+
+    pub fn register_sparse(
+        &self,
+        provider: Arc<dyn SparseEmbeddingProvider>,
+    ) -> Result<u64, EmbeddingError> {
+        let identity = provider.semantic_identity();
+        identity.validate_retrieval()?;
+        self.insert(identity.provider_id, Provider::Sparse(provider))
+    }
+
+    pub fn register_rerank(
+        &self,
+        provider: Arc<dyn RerankProvider>,
+    ) -> Result<u64, EmbeddingError> {
+        let identity = provider.semantic_identity();
+        identity.validate_retrieval()?;
+        self.insert(identity.provider_id, Provider::Rerank(provider))
+    }
+
+    fn insert(&self, id: String, provider: Provider) -> Result<u64, EmbeddingError> {
         let mut providers = self
             .inner
             .write()
@@ -501,6 +612,11 @@ impl EmbeddingProviderRegistry {
                 actual: entry.generation,
             });
         }
+        if !matches!(entry.provider, Provider::Dense(_)) {
+            return Err(EmbeddingError::Execution(
+                "cannot replace a retrieval provider with a dense provider".into(),
+            ));
+        }
         let existing_identity = entry.provider.semantic_identity();
         if existing_identity.versioned_identity_key() == new_identity.versioned_identity_key()
             && existing_identity != new_identity
@@ -513,7 +629,7 @@ impl EmbeddingProviderRegistry {
             });
         }
         entry.generation = entry.generation.saturating_add(1);
-        entry.provider = provider;
+        entry.provider = Provider::Dense(provider);
         Ok(entry.generation)
     }
 
@@ -537,11 +653,7 @@ impl EmbeddingProviderRegistry {
     }
 
     pub fn get(&self, provider_id: &str) -> Option<Arc<dyn EmbeddingProvider>> {
-        self.inner
-            .read()
-            .unwrap_or_else(|error| error.into_inner())
-            .get(provider_id)
-            .map(|entry| Arc::clone(&entry.provider))
+        self.get_with_generation(provider_id).map(|(_, p)| p)
     }
     pub fn get_with_generation(
         &self,
@@ -551,7 +663,10 @@ impl EmbeddingProviderRegistry {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .get(provider_id)
-            .map(|e| (e.generation, Arc::clone(&e.provider)))
+            .and_then(|e| match &e.provider {
+                Provider::Dense(p) => Some((e.generation, Arc::clone(p))),
+                _ => None,
+            })
     }
     pub fn generation(&self, provider_id: &str) -> Option<u64> {
         self.inner
@@ -572,13 +687,14 @@ impl EmbeddingProviderRegistry {
     pub fn status(&self, provider_id: &str) -> Option<ProviderStatus> {
         let providers = self.inner.read().unwrap_or_else(|error| error.into_inner());
         let entry = providers.get(provider_id)?;
+        let identity = entry.provider.semantic_identity();
         Some(ProviderStatus {
             provider_id: provider_id.to_owned(),
-            model_id: entry.provider.model_id().to_owned(),
-            model_version: entry.provider.model_version().to_owned(),
+            model_id: identity.model_id.clone(),
+            model_version: identity.model_version.clone(),
             generation: entry.generation,
             health: entry.provider.health(),
-            semantic_identity: entry.provider.semantic_identity(),
+            semantic_identity: identity,
         })
     }
     pub fn resolve(
@@ -591,6 +707,11 @@ impl EmbeddingProviderRegistry {
         &self,
         source: &EmbeddingSource,
     ) -> Result<(u64, Arc<dyn EmbeddingProvider>), EmbeddingError> {
+        if matches!(source, EmbeddingSource::GeneratedSparse { .. }) {
+            return Err(EmbeddingError::Execution(
+                "managed sparse requires a sparse provider".into(),
+            ));
+        }
         let provider_id = source
             .provider_id()
             .ok_or(EmbeddingError::SuppliedByApplication)?;
@@ -603,8 +724,11 @@ impl EmbeddingProviderRegistry {
     ) -> Result<(u64, Arc<dyn EmbeddingProvider>), EmbeddingError> {
         let providers = self.inner.read().unwrap_or_else(|e| e.into_inner());
         for entry in providers.values() {
-            if &entry.provider.semantic_identity() == identity {
-                return Ok((entry.generation, Arc::clone(&entry.provider)));
+            let Provider::Dense(p) = &entry.provider else {
+                continue;
+            };
+            if &p.semantic_identity() == identity {
+                return Ok((entry.generation, Arc::clone(p)));
             }
         }
         Err(EmbeddingError::ProviderNotFound(format!(
@@ -773,6 +897,190 @@ impl EmbeddingProviderRegistry {
             &response.vectors,
         )?;
         Ok(response.vectors)
+    }
+}
+
+/// Only constructed inside an authorized database read or write attempt.
+pub(crate) struct RetrievalProviders<'a> {
+    pub registry: &'a EmbeddingProviderRegistry,
+    pub control: &'a crate::ExecutionControl,
+    pub governor: &'a crate::memory::MemoryGovernor,
+    pub check_security: &'a dyn Fn() -> crate::Result<()>,
+}
+
+impl RetrievalProviders<'_> {
+    pub fn reserve(&self, bytes: usize) -> crate::Result<crate::memory::Reservation> {
+        self.governor
+            .try_reserve(bytes as u64, crate::memory::MemoryClass::AiCandidates)
+            .map_err(|e| crate::MongrelError::ResourceLimitExceeded {
+                resource: "retrieval memory",
+                requested: bytes,
+                limit: match e {
+                    crate::memory::MemoryError::Exhausted { available, .. } => available as usize,
+                    _ => 0,
+                },
+            })
+    }
+
+    fn call<T>(
+        &self,
+        identity: &EmbeddingProviderRef,
+        texts: &[&str],
+        output_bytes: usize,
+        invoke: impl FnOnce(&Provider) -> Result<T, EmbeddingError>,
+    ) -> crate::Result<T> {
+        use crate::MongrelError::{EmbeddingIdentity, InvalidArgument};
+        let limits = EmbeddingLimits::default();
+        self.control.checkpoint()?;
+        validate_request(texts, 1, limits).map_err(EmbeddingIdentity)?;
+        if texts.iter().any(|text| text.trim().is_empty()) {
+            return Err(InvalidArgument("empty provider input".into()));
+        }
+        let _reservation =
+            self.reserve(output_bytes + texts.iter().map(|s| s.len()).sum::<usize>())?;
+        let id = &identity.provider_id;
+        let provider = self
+            .registry
+            .inner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(id)
+            .ok_or_else(|| EmbeddingIdentity(EmbeddingError::ProviderNotFound(id.clone())))?
+            .provider
+            .clone();
+        let check = || {
+            self.control.checkpoint()?;
+            let actual = provider.semantic_identity();
+            if &actual != identity {
+                return Err(EmbeddingIdentity(
+                    EmbeddingError::ProviderIdentityMismatch {
+                        expected: format!("{:x?}", identity.fingerprint_sha256()),
+                        got: format!("{:x?}", actual.fingerprint_sha256()),
+                    },
+                ));
+            }
+            let current = self
+                .registry
+                .inner
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            if !current
+                .get(id)
+                .is_some_and(|entry| match (&provider, &entry.provider) {
+                    (Provider::Sparse(a), Provider::Sparse(b)) => Arc::ptr_eq(a, b),
+                    (Provider::Rerank(a), Provider::Rerank(b)) => Arc::ptr_eq(a, b),
+                    _ => false,
+                })
+            {
+                return Err(crate::MongrelError::Conflict(
+                    "retrieval provider changed".into(),
+                ));
+            }
+            drop(current);
+            (self.check_security)()
+        };
+        if provider.health() == ProviderHealth::Unavailable {
+            return Err(EmbeddingIdentity(EmbeddingError::ProviderFailed {
+                provider: id.clone(),
+                message: "unavailable".into(),
+            }));
+        }
+        let _permit = self.registry.blocking_slots.try_acquire().map_err(|_| {
+            EmbeddingIdentity(EmbeddingError::ProviderFailed {
+                provider: id.clone(),
+                message: "concurrency limit reached".into(),
+            })
+        })?;
+        check()?;
+        let start = std::time::Instant::now();
+        let result = invoke(&provider);
+        crate::QueryTrace::record(|trace| {
+            trace.provider_nanos += start.elapsed().as_nanos() as u64
+        });
+        check()?;
+        result.map_err(EmbeddingIdentity)
+    }
+
+    pub fn sparse(
+        &self,
+        source: &EmbeddingSource,
+        role: SparseRole,
+        texts: &[&str],
+    ) -> crate::Result<Vec<Vec<(u32, f32)>>> {
+        use crate::MongrelError::{EmbeddingIdentity, InvalidArgument};
+        let EmbeddingSource::GeneratedSparse {
+            provider,
+            max_terms_doc,
+            max_terms_query,
+            ..
+        } = source
+        else {
+            return Err(InvalidArgument(
+                "LearnedSparse requires a managed sparse column".into(),
+            ));
+        };
+        let cap = match role {
+            SparseRole::Document => *max_terms_doc,
+            SparseRole::Query => *max_terms_query,
+        };
+        let budget = (provider.dimension as usize)
+            .saturating_mul(texts.len())
+            .saturating_mul(8)
+            .min(DEFAULT_MAX_EMBEDDING_OUTPUT_BYTES);
+        let mut vectors = self.call(provider, texts, budget, |p| match p {
+            Provider::Sparse(p) => p.embed_sparse(role, texts, self.control),
+            _ => Err(EmbeddingError::Execution("expected sparse provider".into())),
+        })?;
+        if vectors.len() != texts.len() {
+            return Err(EmbeddingIdentity(EmbeddingError::OutputCountMismatch {
+                expected: texts.len(),
+                got: vectors.len(),
+            }));
+        }
+        let mut remaining = budget / 8;
+        for terms in &mut vectors {
+            self.control.checkpoint()?;
+            if terms.is_empty()
+                || terms.len() > remaining
+                || terms.len() > provider.dimension as usize
+                || terms
+                    .iter()
+                    .any(|&(id, w)| id >= provider.dimension || !w.is_finite() || w <= 0.0)
+            {
+                return Err(InvalidArgument("invalid sparse provider output".into()));
+            }
+            remaining -= terms.len();
+            terms.sort_unstable_by_key(|t| t.0);
+            if terms.windows(2).any(|w| w[0].0 == w[1].0) {
+                return Err(InvalidArgument("duplicate sparse provider token".into()));
+            }
+            if terms.len() > cap {
+                terms.select_nth_unstable_by(cap, |a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+                terms.truncate(cap);
+                terms.sort_unstable_by_key(|t| t.0);
+            }
+        }
+        Ok(vectors)
+    }
+
+    pub fn rerank(
+        &self,
+        identity: &EmbeddingProviderRef,
+        query: &str,
+        documents: &[&str],
+    ) -> crate::Result<Vec<f64>> {
+        let mut texts = documents.to_vec();
+        texts.push(query);
+        let scores = self.call(identity, &texts, documents.len() * 8, |p| match p {
+            Provider::Rerank(p) => p.rerank(query, documents, self.control),
+            _ => Err(EmbeddingError::Execution("expected rerank provider".into())),
+        })?;
+        if scores.len() != documents.len() || scores.iter().any(|s| !s.is_finite()) {
+            return Err(crate::MongrelError::InvalidArgument(
+                "invalid rerank provider output".into(),
+            ));
+        }
+        Ok(scores)
     }
 }
 

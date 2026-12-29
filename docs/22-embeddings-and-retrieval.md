@@ -21,6 +21,12 @@ pub enum EmbeddingSource {
     GeneratedColumnSpec {
         spec: GeneratedEmbeddingSpec,
     },
+    GeneratedSparse {
+        source_column: u16,
+        provider: EmbeddingProviderRef,
+        max_terms_doc: usize,
+        max_terms_query: usize,
+    },
 }
 ```
 
@@ -30,6 +36,7 @@ pub enum EmbeddingSource {
 | `LocalModel` / `GeneratedColumn` | Legacy explicit Kit helper | Yes |
 | `ConfiguredModel` | Named provider/model identity for explicit embedding calls | Yes (`provider_id`) |
 | `GeneratedColumnSpec` | Server-registered synchronous provider | Yes (`spec.provider_id`) |
+| `GeneratedSparse` | Local Rust database via a registered sparse provider | Yes (`provider.provider_id`) |
 
 Column catalog metadata may record an optional `embedding_source` on
 `ColumnDef`. `GeneratedColumnSpec` stores provider/model identity, model
@@ -37,7 +44,7 @@ version, source columns, input template, dimension, normalization, and failure
 policy. It never stores a node-local model path. MongrelDB-Kit exposes this
 schema in Rust, TypeScript, and Python.
 
-For managed writes, omit the vector from the transaction. An update may carry
+For managed dense writes, omit the vector from the transaction. An update may carry
 the unchanged stored vector. The database rejects supplied raw vectors and
 caller-built `GeneratedEmbedding` values, including values with copied identity
 metadata. Use a database transaction for generation. Direct table writes
@@ -58,7 +65,7 @@ or normalization mismatch aborts the complete source write. Replication carries
 the materialized vector and its provenance, so followers do not invoke the
 provider.
 
-Each generated cell is stored as `Value::GeneratedEmbedding`. Its durable
+Each generated dense cell is stored as `Value::GeneratedEmbedding`. Its durable
 metadata records provider ID, model ID/version, preprocessing version, a
 SHA-256 source fingerprint, generation status, last error category, and
 attempt count. The metadata survives WAL replay, replication, sorted-run
@@ -67,6 +74,115 @@ flush, and reopen.
 Only synchronous `AbortWrite` generation is currently exposed, so committed
 generated cells have `Ready`, no last error, and attempt count `1`. No pending
 background job is implied.
+
+## Local hybrid search
+
+Use `Database::search_for_current_principal` or
+`Database::search_for_principal_with_context`. A retained snapshot can be
+passed to `Database::search_for_principal_at_snapshot_with_context`. Keep its
+pin alive for the call. All legs, reranking and projection use the same read
+generation. Bitmap filters, visibility, expiry and row policies apply before
+each leg contributes candidates. Search requires select access to scoring
+inputs, including source text omitted from the projection. A non-exempt mask
+on such an input rejects the request. Projection masks still apply to other
+cells. A policy change during inference invalidates the result.
+
+### Managed sparse vectors
+
+Create a new table with a non-null UTF-8 `Bytes` source, a separate non-null
+`Bytes` target with no flags or default, and a full `IndexKind::Sparse` index
+on the target. Bind its `ColumnDef.embedding_source` to
+`EmbeddingSource::GeneratedSparse`. Register an `Arc<dyn SparseEmbeddingProvider>`
+with `db.embedding_providers().register_sparse(...)`. Register again after
+opening the database. The schema stores the identity and term limits. The
+row stores the ordinary sparse encoding. Existing databases need no migration.
+Changing a managed binding requires a new table.
+
+Omit the target in transaction puts, updates and `Database::bulk_load`.
+Source writes call `embed_sparse` with `SparseRole::Document`. Unrelated
+updates retain existing terms. The engine checks every token ID and weight
+before keeping the highest weights, breaking ties by ascending token ID.
+It stores the survivors in token order in the same committed version as the
+text. Empty vectors, duplicates, out-of-vocabulary IDs, nonpositive weights
+and nonfinite values abort the operation. Recovery uses stored bytes.
+Direct table inserts, columnar loads, distributed puts and cluster imports
+cannot generate these values.
+
+Use `Retriever::LearnedSparse { column_id, query, k }` for the target.
+The engine invokes the same provider with `SparseRole::Query` and applies
+the query cap. Raw sparse requests and `Condition::SparseMatch` on the
+managed target are rejected. Ordinary sparse columns continue to accept
+application-defined tokens and weights.
+
+### Fusion and reranking
+
+Set `SearchRequest.fusion` to `Fusion::WeightedZScore`. Give each
+`NamedRetriever` a distinct name and a positive finite weight. Use full
+indexes on non-null columns with any combination of dense cosine ANN,
+BM25, ordinary sparse and learned sparse legs. The engine scores every row
+in the authorized top-k union on every leg. Missing term overlap scores
+zero. Cosine similarity is one minus the distance. For each leg, subtract
+the union mean, divide by the population standard deviation and multiply
+by that leg's share of total weight. A standard deviation at or below
+`1e-12` contributes zero. Components retain raw distances or scores and
+one-based ranks within the completed union. Ties use ascending row ID.
+
+For example, given a request with one leg of each indicated name and a
+registered scalar provider identity, the following selects a three-leg
+profile with a reranked prefix.
+
+```rust,ignore
+for leg in &mut request.retrievers {
+    leg.weight = match leg.name.as_str() {
+        "dense" => 0.50,
+        "bm25" | "learned" => 0.25,
+        _ => unreachable!(),
+    };
+}
+request.limit = 10;
+request.fusion = Fusion::WeightedZScore;
+request.rerank = Some(Rerank::CrossEncoder {
+    text_column: 2,
+    query: query.to_owned(),
+    provider: reranker_identity,
+    candidate_limit: 20,
+    weight: 0.25,
+});
+let hits = db.search_for_current_principal("docs", &request)?;
+```
+
+- `Rerank::CrossEncoder` passes the ordered fused prefix to a
+  `RerankProvider` registered with `register_rerank`. It scales fused scores
+  and raw logits separately to the unit interval using a range floor of
+  `1e-12`. The logit weight is between zero and one. The fused weight is
+  its complement. Ties preserve fused order.
+- `Rerank::AdjacentPairs { candidate_limit: 50, weight: 0.30 }` requires
+  one BM25 leg with at least that depth. It divides BM25 by the best score
+  and adds the weighted fraction of distinct ordered adjacent query pairs
+  found in the document. Both use the index analyzer. No pairs means zero
+  bonus. Ties use ascending row ID.
+
+Only the selected prefix competes. Its configured size must cover the final
+limit and may be at most 255 documents. Both modes retain `fused_score`
+and set `final_score`. Existing RRF and exact-vector defaults are unchanged.
+
+### Provider contract and limits
+
+Register only trusted synchronous implementations. They must honor
+`ExecutionControl` and return one result per input in order. A reranker
+returns finite raw logits. The engine checks counts and values, and relies
+on the provider for positional correspondence. Each `EmbeddingProviderRef`
+pins provider and model versions, artifact, tokenizer and preprocessing
+digests, and uses `EmbeddingNormalization::None`. Set `dimension` to the
+vocabulary size for sparse encoding and one for reranking. The registry
+checks identity before and after invocation. A provider error fails the
+whole operation. Calls are limited to 64 KiB per text, 1 MiB total input
+and 16 MiB output. `QueryTrace.provider_nanos` records time in the callbacks.
+
+These variants are local Rust features. SQL, distributed search, Kit, FFI,
+Node and search-after pagination do not support them. Existing serialized
+variants retain their tags. Downstream exhaustive Rust matches must handle
+the appended variants.
 
 ## Recommended behavior
 

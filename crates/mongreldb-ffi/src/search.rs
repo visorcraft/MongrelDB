@@ -453,3 +453,58 @@ pub unsafe extern "C" fn mongreldb_table_search(
     }
     .into_handle()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ffi_search_rejects_unknown_kinds() {
+        let vector = [1.0f32];
+        let mut leg = mongreldb_retriever {
+            kind: 4,
+            column_id: 1,
+            name: c"leg".as_ptr(),
+            weight: 1.,
+            k: 1,
+            embedding: EmbeddingSlice {
+                data: vector.as_ptr(),
+                len: 1,
+            },
+            sparse_terms: Default::default(),
+            minhash_members: Default::default(),
+        };
+        assert!(unsafe { build_retriever(&leg) }.is_err());
+        leg.kind = 0;
+        let mut req = mongreldb_search_request {
+            must: mongreldb_condition_array {
+                data: std::ptr::null(),
+                len: 0,
+            },
+            retrievers: mongreldb_retriever_array { data: &leg, len: 1 },
+            fusion: mongreldb_fusion {
+                kind: 1,
+                reciprocal_rank_constant: 1,
+            },
+            rerank: std::ptr::null(),
+            limit: 1,
+            projection: mongreldb_projection {
+                data: std::ptr::null(),
+                len: 0,
+            },
+        };
+        assert!(unsafe { build_search_request(&req) }.is_err());
+        req.fusion.kind = 0;
+        assert!(unsafe { build_search_request(&req) }.is_ok());
+        let rerank = mongreldb_rerank {
+            kind: 1,
+            embedding_column: 1,
+            query: leg.embedding,
+            metric: 0,
+            candidate_limit: 1,
+            weight: 0.25,
+        };
+        req.rerank = &rerank;
+        assert!(unsafe { build_search_request(&req) }.is_err());
+    }
+}

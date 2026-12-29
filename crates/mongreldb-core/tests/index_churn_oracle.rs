@@ -3671,6 +3671,7 @@ mod replay {
             Retriever::Ann { k, .. }
             | Retriever::Sparse { k, .. }
             | Retriever::MinHash { k, .. }
+            | Retriever::LearnedSparse { k, .. }
             | Retriever::Bm25 { k, .. } => *k,
         }
     }

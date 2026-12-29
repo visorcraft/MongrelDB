@@ -985,6 +985,7 @@ impl RemoteAiEndpoint {
     ) -> Result<RemoteAiResponse, AiRetrievalError> {
         match request {
             RemoteAiRequest::Retrieve(request) => {
+                validate_distributed_search(&request.search)?;
                 if request.authorization_context.len() > MAX_AI_AUTHORIZATION_CONTEXT_BYTES {
                     return Err(AiRetrievalError::Protocol(format!(
                         "authorization context is {} bytes; limit is {}",
@@ -1101,6 +1102,7 @@ pub fn fuse_distributed_hits(
     method: FusionMethod,
     budget: &AiWorkBudget,
 ) -> Result<Vec<MergedCandidate>, AiRetrievalError> {
+    validate_distributed_search(search)?;
     validate_hit_metadata(hits, budget)?;
     let multi_retriever = search.retrievers.len() > 1;
     let has_contributions = hits.iter().any(|hit| !hit.contributions.is_empty());
@@ -1133,6 +1135,15 @@ pub fn fuse_distributed_hits(
     };
     apply_exact_global_rerank(&mut candidates, hits, search, budget)?;
     Ok(candidates)
+}
+
+fn validate_distributed_search(search: &SearchRequest) -> Result<(), AiRetrievalError> {
+    if search.requires_local_search() {
+        return Err(AiRetrievalError::Protocol(
+            "learned sparse, weighted z-score and text reranking require local search".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Exact global rerank (P0.8-T3 / X7): blend fused score with tablet-supplied
@@ -1171,7 +1182,12 @@ fn apply_exact_global_rerank(
             (*weight, (*candidate_limit).max(1), Some(*metric))
         }
         // Tablet workers already applied exact scoring; re-order globally.
-        _ => (1.0, candidates.len().max(1), None),
+        None => (1.0, candidates.len().max(1), None),
+        Some(_) => {
+            return Err(AiRetrievalError::Protocol(
+                "unsupported distributed rerank".into(),
+            ))
+        }
     };
     if candidates.len() > candidate_limit {
         candidates.truncate(candidate_limit);
@@ -1230,6 +1246,11 @@ fn apply_exact_global_rerank(
             };
             let constant = match search.fusion {
                 Fusion::ReciprocalRank { constant } => constant,
+                Fusion::WeightedZScore => {
+                    return Err(AiRetrievalError::Protocol(
+                        "unsupported distributed fusion".into(),
+                    ))
+                }
             };
             let blended =
                 candidate.final_score + weight * ordering_score / (f64::from(constant) + 1.0);
@@ -1437,6 +1458,7 @@ impl RemoteAiTransport {
             budget,
             control,
         } = request;
+        validate_distributed_search(search)?;
         if tablets.is_empty() {
             return Ok(DistributedAiResult {
                 candidates: Vec::new(),
@@ -1484,6 +1506,11 @@ impl RemoteAiTransport {
                 | Retriever::Sparse { k, .. }
                 | Retriever::MinHash { k, .. }
                 | Retriever::Bm25 { k, .. } => *k = local_k,
+                Retriever::LearnedSparse { .. } => {
+                    return Err(AiRetrievalError::Protocol(
+                        "unsupported distributed retriever".into(),
+                    ))
+                }
             }
         }
         if let Some(Rerank::ExactVector {
@@ -1713,6 +1740,44 @@ mod tests {
     use std::collections::HashMap;
 
     use mongreldb_core::query::Fusion;
+
+    #[test]
+    fn distributed_search_rejects_local_modes_even_without_hits() {
+        let mut search = SearchRequest {
+            must: vec![],
+            retrievers: vec![],
+            fusion: Fusion::WeightedZScore,
+            rerank: None,
+            limit: 1,
+            projection: None,
+        };
+        let check = |req: &SearchRequest| {
+            assert!(matches!(
+                fuse_distributed_hits(&[], req, FusionMethod::default(), &AiWorkBudget::default()),
+                Err(AiRetrievalError::Protocol(_))
+            ))
+        };
+        check(&search);
+        search.fusion = Fusion::ReciprocalRank { constant: 1 };
+        search.rerank = Some(Rerank::AdjacentPairs {
+            candidate_limit: 1,
+            weight: 0.3,
+        });
+        check(&search);
+        search.rerank = None;
+        search
+            .retrievers
+            .push(mongreldb_core::query::NamedRetriever {
+                name: "learned".into(),
+                weight: 1.0,
+                retriever: Retriever::LearnedSparse {
+                    column_id: 1,
+                    query: "red".into(),
+                    k: 1,
+                },
+            });
+        check(&search);
+    }
 
     fn tid(n: u8) -> TabletId {
         TabletId::from_bytes({

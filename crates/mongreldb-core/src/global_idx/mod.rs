@@ -404,6 +404,7 @@ pub(crate) fn validate_ann_schema(
     }
     if let Some(source) = col_def.and_then(|c| c.embedding_source.as_ref()) {
         match source {
+            crate::embedding::EmbeddingSource::GeneratedSparse { .. } => return false,
             crate::embedding::EmbeddingSource::GeneratedColumnSpec { spec } => {
                 let Some(identity) = idx.semantic_identity() else {
                     return idx.is_empty();

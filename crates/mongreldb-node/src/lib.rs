@@ -772,6 +772,15 @@ fn build_schema(spec: SchemaSpec) -> napi::Result<Schema> {
                         format!("invalid embedding_source_json: {error}"),
                     )
                 })?;
+            if matches!(
+                embedding_source,
+                Some(mongreldb_core::EmbeddingSource::GeneratedSparse { .. })
+            ) {
+                return Err(napi::Error::new(
+                    napi::Status::InvalidArg,
+                    "managed sparse columns require local Rust schema creation",
+                ));
+            }
             Ok::<ColumnDef, napi::Error>(ColumnDef {
                 id: c.id,
                 name: c.name,
@@ -1351,6 +1360,17 @@ fn finite_f32s(values: &[f64], field: &str) -> napi::Result<Vec<f32>> {
 }
 
 fn build_search_request(spec: &SearchSpecJs) -> napi::Result<SearchRequest> {
+    if spec.fusion.is_some()
+        || spec
+            .rerank
+            .as_ref()
+            .is_some_and(|r| r.kind.as_deref().is_some_and(|kind| kind != "exact_vector"))
+    {
+        return Err(napi::Error::new(
+            napi::Status::InvalidArg,
+            "only fusionConstant and exact_vector reranking are supported",
+        ));
+    }
     let limit = spec.limit as usize;
     if limit == 0 || limit > mongreldb_core::query::MAX_FINAL_LIMIT {
         return Err(napi::Error::new(
@@ -1544,6 +1564,44 @@ mod condition_limit_tests {
     }
 
     #[test]
+    fn napi_search_rejects_local_modes() {
+        let mut spec = SearchSpecJs {
+            fusion: Some("weighted_z_score".into()),
+            fusion_constant: None,
+            must: None,
+            limit: 1,
+            projection: None,
+            rerank: None,
+            retrievers: vec![RetrieverSpecJs {
+                kind: "ann".into(),
+                name: "a".into(),
+                weight: 1.0,
+                column_id: 1,
+                k: 1,
+                embedding: Some(vec![1.0]),
+                sparse_tokens: None,
+                sparse_weights: None,
+                members: None,
+            }],
+        };
+        assert!(build_search_request(&spec).is_err());
+        spec.fusion = None;
+        assert!(build_search_request(&spec).is_ok());
+        spec.rerank = Some(RerankSpecJs {
+            kind: Some("adjacent_pairs".into()),
+            embedding_column: 1,
+            query: vec![1.0],
+            metric: "cosine".into(),
+            candidate_limit: 1,
+            weight: 0.3,
+        });
+        assert!(build_search_request(&spec).is_err());
+        spec.rerank = None;
+        spec.retrievers[0].kind = "learned_sparse".into();
+        assert!(build_search_request(&spec).is_err());
+    }
+
+    #[test]
     fn napi_condition_limits_are_rejected() {
         let mut ann = spec(ConditionKind::Ann);
         ann.embedding = Some(vec![1.0]);
@@ -1644,6 +1702,7 @@ pub struct RetrieverSpecJs {
 /// Optional exact-vector rerank after fusion.
 #[napi(object)]
 pub struct RerankSpecJs {
+    pub kind: Option<String>,
     pub embedding_column: u16,
     pub query: Vec<f64>,
     /// `"cosine" | "dot_product" | "euclidean"`.
@@ -1655,6 +1714,7 @@ pub struct RerankSpecJs {
 /// Hybrid search request for [`NativeTable::search`].
 #[napi(object)]
 pub struct SearchSpecJs {
+    pub fusion: Option<String>,
     pub must: Option<Vec<ConditionSpec>>,
     pub retrievers: Vec<RetrieverSpecJs>,
     /// Reciprocal-rank fusion constant (default 60).

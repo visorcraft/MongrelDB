@@ -217,6 +217,11 @@ impl NativeSession {
                     .into(),
             ));
         }
+        if schema.has_managed_sparse() {
+            return Err(ClientError::Decode(
+                "managed sparse columns require local Rust schema creation".into(),
+            ));
+        }
         let full_schema_required = !schema.indexes.is_empty()
             || !schema.constraints.checks.is_empty()
             || schema

@@ -190,6 +190,8 @@ enum ResolvedCandidate {
     },
 }
 
+mod hybrid;
+
 type RunPageGroup = ((usize, usize), Vec<(usize, usize)>);
 type HydratedRowCells = Vec<(u16, Value)>;
 
@@ -204,6 +206,7 @@ struct SearchReadContext<'a> {
     query_time_nanos: i64,
     readers: Vec<Option<RunReader>>,
     resolved: std::collections::HashMap<RowId, ResolvedCandidate>,
+    completion: Option<Vec<(RowId, f64)>>,
 }
 
 impl<'a> SearchReadContext<'a> {
@@ -217,6 +220,7 @@ impl<'a> SearchReadContext<'a> {
             query_time_nanos,
             readers,
             resolved: std::collections::HashMap::new(),
+            completion: None,
         }
     }
 
@@ -3488,11 +3492,9 @@ impl SharedCtx {
         let embedding_pages = Arc::new(crate::cache::Sharded::new(1, || {
             crate::cache::PageCache::new(EMBEDDING_CACHE_CAPACITY)
         }));
-        let decoded_per_shard = DECODED_CACHE_CAPACITY / crate::cache::CACHE_SHARDS as u64;
-        let decoded_cache = Arc::new(crate::cache::Sharded::new(
-            crate::cache::CACHE_SHARDS,
-            || crate::cache::DecodedPageCache::new(decoded_per_shard),
-        ));
+        let decoded_cache = Arc::new(crate::cache::Sharded::new(1, || {
+            crate::cache::DecodedPageCache::new(DECODED_CACHE_CAPACITY)
+        }));
         Self {
             root_guard: None,
             epoch: Arc::new(EpochAuthority::new(0)),
@@ -10406,6 +10408,14 @@ impl Table {
         else {
             return Ok(());
         };
+        if matches!(
+            column.embedding_source,
+            Some(crate::EmbeddingSource::GeneratedSparse { .. })
+        ) {
+            return Err(MongrelError::InvalidArgument(
+                "raw sparse queries on managed columns require LearnedSparse instead".into(),
+            ));
+        }
         if column
             .embedding_source
             .as_ref()
@@ -10530,7 +10540,7 @@ impl Table {
             context,
         )?;
         let mut hits = Vec::new();
-        for chunk in ranked.chunks(k.clamp(32, 256)) {
+        'candidates: for chunk in ranked.chunks(k.clamp(32, 256)) {
             let ids: Vec<_> = chunk.iter().map(|&(id, _)| id).collect();
             let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
                 &ids,
@@ -10544,10 +10554,13 @@ impl Table {
                 if eligible.contains(&id) {
                     hits.push((id, crate::query::RetrieverScore::Bm25(score)));
                     if hits.len() == k {
-                        return Ok(hits);
+                        break 'candidates;
                     }
                 }
             }
+        }
+        if let Some(buffer) = &mut read_ctx.completion {
+            *buffer = ranked;
         }
         Ok(hits)
     }
@@ -10563,6 +10576,21 @@ impl Table {
     ) -> Result<()> {
         use crate::query::{Retriever, MAX_RETRIEVER_K, MAX_SET_MEMBERS, MAX_SPARSE_TERMS};
         let (column_id, k) = match retriever {
+            Retriever::LearnedSparse {
+                column_id,
+                query,
+                k,
+            } => {
+                self.sparse_source(*column_id)?;
+                if query.trim().is_empty()
+                    || query.len() > crate::embedding::DEFAULT_MAX_EMBEDDING_TEXT_BYTES
+                {
+                    return Err(MongrelError::InvalidArgument(
+                        "invalid learned sparse query length".into(),
+                    ));
+                }
+                (*column_id, *k)
+            }
             Retriever::Ann {
                 column_id,
                 query,
@@ -10593,6 +10621,7 @@ impl Table {
                 query,
                 k,
             } => {
+                self.reject_raw_ann_if_model_bound(*column_id)?;
                 if !self.sparse.contains_key(column_id) {
                     return Err(MongrelError::InvalidArgument(format!(
                         "column {column_id} has no Sparse index"
@@ -10760,6 +10789,9 @@ impl Table {
         candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::RetrieverHit>> {
+        if let crate::query::Retriever::Sparse { column_id, .. } = retriever {
+            self.reject_raw_ann_if_model_bound(*column_id)?;
+        }
         let query_now = context.map_or_else(unix_nanos_now, |context| context.query_time_nanos());
         let mut read_ctx = SearchReadContext::new(self, snapshot, query_now);
         self.retrieve_filtered_with_ctx(
@@ -10977,6 +11009,11 @@ impl Table {
         use crate::query::{Retriever, RetrieverHit, RetrieverScore};
         let started = std::time::Instant::now();
         let scored: Vec<(RowId, RetrieverScore)> = match retriever {
+            Retriever::LearnedSparse { .. } => {
+                return Err(MongrelError::InvalidArgument(
+                    "LearnedSparse requires Database search".into(),
+                ))
+            }
             Retriever::Ann {
                 column_id,
                 query,
@@ -11288,6 +11325,11 @@ impl Table {
                                     }
                                 }
                                 let Value::Bytes(bytes) = cell else {
+                                    if read_ctx.completion.is_some() {
+                                        return Err(MongrelError::InvalidArgument(
+                                            "missing historical sparse vector".into(),
+                                        ));
+                                    }
                                     continue;
                                 };
                                 if let Some(ctx) = context {
@@ -11298,6 +11340,11 @@ impl Table {
                                 }
                                 let Ok(terms) = bincode::deserialize::<Vec<(u32, f32)>>(&bytes)
                                 else {
+                                    if read_ctx.completion.is_some() {
+                                        return Err(MongrelError::InvalidArgument(
+                                            "malformed historical sparse vector".into(),
+                                        ));
+                                    }
                                     continue;
                                 };
                                 if let Some(ctx) = context {
@@ -11322,7 +11369,12 @@ impl Table {
                                 ctx.consume(rescored.len())?;
                             }
                             rescored.sort_unstable_by(crate::index::sparse::cmp_sparse_candidate);
-                            rescored.truncate(*k);
+                            if let Some(buffer) = &mut read_ctx.completion {
+                                *buffer = rescored;
+                                rescored = buffer.iter().take(*k).copied().collect();
+                            } else {
+                                rescored.truncate(*k);
+                            }
                             crate::trace::QueryTrace::record(|trace| {
                                 trace.raw_candidates =
                                     trace.raw_candidates.saturating_add(total_candidates);
@@ -11418,6 +11470,9 @@ impl Table {
                                 .authorization_rejected
                                 .saturating_add(authorization_rejected_total);
                         });
+                        if let Some(buffer) = &mut read_ctx.completion {
+                            *buffer = candidates.into_scores();
+                        }
                         Ok(eligible_hits)
                     })
                     .transpose()?
@@ -11655,6 +11710,7 @@ impl Table {
             Retriever::Ann { k, .. }
             | Retriever::Sparse { k, .. }
             | Retriever::MinHash { k, .. }
+            | Retriever::LearnedSparse { k, .. }
             | Retriever::Bm25 { k, .. } => *k,
         };
         crate::trace::QueryTrace::record(|trace| {
@@ -11680,7 +11736,7 @@ impl Table {
                         }
                     }
                 }
-                Retriever::Sparse { .. } => {
+                Retriever::LearnedSparse { .. } | Retriever::Sparse { .. } => {
                     trace.sparse_candidate_nanos =
                         trace.sparse_candidate_nanos.saturating_add(elapsed)
                 }
@@ -11983,6 +12039,28 @@ impl Table {
         context: Option<&crate::query::AiExecutionContext>,
         after: Option<crate::query::SearchAfter>,
     ) -> Result<Vec<crate::query::SearchHit>> {
+        self.search_at_with_filters_and_context_inner(
+            request,
+            snapshot,
+            authorized,
+            candidate_authorization,
+            context,
+            after,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn search_at_with_filters_and_context_inner(
+        &self,
+        request: &crate::query::SearchRequest,
+        snapshot: Snapshot,
+        authorized: Option<&std::collections::HashSet<RowId>>,
+        candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
+        context: Option<&crate::query::AiExecutionContext>,
+        after: Option<crate::query::SearchAfter>,
+        providers: Option<&crate::embedding::RetrievalProviders<'_>>,
+    ) -> Result<Vec<crate::query::SearchHit>> {
         use crate::query::{
             ComponentScore, Condition, Fusion, SearchHit, MAX_FINAL_LIMIT, MAX_HARD_CONDITIONS,
             MAX_PROJECTION_COLUMNS, MAX_RETRIEVERS, MAX_RETRIEVER_WEIGHT,
@@ -12119,6 +12197,11 @@ impl Table {
             }
         }
 
+        let z_score = matches!(request.fusion, Fusion::WeightedZScore);
+        if request.requires_local_search() {
+            self.validate_local_search(request, providers, after)?;
+        }
+
         let hard_filter_started = std::time::Instant::now();
         let hard_filter = if request.must.is_empty() {
             None
@@ -12151,11 +12234,15 @@ impl Table {
 
         let constant = match request.fusion {
             Fusion::ReciprocalRank { constant } => constant,
+            Fusion::WeightedZScore => 0,
         };
         let query_now = context.map_or_else(unix_nanos_now, |context| context.query_time_nanos());
         let mut read_ctx = SearchReadContext::new(self, snapshot, query_now);
 
-        if request.retrievers.len() == 1 && request.rerank.is_none() && !force_generic_search_path()
+        if !request.requires_local_search()
+            && request.retrievers.len() == 1
+            && request.rerank.is_none()
+            && !force_generic_search_path()
         {
             return self.search_single_retriever(
                 &request.retrievers[0],
@@ -12179,15 +12266,46 @@ impl Table {
         let mut fusion_nanos = 0u64;
         let mut fused: std::collections::HashMap<RowId, (f64, Vec<ComponentScore>)> =
             std::collections::HashMap::new();
-        for named in retrievers {
+        let mut buffers = Vec::new();
+        let mut reservations = Vec::new();
+        for named in &retrievers {
             if named.weight == 0.0 {
                 continue;
             }
             if let Some(context) = context {
                 context.checkpoint()?;
             }
+            let resolved;
+            let leg = if let crate::query::Retriever::LearnedSparse {
+                column_id,
+                query,
+                k,
+            } = &named.retriever
+            {
+                let source = self.sparse_source(*column_id)?;
+                if let Some(ctx) = context {
+                    ctx.consume(crate::query::work_units(
+                        query.len(),
+                        crate::query::PARSE_WORK_QUANTUM,
+                    ))?;
+                }
+                let mut vectors = providers.expect("validated provider access").sparse(
+                    source,
+                    crate::SparseRole::Query,
+                    &[query],
+                )?;
+                resolved = crate::query::Retriever::Sparse {
+                    column_id: *column_id,
+                    query: vectors.remove(0),
+                    k: *k,
+                };
+                &resolved
+            } else {
+                &named.retriever
+            };
+            read_ctx.completion = z_score.then(Vec::new);
             let hits = self.retrieve_filtered_with_ctx(
-                &named.retriever,
+                leg,
                 snapshot,
                 hard_filter.as_ref(),
                 authorized,
@@ -12195,17 +12313,20 @@ impl Table {
                 context,
                 &mut read_ctx,
             )?;
+            if let Some(buffer) = read_ctx.completion.take() {
+                if let Some(providers) = providers {
+                    reservations.push(
+                        providers
+                            .reserve(buffer.capacity() * std::mem::size_of::<(RowId, f64)>())?,
+                    );
+                }
+                buffers.push(buffer);
+            }
             let retriever_name: std::sync::Arc<str> = named.name.as_str().into();
             let fusion_started = std::time::Instant::now();
             for hit in hits {
                 if let Some(context) = context {
                     context.consume(1)?;
-                }
-                let contribution = named.weight / (constant as f64 + hit.rank as f64);
-                if !contribution.is_finite() {
-                    return Err(MongrelError::InvalidArgument(
-                        "retriever contribution must be finite".into(),
-                    ));
                 }
                 let max_fused_candidates = context.map_or(
                     crate::query::MAX_FUSED_CANDIDATES,
@@ -12215,6 +12336,15 @@ impl Table {
                     return Err(MongrelError::WorkBudgetExceeded);
                 }
                 let entry = fused.entry(hit.row_id).or_default();
+                if z_score {
+                    continue;
+                }
+                let contribution = named.weight / (constant as f64 + hit.rank as f64);
+                if !contribution.is_finite() {
+                    return Err(MongrelError::InvalidArgument(
+                        "retriever contribution must be finite".into(),
+                    ));
+                }
                 entry.0 += contribution;
                 if !entry.0.is_finite() {
                     return Err(MongrelError::InvalidArgument(
@@ -12230,6 +12360,16 @@ impl Table {
             }
             fusion_nanos = fusion_nanos.saturating_add(fusion_started.elapsed().as_nanos() as u64);
         }
+        if z_score && !fused.is_empty() {
+            let start = std::time::Instant::now();
+            if let Some(providers) = providers {
+                reservations.push(providers.reserve(
+                    fused.len() * (128 + retrievers.len() * std::mem::size_of::<ComponentScore>()),
+                )?);
+            }
+            self.complete_z_scores(&retrievers, buffers, &mut fused, context, &mut read_ctx)?;
+            fusion_nanos += start.elapsed().as_nanos() as u64;
+        }
         let union_size = fused.len();
         let mut ranked: Vec<_> = fused
             .into_iter()
@@ -12237,20 +12377,32 @@ impl Table {
                 (row_id, fused_score, components, None, fused_score)
             })
             .collect();
-        let order = |(a_row, _, _, _, a_score): &(
-            RowId,
-            f64,
-            Vec<ComponentScore>,
-            Option<f32>,
-            f64,
-        ),
-                     (b_row, _, _, _, b_score): &(
-            RowId,
-            f64,
-            Vec<ComponentScore>,
-            Option<f32>,
-            f64,
-        )| { b_score.total_cmp(a_score).then_with(|| a_row.cmp(b_row)) };
+        let cross = matches!(
+            request.rerank,
+            Some(crate::query::Rerank::CrossEncoder { .. })
+        );
+        let order = |a: &hybrid::Ranked, b: &hybrid::Ranked| {
+            b.4.total_cmp(&a.4)
+                .then_with(|| {
+                    if cross {
+                        b.1.total_cmp(&a.1)
+                    } else {
+                        std::cmp::Ordering::Equal
+                    }
+                })
+                .then_with(|| a.0.cmp(&b.0))
+        };
+        if !ranked.is_empty()
+            && matches!(
+                request.rerank,
+                Some(
+                    crate::query::Rerank::AdjacentPairs { .. }
+                        | crate::query::Rerank::CrossEncoder { .. }
+                )
+            )
+        {
+            self.rerank_text(request, &mut ranked, context, &mut read_ctx, providers)?;
+        }
         if let Some(crate::query::Rerank::ExactVector {
             embedding_column,
             query,
@@ -12259,21 +12411,8 @@ impl Table {
             weight,
         }) = &request.rerank
         {
-            let fused_order = |(a_row, a_score, ..): &(
-                RowId,
-                f64,
-                Vec<ComponentScore>,
-                Option<f32>,
-                f64,
-            ),
-                               (b_row, b_score, ..): &(
-                RowId,
-                f64,
-                Vec<ComponentScore>,
-                Option<f32>,
-                f64,
-            )| {
-                b_score.total_cmp(a_score).then_with(|| a_row.cmp(b_row))
+            let fused_order = |a: &hybrid::Ranked, b: &hybrid::Ranked| {
+                b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
             };
             let selection_started = std::time::Instant::now();
             if let Some(context) = context {
@@ -12476,6 +12615,15 @@ impl Table {
             ranked.append(&mut remainder);
         }
         crate::trace::QueryTrace::record(|trace| {
+            if request.requires_local_search() {
+                trace.final_hits = out.len();
+                trace.underfill_reason =
+                    (out.len() < request.limit).then_some(if trace.candidate_cap_hit {
+                        "candidate_cap"
+                    } else {
+                        "eligible_candidates_exhausted"
+                    });
+            }
             trace.union_size = union_size;
             trace.fusion_nanos = trace.fusion_nanos.saturating_add(fusion_nanos);
             trace.projection_nanos = trace
@@ -15301,6 +15449,11 @@ impl Table {
                     .into(),
             ));
         }
+        if self.schema.has_managed_sparse() {
+            return Err(MongrelError::InvalidArgument(
+                "managed sparse requires Database::bulk_load".into(),
+            ));
+        }
         let n = user_columns.first().map(|(_, c)| c.len()).unwrap_or(0);
         if n == 0 {
             return Ok(self.current_epoch());
@@ -17609,6 +17762,17 @@ impl Table {
             next.default_value = default_change.clone();
         }
         if let Some(source_change) = &change.embedding_source {
+            if matches!(
+                source_change,
+                Some(crate::EmbeddingSource::GeneratedSparse { .. })
+            ) || matches!(
+                old.embedding_source,
+                Some(crate::EmbeddingSource::GeneratedSparse { .. })
+            ) {
+                return Err(MongrelError::Schema(
+                    "managed sparse bindings require a new table".into(),
+                ));
+            }
             next.embedding_source = source_change.clone();
         }
 
@@ -17638,6 +17802,7 @@ impl Table {
             .ok_or_else(|| MongrelError::Schema("schema id space exhausted".into()))?;
         schema.validate_auto_increment()?;
         schema.validate_defaults()?;
+        schema.validate_ai()?;
         Ok((next, Some(schema)))
     }
 

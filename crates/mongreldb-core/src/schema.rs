@@ -763,6 +763,15 @@ pub(crate) fn validate_no_duplicate_columns(columns: &[(u16, Value)]) -> Result<
 }
 
 impl Schema {
+    pub fn has_managed_sparse(&self) -> bool {
+        self.columns.iter().any(|c| {
+            matches!(
+                c.embedding_source,
+                Some(crate::EmbeddingSource::GeneratedSparse { .. })
+            )
+        })
+    }
+
     pub const MAX_EMBEDDING_DIM: u32 = 65_536;
 
     pub fn column(&self, name: &str) -> Option<&ColumnDef> {
@@ -778,6 +787,45 @@ impl Schema {
     /// Validate AI column/index representation and embedding values.
     pub fn validate_ai(&self) -> Result<()> {
         for column in &self.columns {
+            if let Some(crate::EmbeddingSource::GeneratedSparse {
+                source_column,
+                provider,
+                max_terms_doc,
+                max_terms_query,
+            }) = &column.embedding_source
+            {
+                provider
+                    .validate_retrieval()
+                    .map_err(MongrelError::EmbeddingIdentity)?;
+                if column.ty != TypeId::Bytes
+                    || column.flags != ColumnFlags::empty()
+                    || column.default_value.is_some()
+                    || !self.columns.iter().any(|source| {
+                        source.id == *source_column
+                            && source.id != column.id
+                            && source.ty == TypeId::Bytes
+                            && !source.flags.contains(ColumnFlags::NULLABLE)
+                            && source.embedding_source.is_none()
+                    })
+                    || !self.indexes.iter().any(|i| {
+                        i.column_id == column.id
+                            && i.kind == IndexKind::Sparse
+                            && i.predicate.is_none()
+                    })
+                    || self
+                        .indexes
+                        .iter()
+                        .any(|i| i.column_id == column.id && i.kind != IndexKind::Sparse)
+                    || [*max_terms_doc, *max_terms_query].iter().any(|&n| {
+                        n == 0
+                            || n > crate::query::MAX_SPARSE_TERMS
+                            || n > provider.dimension as usize
+                    })
+                {
+                    return Err(MongrelError::Schema("managed sparse requires non-null Bytes, a separate text source, a full sparse index and valid term caps".into()));
+                }
+                continue;
+            }
             let TypeId::Embedding { dim } = column.ty else {
                 if column.embedding_source.is_some() {
                     return Err(MongrelError::Schema(format!(
@@ -796,6 +844,7 @@ impl Schema {
             }
             match column.embedding_source.as_ref() {
                 None | Some(crate::embedding::EmbeddingSource::SuppliedByApplication) => {}
+                Some(crate::EmbeddingSource::GeneratedSparse { .. }) => unreachable!(),
                 Some(crate::embedding::EmbeddingSource::LocalModel { model_id, .. }) => {
                     if model_id.is_empty() {
                         return Err(MongrelError::Schema(format!(
@@ -845,7 +894,13 @@ impl Schema {
                     for source_id in &spec.source_columns {
                         if *source_id == column.id
                             || !sources.insert(*source_id)
-                            || !self.columns.iter().any(|source| source.id == *source_id)
+                            || !self.columns.iter().any(|source| {
+                                source.id == *source_id
+                                    && !matches!(
+                                        source.embedding_source,
+                                        Some(crate::EmbeddingSource::GeneratedSparse { .. })
+                                    )
+                            })
                         {
                             return Err(MongrelError::Schema(format!(
                                 "generated embedding column '{}' has invalid source column {}",
@@ -935,6 +990,10 @@ impl Schema {
             }
             let column = column.name.clone();
             let error = match (source, input) {
+                (EmbeddingSource::GeneratedSparse { .. }, None) => continue,
+                (EmbeddingSource::GeneratedSparse { .. }, _) => {
+                    EmbeddingError::GeneratedVectorRejected { column }
+                }
                 (EmbeddingSource::GeneratedColumnSpec { .. }, None | Some(Value::Null)) => continue,
                 (EmbeddingSource::GeneratedColumnSpec { .. }, Some(Value::Embedding(_))) => {
                     EmbeddingError::RawVectorRejected { column }
@@ -976,20 +1035,7 @@ impl Schema {
             match representation {
                 Some(IndexKind::Sparse) => match value {
                     Value::Null if column.flags.contains(ColumnFlags::NULLABLE) => {}
-                    Value::Bytes(bytes) => {
-                        let terms: Vec<(u32, f32)> = bincode::deserialize(bytes).map_err(|_| {
-                            MongrelError::InvalidArgument(format!(
-                                "sparse column '{}' requires an encoded sparse vector",
-                                column.name
-                            ))
-                        })?;
-                        if terms.is_empty() || terms.iter().any(|(_, weight)| !weight.is_finite()) {
-                            return Err(MongrelError::InvalidArgument(format!(
-                                "sparse column '{}' must be non-empty with finite weights",
-                                column.name
-                            )));
-                        }
-                    }
+                    Value::Bytes(bytes) => Self::validate_sparse_bytes_slice(column, bytes)?,
                     _ => {
                         return Err(MongrelError::InvalidArgument(format!(
                             "sparse column '{}' requires bytes or NULL",
@@ -1390,6 +1436,7 @@ impl Schema {
                 column.name
             )));
         }
+        let mut previous = None;
         let mut off = 8usize;
         while off < needed {
             let weight = f32::from_le_bytes([
@@ -1398,6 +1445,25 @@ impl Schema {
                 bytes[off + 6],
                 bytes[off + 7],
             ]);
+            if let Some(crate::EmbeddingSource::GeneratedSparse {
+                provider,
+                max_terms_doc,
+                ..
+            }) = &column.embedding_source
+            {
+                let token = u32::from_le_bytes(bytes[off..off + 4].try_into().unwrap());
+                if needed != bytes.len()
+                    || count > *max_terms_doc as u64
+                    || weight <= 0.0
+                    || token >= provider.dimension
+                    || previous.is_some_and(|last| last >= token)
+                {
+                    return Err(MongrelError::InvalidArgument(
+                        "invalid managed sparse vector".into(),
+                    ));
+                }
+                previous = Some(token);
+            }
             if !weight.is_finite() {
                 return Err(MongrelError::InvalidArgument(format!(
                     "sparse column '{}' must be non-empty with finite weights",
