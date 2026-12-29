@@ -1103,4 +1103,44 @@ console.log('smoke: rename_table ✓');
 }
 console.log('smoke: online Dense ANN replacement ✓');
 
+{
+  const dir = makeTempDir();
+  const database = Database.withPath(dir);
+  database.createTable('docs', {
+    columns: [
+      { id: 1, name: 'id', ty: 1, primaryKey: true, nullable: false },
+      { id: 2, name: 'body', ty: ColumnType.Bytes, primaryKey: false, nullable: false },
+    ],
+    indexes: [{ name: 'body_bm25', columnId: 2, kind: IndexKindSpec.Bm25 }],
+  });
+  const table = database.getTable('docs');
+  table.put([
+    { columnId: 1, int64: 1n },
+    { columnId: 2, bytes: Buffer.from('portfolio losses after earnings report') },
+  ]);
+  table.put([
+    { columnId: 1, int64: 2n },
+    { columnId: 2, bytes: Buffer.from('sunny weather and travel plans') },
+  ]);
+  table.put([
+    { columnId: 1, int64: 3n },
+    { columnId: 2, bytes: Buffer.from('earnings losses hit the portfolio hard') },
+  ]);
+  table.commit();
+  const hits = table.search({
+    retrievers: [
+      { kind: 'bm25', columnId: 2, name: 'bm25', weight: 1, k: 2, query: 'portfolio loss' },
+    ],
+    limit: 2,
+  });
+  assert.equal(hits.length, 2);
+  const ids = hits.map((hit) => Number(hit.cells.cells.find((cell) => cell.columnId === 1)?.int64));
+  assert.ok(ids.includes(1) || ids.includes(3), `BM25 hits ${ids} missed portfolio docs`);
+  assert.ok(!ids.includes(2), `BM25 hits ${ids} included weather doc`);
+  assert.equal(hits[0].components[0].rawScoreKind, 'bm25');
+  database.close();
+  rmSync(dir, { recursive: true, force: true });
+}
+console.log('smoke: BM25 index and retriever ✓');
+
 console.log('All smoke tests passed.');

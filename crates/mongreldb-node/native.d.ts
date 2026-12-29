@@ -38,7 +38,9 @@ export const enum IndexKindSpec {
    * Learned zonemap (PGM) for ordered range predicates. Engine SQL aliases:
    * `brin`, `learned_range`, `range`.
    */
-  LearnedRange = 5
+  LearnedRange = 5,
+  /** Built-in BM25 retrieval over analyzed text. */
+  Bm25 = 6
 }
 export const enum AnnQuantizationSpec {
   BinarySign = 0,
@@ -157,6 +159,13 @@ export interface IndexSpec {
   minhashPermutations?: number
   minhashBands?: number
   learnedRangeEpsilon?: number
+  /** BM25 term-frequency saturation. Engine default 1.2. */
+  bm25K1?: number
+  /** BM25 length normalization. Engine default 0.75. */
+  bm25B?: number
+  bm25Lowercase?: boolean
+  bm25Stopwords?: boolean
+  bm25Stemming?: boolean
 }
 export interface IndexJobInfo {
   jobId: bigint
@@ -297,7 +306,7 @@ export interface AnnRerankHitJs {
 /**
  * One named retriever for [`NativeTable::search`].
  *
- * `kind`: `"ann" | "sparse" | "minhash"`.
+ * `kind`: `"ann" | "sparse" | "minhash" | "bm25"`.
  */
 export interface RetrieverSpecJs {
   kind: string
@@ -309,9 +318,12 @@ export interface RetrieverSpecJs {
   sparseTokens?: Array<number>
   sparseWeights?: Array<number>
   members?: Array<string>
+  /** Query text for a `bm25` retriever. */
+  query?: string
 }
 /** Optional exact-vector rerank after fusion. */
 export interface RerankSpecJs {
+  kind?: string
   embeddingColumn: number
   query: Array<number>
   /** `"cosine" | "dot_product" | "euclidean"`. */
@@ -321,6 +333,7 @@ export interface RerankSpecJs {
 }
 /** Hybrid search request for [`NativeTable::search`]. */
 export interface SearchSpecJs {
+  fusion?: string
   must?: Array<ConditionSpec>
   retrievers: Array<RetrieverSpecJs>
   /** Reciprocal-rank fusion constant (default 60). */

@@ -384,6 +384,8 @@ pub enum IndexKindSpec {
     /// Learned zonemap (PGM) for ordered range predicates. Engine SQL aliases:
     /// `brin`, `learned_range`, `range`.
     LearnedRange,
+    /// Built-in BM25 retrieval over analyzed text.
+    Bm25,
 }
 
 #[napi]
@@ -500,6 +502,13 @@ pub struct IndexSpec {
     pub minhash_permutations: Option<u32>,
     pub minhash_bands: Option<u32>,
     pub learned_range_epsilon: Option<u32>,
+    /// BM25 term-frequency saturation. Engine default 1.2.
+    pub bm25_k1: Option<f64>,
+    /// BM25 length normalization. Engine default 0.75.
+    pub bm25_b: Option<f64>,
+    pub bm25_lowercase: Option<bool>,
+    pub bm25_stopwords: Option<bool>,
+    pub bm25_stemming: Option<bool>,
 }
 
 #[napi(object)]
@@ -810,6 +819,7 @@ fn index_definition(spec: IndexSpec) -> IndexDef {
         IndexKindSpec::Sparse => IndexKind::Sparse,
         IndexKindSpec::MinHash => IndexKind::MinHash,
         IndexKindSpec::LearnedRange => IndexKind::LearnedRange,
+        IndexKindSpec::Bm25 => IndexKind::Bm25,
     };
     IndexDef {
         name: spec.name,
@@ -926,7 +936,18 @@ fn index_definition(spec: IndexSpec) -> IndexDef {
                         }),
                 },
             ),
-            bm25: None,
+            bm25: (kind == IndexKind::Bm25).then_some({
+                let defaults = mongreldb_core::index::Bm25Options::default();
+                mongreldb_core::index::Bm25Options {
+                    k1: spec.bm25_k1.map(|value| value as f32).unwrap_or(defaults.k1),
+                    b: spec.bm25_b.map(|value| value as f32).unwrap_or(defaults.b),
+                    analyzer: mongreldb_core::index::AnalyzerConfig {
+                        lowercase: spec.bm25_lowercase.unwrap_or(defaults.analyzer.lowercase),
+                        stopwords: spec.bm25_stopwords.unwrap_or(defaults.analyzer.stopwords),
+                        stemming: spec.bm25_stemming.unwrap_or(defaults.analyzer.stemming),
+                    },
+                }
+            }),
         },
     }
 }
@@ -1474,10 +1495,26 @@ fn build_search_request(spec: &SearchSpecJs) -> napi::Result<SearchRequest> {
                     k,
                 }
             }
+            "bm25" => {
+                let query = r.query.clone().unwrap_or_default();
+                if query.trim().is_empty() {
+                    return Err(napi::Error::new(
+                        napi::Status::InvalidArg,
+                        "bm25 retriever requires a non-empty query",
+                    ));
+                }
+                Retriever::Bm25 {
+                    column_id: r.column_id,
+                    query,
+                    k,
+                }
+            }
             other => {
                 return Err(napi::Error::new(
                     napi::Status::InvalidArg,
-                    format!("unknown retriever kind {other:?}; expected ann, sparse, or minhash"),
+                    format!(
+                        "unknown retriever kind {other:?}; expected ann, sparse, minhash, or bm25"
+                    ),
                 ))
             }
         };
@@ -1582,6 +1619,7 @@ mod condition_limit_tests {
                 sparse_tokens: None,
                 sparse_weights: None,
                 members: None,
+                query: None,
             }],
         };
         assert!(build_search_request(&spec).is_err());
@@ -1685,7 +1723,7 @@ pub struct AnnRerankHitJs {
 
 /// One named retriever for [`NativeTable::search`].
 ///
-/// `kind`: `"ann" | "sparse" | "minhash"`.
+/// `kind`: `"ann" | "sparse" | "minhash" | "bm25"`.
 #[napi(object)]
 pub struct RetrieverSpecJs {
     pub kind: String,
@@ -1697,6 +1735,8 @@ pub struct RetrieverSpecJs {
     pub sparse_tokens: Option<Vec<u32>>,
     pub sparse_weights: Option<Vec<f64>>,
     pub members: Option<Vec<String>>,
+    /// Query text for a `bm25` retriever.
+    pub query: Option<String>,
 }
 
 /// Optional exact-vector rerank after fusion.
