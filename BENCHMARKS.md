@@ -256,6 +256,124 @@ All recall floors and CI thresholds pass; ANN, Sparse, and Hybrid p95 latencies
 exceed the tighter July 2026 reference-machine latency caps in
 `docs/ai/benchmark-thresholds.json`.
 
+## BM25 and hybrid retrieval (FiQA and SciFact)
+
+Measured 2026-12-29 on the same host class (`nighthawk`, Intel Core Ultra 9
+386H, 62 GiB RAM, NVIDIA RTX 5080 for Comparison B local model inference,
+Linux `7.4.0-rc7-1-cachyos-rc`) in the external retrieval-stack harness
+(baseline commit `13d0082`, 40,404 total queries, 0 errors, 0 out-of-scope
+hits). Re-verified on **0.71.0** (`ee44d86`) across FiQA and SciFact keyword
+and hybrid runs with **bit-for-bit identical top-10 rankings** on 648/648 FiQA
+and 300/300 SciFact queries and confirmed latency parity via back-to-back A/B
+under identical load. These are single-host engineering measurements, not
+cross-machine product guarantees.
+
+**Datasets and peer versions:**
+
+- **FiQA** (BEIR subset): 20,000 documents, 648 queries; scoped hybrid adds
+  1,260 tenant-filtered queries across 3 seeds and 4 selectivity tiers (50%,
+  10%, 1%, 0.1%).
+- **SciFact** (BEIR): 5,183 documents, 300 queries (no scoped split because
+  the scoped layout requires 420 queries/seed).
+- **Dense embeddings:** `all-MiniLM-L6-v2` (384-d cosine, precomputed query
+  vectors for every engine; MongrelDB HNSW Dense `m=16`,
+  `ef_construction=100`, `ef_search=100`).
+- **Systems:** MongrelDB (`0.71.0`, embedded release build), pgvector
+  (`docker.io/pgvector/pgvector:pg17`, `psycopg 3.3.11`, native `tsvector`),
+  LanceDB (`0.42.1`, native FTS), Qdrant (`docker.io/qdrant/qdrant:latest`,
+  `qdrant-client 1.21.0`, native sparse/keyword), sqlite-vec (`0.1.9`, native
+  FTS5). pgvector and Qdrant ran in local Docker containers (8 CPUs / 8 GiB
+  RAM caps, loopback TCP); MongrelDB, LanceDB, and sqlite-vec ran embedded.
+- **Fairness & tuning protocol:** Settings were chosen on held-out splits
+  (FiQA dev, SciFact train, NFCorpus dev) and frozen prior to test runs.
+  Comparison A uses the same RRF-1 pipeline (depth 50/leg, equal weights;
+  Qdrant uses `k=2` because it counts ranks from zero) and each engine's
+  standard keyword search. Comparison B uses each competitor's best held-out
+  fusion setting (`pgvector`: RRF 3; `LanceDB`: linear combination dense weight
+  0.60; `Qdrant`: RRF 1 dense weight 3; `sqlite-vec`: RRF 3) against
+  MongrelDB's full stack: 3-leg weighted z-score (`MiniLM` dense 0.50 + BM25
+  0.25 + `ibm-granite/granite-embedding-30m-sparse` 0.25, depth 100) and
+  optional `BAAI/bge-reranker-base` cross-encoder on top 20. Note that
+  Comparison B competitors fuse only `MiniLM` dense + native keyword without a
+  learned-sparse or cross-encoder model; MongrelDB's Comparison B client
+  latency includes live query encoding and reranking on the RTX 5080 over
+  loopback.
+
+### Keyword retrieval (`A_same_pipeline_keyword` and `B_full_stack_keyword`)
+
+Client-side latency in ms (MongrelDB BM25 engine-only p50/p95: FiQA `0.41 /
+0.84` ms, SciFact `0.20 / 0.34` ms; BM25 + adjacent pairs engine-only p50/p95:
+FiQA `1.49 / 2.14` ms, SciFact `1.76 / 2.26` ms):
+
+| Group | System | Config | FiQA nDCG@10 | FiQA p50/p95 ms | SciFact nDCG@10 | SciFact p50/p95 ms |
+|---|---|---|---:|---:|---:|---:|
+| A | **MongrelDB** | BM25 (`k1=1.2, b=0.75`) | **0.3406** | **0.49 / 0.95** | **0.6911** | **0.24 / 0.44** |
+| B | **MongrelDB** | BM25 + adjacent pairs | **0.3496** | 1.61 / 2.30 | **0.6952** | 1.90 / 2.40 |
+| A/B | pgvector | native `tsvector` | 0.2679 | 9.47 / 19.97 | 0.5977 | 5.95 / 11.14 |
+| A/B | LanceDB | native FTS | 0.3376 | 1.58 / 2.25 | 0.6884 | 1.64 / 2.45 |
+| A/B | Qdrant | native keyword/sparse | 0.3156 | 0.55 / 0.86 | 0.6655 | 0.49 / 0.80 |
+| A/B | sqlite-vec | native FTS5 | 0.3438 | 4.44 / 9.68 | 0.6859 | 1.68 / 3.48 |
+
+### Hybrid retrieval — same pipeline (`A_same_pipeline_hybrid`, RRF 1)
+
+Client-side latency in ms (MongrelDB engine-only p50/p95: FiQA `1.11 / 1.57`
+ms, SciFact `0.61 / 0.78` ms, FiQA scoped `1.03 / 5.17` ms):
+
+| System | Config | FiQA nDCG@10 | FiQA p50/p95 ms | SciFact nDCG@10 | SciFact p50/p95 ms | FiQA scoped nDCG@10 | Scoped p50/p95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **MongrelDB** | RRF 1 | 0.4720 | 1.22 / 1.69 | 0.7161 | **0.71 / 0.92** | 0.7463 | **1.14** / 5.37 |
+| pgvector | RRF 1 | 0.4464 | 10.93 / 20.51 | 0.6961 | 10.96 / 16.36 | 0.7298 | 5.27 / 25.62 |
+| LanceDB | RRF 1 | 0.4779 | 3.52 / 4.16 | 0.7120 | 3.49 / 4.36 | 0.7503 | 4.34 / 7.94 |
+| Qdrant | RRF 1 | 0.4671 | **1.17 / 1.49** | 0.7126 | 1.46 / 1.91 | 0.7390 | 1.38 / **2.13** |
+| sqlite-vec | RRF 1 | 0.4768 | 13.51 / 18.71 | 0.7167 | 4.56 / 6.26 | 0.7484 | 6.68 / 12.69 |
+
+### Hybrid retrieval — full stack (`B_full_stack_hybrid`)
+
+Client-side latency in ms. MongrelDB stack engine/provider breakdown (p50/p95
+ms): 3-leg z-score FiQA engine `3.50 / 4.54` + provider `4.41 / 5.19`, SciFact
+engine `2.13 / 2.62` + provider `4.42 / 5.56`, FiQA scoped engine `3.77 / 6.60`
++ provider `4.33 / 6.34`; with BGE top-20 rerank, engine stays `2.31–4.15` ms
+p50 and provider adds `46.40–48.97` ms p50:
+
+| System | Config | FiQA nDCG@10 | FiQA p50/p95 ms | SciFact nDCG@10 | SciFact p50/p95 ms | FiQA scoped nDCG@10 | Scoped p50/p95 ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **MongrelDB stack** | 3-leg z-score | **0.5106** | 8.16 / 9.54 | **0.7387** | 6.80 / 8.31 | **0.7652** | 8.07 / 11.99 |
+| **MongrelDB stack + rerank** | 3-leg z-score + BGE top 20 | **0.5180** | 49.95 / 53.01 | **0.7505** | 51.49 / 54.00 | **0.7709** | 51.07 / 55.58 |
+| pgvector | RRF 3 | 0.4506 | 10.69 / 20.40 | 0.7031 | 11.03 / 16.53 | 0.7288 | 5.09 / 25.61 |
+| LanceDB | linear comb., dense 0.60 | 0.5006 | 3.60 / 4.15 | 0.7177 | 3.35 / 4.13 | 0.7631 | 4.29 / 7.88 |
+| Qdrant | RRF 1, dense weight 3 | 0.4938 | **1.13 / 1.52** | 0.7060 | **1.49 / 2.02** | 0.7545 | **1.24 / 2.04** |
+| sqlite-vec | RRF 3 | 0.4787 | 12.88 / 18.14 | 0.7184 | 4.48 / 6.29 | 0.7484 | 6.62 / 12.48 |
+
+### Key takeaways and paired bootstrap 95% CIs
+
+- **Keyword latency:** MongrelDB BM25 has the lowest keyword p50 on both
+  datasets (`0.49` ms FiQA, `0.24` ms SciFact): **19.4× / 24.8×** faster than
+  pgvector `tsvector`, **9.1× / 7.0×** faster than sqlite-vec FTS5, **3.2× /
+  6.8×** faster than LanceDB FTS, and **1.1× / 2.0×** faster than Qdrant
+  sparse (Qdrant's FiQA keyword p95 of `0.86` ms edges MongrelDB's `0.95` ms).
+- **Keyword quality:** Standalone BM25 outperforms pgvector, Qdrant, and
+  LanceDB on both datasets and sqlite-vec on SciFact; on FiQA, MongrelDB
+  (`0.3406`) vs sqlite-vec (`0.3438`) is a statistical tie (paired Δ `-0.0032`,
+  95% CI `[-0.0091, +0.0027]`), and on SciFact, MongrelDB (`0.6911`) vs
+  LanceDB (`0.6884`) is `+0.0027` (`[-0.0071, +0.0129]`). Adding adjacent-pair
+  reranking (`B_full_stack_keyword`) ranks #1 on both (`0.3496` FiQA, Δ
+  `+0.0057` `[-0.0020, +0.0133]` vs sqlite-vec; `0.6952` SciFact, Δ `+0.0068`
+  `[-0.0045, +0.0186]` vs LanceDB).
+- **Hybrid quality & latency:** Under identical RRF-1 fusion, MongrelDB is
+  within 0.006 nDCG@10 of the top peer on FiQA (`-0.0059` `[-0.0128, +0.0006]`
+  vs LanceDB) and SciFact (`-0.0007` `[-0.0082, +0.0067]` vs sqlite-vec), while
+  running at `0.71` ms p50 on SciFact (**2.1×** faster than Qdrant, **4.9×**
+  faster than LanceDB, **6.4×** faster than sqlite-vec, **15.4×** faster than
+  pgvector). On FiQA scoped hybrid, LanceDB edges MongrelDB by `0.0040`
+  (`[-0.0080, -0.0003]`) while MongrelDB leads p50 (`1.14` ms vs `4.34` ms).
+- **Full-stack headroom:** MongrelDB's 3-leg z-score stack beats the top
+  2-leg competitor on SciFact (`+0.0203` `[+0.0066, +0.0342]` vs sqlite-vec)
+  and FiQA (`+0.0099` `[0.0000, +0.0202]` vs LanceDB); adding BGE top-20
+  reranking yields statistically significant gains on all three tasks
+  (`+0.0174` `[+0.0066, +0.0283]` FiQA, `+0.0321` `[+0.0174, +0.0471]`
+  SciFact, `+0.0078` `[+0.0019, +0.0136]` FiQA scoped) at ~50 ms client p50
+  driven by cross-encoder inference.
+
 ## Residual-closure benchmarks (PR A–F)
 
 The five residual items expose a structural benchmark and a stress benchmark

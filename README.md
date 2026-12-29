@@ -7,7 +7,7 @@
 <p align="center">
   <b>A log-structured columnar database for operational writes, learned indexes, and AI-native access.</b>
   <br />
-  Custom <code>.sr</code> columnar format · Bε-tree memtable · WAL with group commit · six public secondary index kinds · exact ANN reranking · multi-index intersection · MVCC snapshots · page-level encryption · declarative constraints · user/role auth · credential enforcement · replication · change data capture · DataFusion SQL · recursive CTEs · window functions · CREATE TABLE AS SELECT · materialized views · multi-statement SQL · FTS ranking · NAPI addon
+  Custom <code>.sr</code> columnar format · Bε-tree memtable · WAL with group commit · seven public secondary index kinds · exact ANN reranking · multi-index intersection · MVCC snapshots · page-level encryption · declarative constraints · user/role auth · credential enforcement · replication · change data capture · DataFusion SQL · recursive CTEs · window functions · CREATE TABLE AS SELECT · materialized views · multi-statement SQL · FTS ranking · NAPI addon
 </p>
 
 <p align="center">
@@ -32,7 +32,7 @@ The write path is an LSM/Bε-tree: an append-only WAL with group commit feeds a
 Bε-tree memtable keyed by `(RowId, Epoch)`, which flushes to immutable sorted
 runs (`.sr` PAX columnar pages).
 
-The read path merges memtable + sorted runs under MVCC snapshot isolation. Six
+The read path merges memtable + sorted runs under MVCC snapshot isolation. Seven
 user-creatable secondary index kinds resolve through a shared `RowId` space.
 Native conditions compose as strict intersections:
 
@@ -44,6 +44,7 @@ Native conditions compose as strict intersections:
 | **ANN** | HNSW / DiskANN / IVF × BinarySign / Dense / Product quantization | Approximate nearest neighbor candidates |
 | **Sparse** | Inverted token lists | SPLADE-style learned-sparse retrieval (top-k by sparse dot product) |
 | **MinHash** | LSH set-similarity | AI dedup/join primitives |
+| **BM25** | Inverted postings + analyzer (lowercasing, stopwords, Porter stemming) | Ranked full-text lexical retrieval (Okapi BM25 top-k) |
 
 HNSW implements `Ann`; PGM implements `LearnedRange`. PMA is an internal
 mutable-run tier. The implicit primary-key surface currently uses a `BTreeMap`
@@ -58,42 +59,49 @@ index while resolving through one shared RowId space.
 
 This supports:
 
-- RAG retrieval with dense ANN, sparse retrieval, lexical constraints, and
-  metadata filters;
+- RAG retrieval with dense ANN, in-engine BM25 full-text search, learned-sparse
+  retrieval, lexical constraints, and metadata filters;
 - ingestion-time near-duplicate detection with MinHash/LSH plus exact Jaccard
   verification;
-- agent memory retrieval by meaning, entities, recency, tenant, and memory type;
+- agent memory retrieval by meaning, keywords, entities, recency, tenant, and
+  memory type;
 - prompt caching and training-data deduplication;
-- local and embedded AI applications without a separate vector service.
+- local and embedded AI applications without a separate vector or full-text
+  service.
 
 | Signal | Index | Typical role |
 |---|---|---|
 | Dense embedding | HNSW | Semantic candidate generation |
 | Sparse vector | Inverted sparse index | Rare-term and learned lexical relevance |
-| Text | FM-index | Exact substring constraints |
+| Text (full-text) | Inverted BM25 index | Ranked lexical / keyword relevance (Okapi BM25) |
+| Text (substring) | FM-index | Exact substring constraints |
 | Token/entity/shingle set | MinHash/LSH | Near-duplicate and set-overlap candidates |
 | Tenant/category/status | Roaring bitmap | Access control and metadata filters |
 | Time/score | PGM learned range | Recency and numeric constraints |
 
 Native conditions currently compose as conjunctive candidate-set filters.
-ANN, Sparse, and MinHash calculate scores internally, but `Query` returns only
-surviving rows. MinHash returns approximate LSH candidates; exact verification
-cannot recover an LSH miss. The scored `Retriever` API and `/kit/retrieve`
-preserve raw scores; `/kit/set_similarity` adds exact Jaccard verification.
-`SearchRequest` and `/kit/search` apply hard filters first, union named
-retrievers, fuse ranks with deterministic RRF, and return component plus fused
-scores. An optional post-fusion exact-vector stage reranks a bounded candidate
-window while preserving the original fused score, exact score, final score,
-and final rank. Filtered retrieval evaluates RLS only for new approximate
-candidates and adaptively over-fetches, so a highly selective policy may
-honestly return fewer than `k` hits. ANN over-fetch stops at both the 250,000
-raw-candidate ceiling and the request fused-candidate ceiling; admin traces set
+ANN, Sparse, BM25, and MinHash calculate scores internally; `Query` returns
+only surviving rows for Boolean conditions, while BM25 is exposed exclusively
+through scored retrieval. MinHash returns approximate LSH candidates; exact
+verification cannot recover an LSH miss. The scored `Retriever` API and
+`/kit/retrieve` preserve raw scores; `/kit/set_similarity` adds exact Jaccard
+verification. `SearchRequest`, `/kit/search`, NAPI `table.search`, and C FFI
+`mongreldb_table_search` / `mongreldb_table_search_v2` apply hard filters
+first, union named retrievers (ANN, Sparse, BM25, MinHash), fuse ranks with
+deterministic RRF, and return component plus fused scores. An optional
+post-fusion exact-vector stage reranks a bounded candidate window while
+preserving the original fused score, exact score, final score, and final rank.
+Filtered retrieval evaluates RLS only for new approximate candidates and
+adaptively over-fetches, so a highly selective policy may honestly return fewer
+than `k` hits. ANN over-fetch stops at both the 250,000 raw-candidate ceiling
+and the request fused-candidate ceiling; admin traces set
 `ann_candidate_cap_hit` when that bound limits authorized recall.
 SQL exposes projected scored table functions: `ann_search_scored`,
 `sparse_search_scored`, `minhash_search_scored`, `set_similarity_scored`, and
-`hybrid_search_scored`. `ann_search_exact` and the matching Rust, Kit HTTP,
-NAPI, C FFI, and Rust client APIs rerank binary-HNSW candidates from stored
-full-precision vectors using cosine similarity, dot product, or L2 distance.
+`hybrid_search_scored` (which accepts `ann`, `sparse`, `minhash`, and `bm25`
+retrievers). `ann_search_exact` and the matching Rust, Kit HTTP, NAPI, C FFI,
+and Rust client APIs rerank binary-HNSW candidates from stored full-precision
+vectors using cosine similarity, dot product, or L2 distance.
 
 Every public AI surface rejects non-finite or oversized input. Shared ceilings
 include 10,000 final hits, 100,000 candidates per retriever, 32 retrievers, 256
@@ -112,8 +120,8 @@ Index options preserve existing defaults when omitted. `CREATE INDEX ... WITH
 `m`, `ef_construction`, `ef_search`; DiskANN `diskann_r` / `diskann_l` /
 `beam_width` / `diskann_alpha`; IVF `nlist` / `nprobe`; product-quantization
 `num_subvectors` / `bits_per_subvector` / `pq_training_samples` / `pq_seed` /
-`pq_rerank_factor`; MinHash `permutations` and `bands`; and learned-range
-`epsilon`.
+`pq_rerank_factor`; MinHash `permutations` and `bands`; learned-range
+`epsilon`; and BM25 `k1`, `b`, `lowercase`, `stopwords`, and `stemming`.
 
 The ANN algorithm and quantization are separate schema fields, with an explicit
 supported-combination matrix:
@@ -142,13 +150,17 @@ takes a short commit barrier. An algorithm or quantization change never
 silently rewrites an existing index.
 
 All language clients can declare `bitmap`, `fm_index`, `ann`,
-`learned_range`, `minhash`, and `sparse` indexes through `/kit/create_table`,
-including ANN, MinHash, learned-range, partial-index options, and portable
-`embedding_source` metadata. The native C ABI exposes the same controls through
-`mongreldb_schema_add_index_v2` and
-`mongreldb_schema_set_embedding_source_json`. Applications may supply vectors
-from any model, or the server can materialize them through a registered
-`EmbeddingProvider`. See [embeddings and retrieval policy](docs/22-embeddings-and-retrieval.md).
+`learned_range`, `minhash`, `sparse`, and `bm25` indexes through
+`/kit/create_table`, including ANN, BM25, MinHash, learned-range, partial-index
+options, and portable `embedding_source` metadata. The native C ABI exposes the
+same index controls through `mongreldb_schema_add_index_v2` / `v3` / `v4`
+(`mongreldb_index_options_v3` adds BM25 parameters) and
+`mongreldb_schema_set_embedding_source_json`, and exposes hybrid scored search
+through `mongreldb_table_search` (v1) and `mongreldb_table_search_v2` (adds
+`MDB_RETRIEVER_BM25` via `mongreldb_retriever_v2` without altering the frozen
+v1 struct layout). Applications may supply vectors from any model, or the
+server can materialize them through a registered `EmbeddingProvider`. See
+[embeddings and retrieval policy](docs/22-embeddings-and-retrieval.md).
 Recommended first production profile (single-node, HNSW Dense, catalog auth):
 [docs/24-production-single-node-hnsw-auth.md](docs/24-production-single-node-hnsw-auth.md).
 
@@ -172,6 +184,21 @@ On the 2026-12-13 `mongreldb-perf` compare (`0.67.2`, same machine class),
 was **29×**, and the join was **19×**. Durable single-row commits matched
 SQLite at about 5 ms. At 100 rows SQLite's reads were faster. Caveats and the
 DuckDB column are in [`BENCHMARKS.md`](BENCHMARKS.md).
+
+On the BEIR FiQA (20,000 docs, 648 queries) and SciFact (5,183 docs, 300
+queries) single-host retrieval benchmark (`0.71.0`, verified on `ee44d86`),
+in-engine BM25 achieved the fastest keyword p50 latency on both datasets
+(**0.49 ms** on FiQA, **0.24 ms** on SciFact — **19–25×** faster than pgvector
+`tsvector`, **7–9×** faster than sqlite-vec FTS5, **3.2–6.8×** faster than
+LanceDB FTS, and **1.1–2.0×** faster than Qdrant sparse). BM25 delivered higher
+nDCG@10 than pgvector, Qdrant, and LanceDB on both datasets (**0.3406** FiQA,
+**0.6911** SciFact) and higher than sqlite-vec on SciFact (statistical tie with
+sqlite-vec `0.3438` on FiQA, 95% CI `[-0.0091, +0.0027]`), while BM25 +
+adjacent-pair reranking ranked **#1** in keyword nDCG@10 on both (**0.3496**
+FiQA, **0.6952** SciFact). In same-pipeline RRF-1 hybrid retrieval, MongrelDB
+matched peers within 0.006 nDCG@10 at **1.22 ms** FiQA / **0.71 ms** SciFact
+p50; full tables, 3-leg z-score + cross-encoder stack results, bootstrap CIs,
+and methodology caveats are in [`BENCHMARKS.md`](BENCHMARKS.md#bm25-and-hybrid-retrieval-fiqa-and-scifact).
 
 ## Architecture
 
@@ -238,12 +265,12 @@ AI retrieval availability:
 
 | Surface | Boolean Query | Scored Retriever | Exact ANN rerank | Exact Set | Hybrid Search |
 |---|---:|---:|---:|---:|---:|
-| Rust core | Yes | Yes | Yes | Yes | Yes |
-| Kit HTTP | Non-ranked only | Yes | Yes | Yes | Yes |
-| SQL | Embedded only | Yes | Yes | Yes | Yes |
-| NAPI embedded | Yes | No typed helper | Yes | No typed helper | No typed helper |
-| C FFI | Yes | No typed helper | Yes | No typed helper | No typed helper |
-| Rust HTTP client | Non-ranked only | Yes | Yes | Yes | Yes |
+| Rust core | Yes | Yes | Yes | Yes | Yes (incl. BM25) |
+| Kit HTTP | Non-ranked only | Yes | Yes | Yes | Yes (incl. BM25) |
+| SQL | Embedded only | Yes (`hybrid_search_scored` for BM25) | Yes | Yes | Yes (incl. BM25) |
+| NAPI embedded | Yes | Via `table.search()` | Yes | No typed helper | Yes (`table.search()`, incl. BM25) |
+| C FFI | Yes | Via `mongreldb_table_search` / `v2` | Yes | No typed helper | Yes (`v2` for BM25) |
+| Rust HTTP client | Non-ranked only | Yes | Yes | Yes | Yes (incl. BM25) |
 
 Credentialed NAPI and C FFI typed reads use the same row-level security and
 column-mask checks as the core API. Raw `Table` access remains an explicit
@@ -460,8 +487,10 @@ database starts a fresh session (re-apply any view-defining migrations then).
 
 Current release-build measurements, commands, hardware, and methodology live
 in [`BENCHMARKS.md`](BENCHMARKS.md), including the 2026-12-13 SQLite and DuckDB
-comparison. Rerun `cargo run --release -p mongreldb-perf --bin compare` before
-replacing those figures.
+comparison and the BEIR FiQA / SciFact BM25 and hybrid retrieval comparison
+against pgvector, LanceDB, Qdrant, and sqlite-vec. Rerun
+`cargo run --release -p mongreldb-perf --bin compare` before replacing the
+SQLite/DuckDB figures.
 
 ## Setup
 
@@ -491,9 +520,9 @@ cargo run -p mongreldb-core --example hybrid_query --release   # hybrid-query de
 
 ```text
 crates/mongreldb-core/    WAL, memtable, Bε-tree, sorted runs (mmap'd), vectorized
-                          columnar codec, six secondary index kinds (Bitmap/PGM/FM/
-                          ANN/Sparse/MinHash), page stats, encryption, constraints,
-                          compaction, GC, check/doctor
+                          columnar codec, seven secondary index kinds (Bitmap/PGM/
+                          FM/ANN/Sparse/MinHash/BM25), page stats, encryption,
+                          constraints, compaction, GC, check/doctor
 crates/mongreldb-query/   DataFusion 56 SQL + Arrow frontend (predicate/projection
                           pushdown, multi-table joins, ann_search/sparse_match UDF,
                           result cache, Arrow IPC shadow, materialized views)
