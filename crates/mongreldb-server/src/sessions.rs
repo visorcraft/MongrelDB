@@ -494,26 +494,16 @@ pub fn spawn_session_reaper(store: Arc<SessionStore>) {
         .expect("spawn session-reaper");
 }
 
-/// Generate an opaque, cryptographically-random session token. Reads 16 bytes
-/// from `/dev/urandom` (Linux/macOS) and hex-encodes them. Session tokens are
-/// bearer capabilities, so there is NO predictable fallback: if the OS RNG is
-/// unavailable, this returns `None` and the caller rejects session creation
-/// (HTTP 503) rather than handing out a guessable token.
+/// Generate an opaque, cryptographically-random session token. Draws 16 bytes
+/// from the operating-system CSPRNG (`getrandom` via
+/// `mongreldb_core::encryption::fill_random`) and hex-encodes them. Session
+/// tokens are bearer capabilities, so there is NO predictable fallback: if the
+/// OS RNG is unavailable, this returns `None` and the caller rejects session
+/// creation (HTTP 503) rather than handing out a guessable token.
 fn random_token() -> Option<String> {
-    let bytes = read_urandom(16)?;
-    let mut n = 0u128;
-    for &b in &bytes {
-        n = (n << 8) | b as u128;
-    }
-    Some(format!("{n:032x}"))
-}
-
-fn read_urandom(n: usize) -> Option<Vec<u8>> {
-    use std::io::Read;
-    let mut f = std::fs::File::open("/dev/urandom").ok()?;
-    let mut buf = vec![0u8; n];
-    f.read_exact(&mut buf).ok()?;
-    Some(buf)
+    let mut bytes = [0u8; 16];
+    mongreldb_core::encryption::fill_random(&mut bytes).ok()?;
+    Some(SessionId::from_bytes(bytes).to_hex())
 }
 
 #[cfg(test)]
@@ -530,6 +520,19 @@ mod tests {
         // are short-lived and the OS reclaims on exit.
         std::mem::forget(dir);
         MongrelSession::open(db).unwrap()
+    }
+
+    #[test]
+    fn random_token_generates_distinct_canonical_hex_ids() {
+        let first = random_token().expect("OS CSPRNG should yield a session token");
+        let second = random_token().expect("OS CSPRNG should yield a session token");
+        assert_eq!(first.len(), 32);
+        assert_eq!(second.len(), 32);
+        assert!(first
+            .bytes()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')));
+        assert_ne!(first, second);
+        assert_eq!(SessionId::from_str(&first).unwrap().to_hex(), first);
     }
 
     #[test]
