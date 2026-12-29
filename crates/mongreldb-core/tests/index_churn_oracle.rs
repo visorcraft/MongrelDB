@@ -3670,7 +3670,8 @@ mod replay {
         match retriever {
             Retriever::Ann { k, .. }
             | Retriever::Sparse { k, .. }
-            | Retriever::MinHash { k, .. } => *k,
+            | Retriever::MinHash { k, .. }
+            | Retriever::Bm25 { k, .. } => *k,
         }
     }
 

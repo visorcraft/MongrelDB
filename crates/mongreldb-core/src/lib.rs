@@ -77,6 +77,14 @@ pub mod txn;
 pub mod wal;
 
 pub(crate) const MAX_READ_GENERATION_LAYERS: usize = 8;
+/// Soft cap for ANN frozen layers. Seal never rebuilds the HNSW graph; when
+/// this many frozen layers accumulate, the next writer maintenance pass merges
+/// delta entries into a clone of the base graph.
+pub(crate) const ANN_COMPACT_LAYER_THRESHOLD: usize = 8;
+/// Hard cap for ANN frozen layers. Reader pins may incrementally merge only
+/// when this many layers have accumulated, so search never fans out without
+/// bound while a writer is idle.
+pub(crate) const ANN_MAX_FROZEN_LAYERS: usize = 32;
 
 pub use crate::core::{DatabaseFileIdentity, LifecycleController, LifecycleState, OperationGuard};
 pub use ai_generation::{

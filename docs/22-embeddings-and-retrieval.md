@@ -137,6 +137,19 @@ For application-generated vectors, omit `embedding_source` or use
 `{"kind":"supplied_by_application"}`. This permits any model in any client
 without server model configuration.
 
+Columns bound to a managed embedding model (`generated_column_spec`,
+`configured_model`, `generated_column`, or `local_model`) reject raw
+`Value::Embedding` writes and raw ANN queries. Those paths return a typed
+`EmbeddingIdentity` error. Writes must go through generated-column
+materialization, and queries must use `retrieve_text` or another identity
+checked managed path. Unmanaged application-supplied vector columns keep the
+previous raw write and query behavior.
+
+The re-embedding coordinator still enforces identity, generation, fence, and
+resume invariants, but it is not wired to table storage. Hidden vector
+generations, batch materialization, and atomic ANN publish remain future
+storage work.
+
 ## Server provider registration
 
 `mongreldb-server` accepts repeatable `--embedding-provider <path>` options.

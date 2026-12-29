@@ -392,10 +392,23 @@ impl TableProvider for MongrelProvider {
     ) -> DFResult<Vec<datafusion::logical_expr::TableProviderFilterPushDown>> {
         use datafusion::logical_expr::TableProviderFilterPushDown;
         if self.snapshot.is_some() {
-            return Ok(vec![
-                TableProviderFilterPushDown::Unsupported;
-                filters.len()
-            ]);
+            let schema_ref = self.db.lock().schema().clone();
+            return Ok(filters
+                .iter()
+                .map(|f| match translate_filter(f, &schema_ref) {
+                    Some(
+                        mongreldb_core::Condition::FmContains { .. }
+                        | mongreldb_core::Condition::FmContainsAll { .. },
+                    ) => TableProviderFilterPushDown::Inexact,
+                    Some(_) => TableProviderFilterPushDown::Exact,
+                    None => match translate_ann_search(f, &schema_ref)
+                        .or_else(|| translate_sparse_match(f, &schema_ref))
+                    {
+                        Some(_) => TableProviderFilterPushDown::Exact,
+                        None => TableProviderFilterPushDown::Unsupported,
+                    },
+                })
+                .collect());
         }
         let schema_ref = self.db.lock().schema().clone();
         if self.security.is_some() {
@@ -485,10 +498,50 @@ impl TableProvider for MongrelProvider {
             required_columns.sort_unstable();
             required_columns.dedup();
             let rows = if let Some(snapshot) = self.snapshot {
-                let rows = self.db.lock().visible_rows(snapshot).map_err(core_err)?;
                 security
                     .database
-                    .secure_rows_for(&security.table, rows, principal.as_ref())
+                    .with_authorized_read(
+                        &security.table,
+                        principal.as_ref(),
+                        security.principal_catalog_bound,
+                        |table, _live, allowed, effective_principal| {
+                            security.database.require_columns_for(
+                                &security.table,
+                                mongreldb_core::ColumnOperation::Select,
+                                &required_columns,
+                                effective_principal,
+                            )?;
+                            let rows = if ai_conditions.is_empty() {
+                                table.query_at_with_allowed(
+                                    &mongreldb_core::Query {
+                                        conditions: filters
+                                            .iter()
+                                            .filter_map(|f| translate_filter(f, &self.core_schema))
+                                            .collect(),
+                                        limit: None,
+                                        offset: 0,
+                                    },
+                                    snapshot,
+                                    allowed,
+                                )?
+                            } else {
+                                table.query_at_with_allowed(
+                                    &mongreldb_core::Query {
+                                        conditions: ai_conditions.clone(),
+                                        limit: Some(mongreldb_core::query::MAX_FINAL_LIMIT),
+                                        offset: 0,
+                                    },
+                                    snapshot,
+                                    allowed,
+                                )?
+                            };
+                            security.database.secure_rows_for(
+                                &security.table,
+                                rows,
+                                effective_principal,
+                            )
+                        },
+                    )
                     .map_err(core_err)?
             } else {
                 security
@@ -560,18 +613,15 @@ impl TableProvider for MongrelProvider {
         let schema_ref = db.schema().clone();
 
         // Translate WHERE filters into index-backed Conditions.
-        let translated: Vec<mongreldb_core::Condition> = if historical {
-            Vec::new()
-        } else {
-            filters
-                .iter()
-                .filter_map(|f| {
-                    translate_filter(f, &schema_ref)
-                        .or_else(|| translate_ann_search(f, &schema_ref))
-                        .or_else(|| translate_sparse_match(f, &schema_ref))
-                })
-                .collect()
-        };
+        let translated: Vec<mongreldb_core::Condition> = filters
+            .iter()
+            .filter_map(|f| {
+                translate_filter(f, &schema_ref)
+                    .or_else(|| translate_ann_search(f, &schema_ref))
+                    .or_else(|| translate_sparse_match(f, &schema_ref))
+            })
+            .collect();
+        let _ = historical;
 
         // Index-served conditions require complete live indexes; a deferred
         // bulk load pays its one-time build here (Phase 14.7 lazy contract).

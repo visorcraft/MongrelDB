@@ -271,9 +271,11 @@ pub enum IndexKind {
     MinHash,
     /// Learned-sparse (SPLADE-style) retrieval over weighted token vectors.
     Sparse,
+    /// Built-in BM25 retrieval over analyzed text.
+    Bm25,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct IndexOptions {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ann: Option<AnnOptions>,
@@ -281,6 +283,8 @@ pub struct IndexOptions {
     pub minhash: Option<MinHashOptions>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub learned_range: Option<LearnedRangeOptions>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bm25: Option<crate::index::Bm25Options>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -539,7 +543,7 @@ const fn default_learned_range_epsilon() -> usize {
     16
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexDef {
     pub name: String,
     pub column_id: u16,
@@ -558,6 +562,7 @@ impl IndexDef {
         if self.options.ann.is_some() && self.kind != IndexKind::Ann
             || self.options.minhash.is_some() && self.kind != IndexKind::MinHash
             || self.options.learned_range.is_some() && self.kind != IndexKind::LearnedRange
+            || self.options.bm25.is_some() && self.kind != IndexKind::Bm25
         {
             return Err(MongrelError::Schema(format!(
                 "index {} has options for a different index kind",
@@ -864,7 +869,9 @@ impl Schema {
                 })?;
             let expected = match index.kind {
                 IndexKind::Ann => Some("Embedding"),
-                IndexKind::Sparse | IndexKind::MinHash | IndexKind::FmIndex => Some("Bytes"),
+                IndexKind::Sparse | IndexKind::MinHash | IndexKind::FmIndex | IndexKind::Bm25 => {
+                    Some("Bytes")
+                }
                 _ => None,
             };
             if let Some(expected) = expected {
@@ -989,19 +996,84 @@ impl Schema {
                         )));
                     }
                 },
-                Some(IndexKind::FmIndex) => match value {
+            Some(IndexKind::FmIndex) => match value {
+                Value::Null if column.flags.contains(ColumnFlags::NULLABLE) => {}
+                Value::Bytes(_) => {}
+                _ => {
+                    return Err(MongrelError::InvalidArgument(format!(
+                        "FM text column '{}' requires bytes or NULL",
+                        column.name
+                    )));
+                }
+            },
+            Some(IndexKind::Bm25) => match value {
+                Value::Null if column.flags.contains(ColumnFlags::NULLABLE) => {}
+                Value::Bytes(_) => {}
+                _ => {
+                    return Err(MongrelError::InvalidArgument(format!(
+                        "BM25 text column '{}' requires bytes or NULL",
+                        column.name
+                    )));
+                }
+            },
+            _ => {}
+        }
+        if let TypeId::Embedding { dim } = &column.ty {
+            if column
+                .embedding_source
+                .as_ref()
+                .is_some_and(crate::embedding::EmbeddingSource::requires_model_identity)
+            {
+                match value {
                     Value::Null if column.flags.contains(ColumnFlags::NULLABLE) => {}
-                    Value::Bytes(_) => {}
-                    _ => {
-                        return Err(MongrelError::InvalidArgument(format!(
-                            "FM text column '{}' requires bytes or NULL",
-                            column.name
-                        )));
+                    Value::GeneratedEmbedding(generated) => {
+                        if generated.vector.len() != *dim as usize {
+                            return Err(MongrelError::EmbeddingIdentity(
+                                crate::embedding::EmbeddingError::DimensionMismatch {
+                                    expected: *dim,
+                                    got: generated.vector.len() as u32,
+                                },
+                            ));
+                        }
+                        if let Some(expected_model) = column
+                            .embedding_source
+                            .as_ref()
+                            .and_then(crate::embedding::EmbeddingSource::model_id)
+                        {
+                            if generated.metadata.model_id != expected_model {
+                                return Err(MongrelError::EmbeddingIdentity(
+                                    crate::embedding::EmbeddingError::ModelIdentityMismatch {
+                                        expected: expected_model.to_string(),
+                                        got: generated.metadata.model_id.clone(),
+                                    },
+                                ));
+                            }
+                        }
+                        if let Some(expected_version) = column
+                            .embedding_source
+                            .as_ref()
+                            .and_then(crate::embedding::EmbeddingSource::model_version)
+                        {
+                            if generated.metadata.model_version != expected_version {
+                                return Err(MongrelError::EmbeddingIdentity(
+                                    crate::embedding::EmbeddingError::ModelVersionMismatch {
+                                        expected: expected_version.to_string(),
+                                        got: generated.metadata.model_version.clone(),
+                                    },
+                                ));
+                            }
+                        }
                     }
-                },
-                _ => {}
+                    Value::Embedding(_) => {
+                        return Err(MongrelError::EmbeddingIdentity(
+                            crate::embedding::EmbeddingError::RawVectorRejected {
+                                column: column.name.clone(),
+                            },
+                        ));
+                    }
+                    _ => {}
+                }
             }
-            if let TypeId::Embedding { dim } = &column.ty {
                 let Some(values) = value.as_embedding() else {
                     if matches!(value, Value::Null) {
                         continue;
@@ -1198,9 +1270,30 @@ impl Schema {
                     )));
                 }
             },
+            Some(IndexKind::Bm25) => match value {
+                Value::Bytes(_) => {}
+                _ => {
+                    return Err(MongrelError::InvalidArgument(format!(
+                        "BM25 text column '{}' requires bytes or NULL",
+                        column.name
+                    )));
+                }
+            },
             _ => {}
         }
         if let TypeId::Embedding { dim } = &column.ty {
+            if column
+                .embedding_source
+                .as_ref()
+                .is_some_and(crate::embedding::EmbeddingSource::requires_model_identity)
+                && matches!(value, Value::Embedding(_))
+            {
+                return Err(MongrelError::EmbeddingIdentity(
+                    crate::embedding::EmbeddingError::RawVectorRejected {
+                        column: column.name.clone(),
+                    },
+                ));
+            }
             let Some(values) = value.as_embedding() else {
                 return Err(MongrelError::InvalidArgument(format!(
                     "embedding column '{}' requires an embedding value",
@@ -1905,6 +1998,7 @@ mod tests {
                 ann: Some(options),
                 minhash: None,
                 learned_range: None,
+                bm25: None,
             },
         }
     }

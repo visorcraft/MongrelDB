@@ -1345,6 +1345,7 @@ fn index_kind_name(kind: IndexKind) -> &'static str {
         IndexKind::LearnedRange => "learned_range",
         IndexKind::MinHash => "minhash",
         IndexKind::Sparse => "sparse",
+        IndexKind::Bm25 => "bm25",
     }
 }
 
@@ -1447,6 +1448,7 @@ fn kit_index_kind(kind: &str) -> std::result::Result<IndexKind, String> {
         "learned_range" | "range" => Ok(IndexKind::LearnedRange),
         "minhash" | "lsh" => Ok(IndexKind::MinHash),
         "sparse" => Ok(IndexKind::Sparse),
+        "bm25" => Ok(IndexKind::Bm25),
         _ => Err(format!("unknown index kind: {kind}")),
     }
 }
@@ -1454,7 +1456,7 @@ fn kit_index_kind(kind: &str) -> std::result::Result<IndexKind, String> {
 fn validate_index_type(kind: IndexKind, ty: &TypeId) -> bool {
     match kind {
         IndexKind::Ann => matches!(ty, TypeId::Embedding { .. }),
-        IndexKind::Sparse | IndexKind::MinHash | IndexKind::FmIndex => {
+        IndexKind::Sparse | IndexKind::MinHash | IndexKind::FmIndex | IndexKind::Bm25 => {
             matches!(ty, TypeId::Bytes)
         }
         IndexKind::LearnedRange => matches!(
@@ -2278,6 +2280,9 @@ fn retriever_score_json(score: RetrieverScore) -> Jval {
         RetrieverScore::MinHashEstimatedJaccard(value) => {
             json!({"kind":"minhash_estimated_jaccard","value":value})
         }
+        RetrieverScore::Bm25(value) => {
+            json!({"kind":"bm25","value":value})
+        }
     }
 }
 
@@ -2719,7 +2724,8 @@ fn execute_kit_search(
                 let k = match &named.retriever {
                     Retriever::Ann { k, .. }
                     | Retriever::Sparse { k, .. }
-                    | Retriever::MinHash { k, .. } => *k,
+                    | Retriever::MinHash { k, .. }
+                    | Retriever::Bm25 { k, .. } => *k,
                 };
                 total.checked_add(k).ok_or(MongrelError::WorkBudgetExceeded)
             },

@@ -245,6 +245,17 @@ pub(crate) trait AnnBackend: Send + Sync {
 
     /// Clone into a boxed value (so `AnnIndex` can clone its active delta).
     fn clone_box(&self) -> Box<dyn AnnBackend>;
+
+    /// Insert a native stored entry into an already-built graph.
+    ///
+    /// HNSW and DiskANN accept incremental inserts into a cloned frozen base.
+    /// IVF and product-quantized backends return `Err` so consolidation falls
+    /// back to a deterministic rebuild.
+    fn insert_native_entry(&mut self, _bytes: &[u8], _row_id: RowId) -> Result<()> {
+        Err(crate::MongrelError::InvalidArgument(
+            "ANN backend does not support incremental native inserts".into(),
+        ))
+    }
 }
 
 // ── Hnsw (BinarySign / Hamming) backend ──────────────────────────────────────
@@ -332,6 +343,11 @@ impl AnnBackend for Hnsw {
     fn clone_box(&self) -> Box<dyn AnnBackend> {
         Box::new(self.clone())
     }
+
+    fn insert_native_entry(&mut self, bytes: &[u8], row_id: RowId) -> Result<()> {
+        self.insert(bytes.to_vec(), row_id);
+        Ok(())
+    }
 }
 
 // ── DenseHnsw (Dense / cosine) backend ───────────────────────────────────────
@@ -416,6 +432,12 @@ impl AnnBackend for DenseHnsw {
 
     fn clone_box(&self) -> Box<dyn AnnBackend> {
         Box::new(self.clone())
+    }
+
+    fn insert_native_entry(&mut self, bytes: &[u8], row_id: RowId) -> Result<()> {
+        let vec = le_bytes_to_vec(bytes, self.dim());
+        self.insert(vec, row_id);
+        Ok(())
     }
 }
 

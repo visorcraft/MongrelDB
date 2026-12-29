@@ -163,6 +163,7 @@ fn retriever_score_higher_better(score: RetrieverScore) -> f64 {
         RetrieverScore::AnnCosineDistance(distance) => -f64::from(distance),
         RetrieverScore::SparseDotProduct(score) => score,
         RetrieverScore::MinHashEstimatedJaccard(jaccard) => f64::from(jaccard),
+        RetrieverScore::Bm25(score) => score,
     }
 }
 

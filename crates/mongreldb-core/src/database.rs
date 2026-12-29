@@ -7376,7 +7376,7 @@ impl Database {
                         }
                     }
                 }
-                table_guard.retrieve_at_with_candidate_authorization_on_generation(
+                table_guard.retrieve_at_verified_model_identity(
                     &retriever,
                     snapshot,
                     authorization,

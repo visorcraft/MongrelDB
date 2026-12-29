@@ -1482,7 +1482,8 @@ impl RemoteAiTransport {
             match &mut named.retriever {
                 Retriever::Ann { k, .. }
                 | Retriever::Sparse { k, .. }
-                | Retriever::MinHash { k, .. } => *k = local_k,
+                | Retriever::MinHash { k, .. }
+                | Retriever::Bm25 { k, .. } => *k = local_k,
             }
         }
         if let Some(Rerank::ExactVector {

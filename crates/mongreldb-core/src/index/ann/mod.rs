@@ -675,7 +675,7 @@ impl AnnIndex {
         }
         let frozen_layers: Vec<Arc<dyn AnnBackend>> = match checkpoint.payload {
             AnnCheckpointPayload::Layered { layers } => {
-                if layers.is_empty() || layers.len() > crate::MAX_READ_GENERATION_LAYERS {
+                if layers.is_empty() || layers.len() > crate::ANN_MAX_FROZEN_LAYERS {
                     return Err("ANN layered checkpoint has invalid layer count".into());
                 }
                 let mut out = Vec::with_capacity(layers.len());
@@ -859,8 +859,11 @@ impl AnnIndex {
         let empty = self.active.empty_active();
         let sealed = std::mem::replace(&mut self.active, empty);
         Arc::make_mut(&mut self.frozen).push(Arc::from(sealed));
-        if self.frozen.len() >= crate::MAX_READ_GENERATION_LAYERS {
-            self.consolidate_frozen();
+        // Seal is on the reader-pin path. Never rebuild the whole graph here:
+        // layered search stays snapshot-consistent, and compaction is amortized
+        // onto the writer or a hard layer cap.
+        if self.frozen.len() >= crate::ANN_MAX_FROZEN_LAYERS {
+            self.merge_deltas_incrementally();
         }
         Ok(())
     }
@@ -868,6 +871,44 @@ impl AnnIndex {
     /// Compaction step (S1C-003): merge every frozen delta into a single new
     /// immutable base graph. The active delta is left untouched.
     pub fn merge_deltas_into_base(&mut self) {
+        self.merge_deltas_incrementally();
+    }
+
+    /// Merge frozen deltas into one base. Prefer inserting delta entries into a
+    /// clone of the existing base graph; fall back to a deterministic rebuild
+    /// when the backend cannot accept incremental native inserts.
+    pub(crate) fn compact_if_needed(&mut self, hard_cap_only: bool) {
+        let threshold = if hard_cap_only {
+            crate::ANN_MAX_FROZEN_LAYERS
+        } else {
+            crate::ANN_COMPACT_LAYER_THRESHOLD
+        };
+        if self.frozen.len() >= threshold {
+            self.merge_deltas_incrementally();
+        }
+    }
+
+    fn merge_deltas_incrementally(&mut self) {
+        if self.frozen.len() <= 1 {
+            return;
+        }
+        let mut base = self.frozen[0].clone_box();
+        let mut incremental = true;
+        for layer in self.frozen.iter().skip(1) {
+            for (bytes, row_id) in layer.entries() {
+                if base.insert_native_entry(&bytes, row_id).is_err() {
+                    incremental = false;
+                    break;
+                }
+            }
+            if !incremental {
+                break;
+            }
+        }
+        if incremental {
+            self.frozen = Arc::new(vec![Arc::from(base)]);
+            return;
+        }
         self.consolidate_frozen();
     }
 
@@ -1201,7 +1242,9 @@ mod tests {
             writer.insert(&vector, RowId(id)).unwrap();
             writer.seal();
         }
-        assert!(writer.frozen_layer_count() < crate::MAX_READ_GENERATION_LAYERS);
+        assert!(writer.frozen_layer_count() > 1);
+        writer.merge_deltas_into_base();
+        assert_eq!(writer.frozen_layer_count(), 1);
         let generation = writer.clone();
         writer.insert(&[1.0; 8], RowId(99)).unwrap();
         assert!(!generation

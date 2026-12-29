@@ -190,6 +190,11 @@ impl EmbeddingSource {
     pub fn requires_provider(&self) -> bool {
         !matches!(self, Self::SuppliedByApplication)
     }
+
+    /// Generated or declared model columns reject raw application vectors.
+    pub fn requires_model_identity(&self) -> bool {
+        !matches!(self, Self::SuppliedByApplication)
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -249,6 +254,16 @@ pub enum EmbeddingError {
     Execution(String),
     #[error("no active ANN semantic identity for embedding column {0}")]
     NoActiveAnnIdentity(u16),
+    #[error("raw vector write rejected for model-bound embedding column '{column}'")]
+    RawVectorRejected { column: String },
+    #[error("raw vector query rejected for model-bound embedding column {column_id}; supply matching model identity or use retrieve_text")]
+    RawQueryRejected { column_id: u16 },
+    #[error("embedding query dimension mismatch for column {column_id}: expected {expected}, got {got}")]
+    QueryDimensionMismatch {
+        column_id: u16,
+        expected: u32,
+        got: u32,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

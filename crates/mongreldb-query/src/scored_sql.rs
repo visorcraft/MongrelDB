@@ -157,6 +157,11 @@ enum HybridRetriever {
         query: Vec<(u32, f32)>,
         k: usize,
     },
+    Bm25 {
+        column: String,
+        query: String,
+        k: usize,
+    },
     #[serde(rename = "minhash", alias = "min_hash")]
     MinHash {
         column: String,
@@ -174,6 +179,11 @@ impl HybridRetriever {
                 k: *k,
             },
             Self::Sparse { column, query, k } => Retriever::Sparse {
+                column_id: column_id(schema, column)?,
+                query: query.clone(),
+                k: *k,
+            },
+            Self::Bm25 { column, query, k } => Retriever::Bm25 {
                 column_id: column_id(schema, column)?,
                 query: query.clone(),
                 k: *k,
@@ -1622,6 +1632,9 @@ fn score_json(score: RetrieverScore) -> serde_json::Value {
         }
         RetrieverScore::MinHashEstimatedJaccard(value) => {
             serde_json::json!({"kind":"minhash_estimated_jaccard","value":value})
+        }
+        RetrieverScore::Bm25(value) => {
+            serde_json::json!({"kind":"bm25","value":value})
         }
     }
 }

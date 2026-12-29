@@ -336,6 +336,7 @@ fn index_kind_from_c(kind: i32) -> Result<IndexKind, ErrorCode> {
         3 => Ok(IndexKind::LearnedRange),
         4 => Ok(IndexKind::MinHash),
         5 => Ok(IndexKind::Sparse),
+        6 => Ok(IndexKind::Bm25),
         _ => Err(set_error_msg(
             ErrorCode::InvalidArgument,
             format!("invalid index kind {kind}"),
@@ -666,7 +667,7 @@ impl SchemaBuilder {
                         },
                     });
                 }
-                IndexKind::Bitmap | IndexKind::FmIndex | IndexKind::Sparse => {}
+                IndexKind::Bitmap | IndexKind::FmIndex | IndexKind::Sparse | IndexKind::Bm25 => {}
             }
             if options.predicate.is_null() {
                 None
@@ -777,7 +778,7 @@ impl SchemaBuilder {
                     },
                 });
             }
-            IndexKind::Bitmap | IndexKind::FmIndex | IndexKind::Sparse => {}
+            IndexKind::Bitmap | IndexKind::FmIndex | IndexKind::Sparse | IndexKind::Bm25 => {}
         }
         let predicate = if options.predicate.is_null() {
             None

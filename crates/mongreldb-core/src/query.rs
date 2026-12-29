@@ -236,6 +236,11 @@ pub enum Retriever {
         members: Vec<SetMember>,
         k: usize,
     },
+    Bm25 {
+        column_id: u16,
+        query: String,
+        k: usize,
+    },
 }
 
 impl Retriever {
@@ -243,7 +248,8 @@ impl Retriever {
         match self {
             Self::Ann { column_id, .. }
             | Self::Sparse { column_id, .. }
-            | Self::MinHash { column_id, .. } => *column_id,
+            | Self::MinHash { column_id, .. }
+            | Self::Bm25 { column_id, .. } => *column_id,
         }
     }
 }
@@ -287,6 +293,7 @@ pub enum RetrieverScore {
     AnnCosineDistance(f32),
     SparseDotProduct(f64),
     MinHashEstimatedJaccard(f32),
+    Bm25(f64),
 }
 
 /// ANN candidate distance from the index before exact-vector reranking.
@@ -878,6 +885,16 @@ fn cursor_retriever(retriever: &Retriever) -> Vec<u8> {
             for member in members {
                 cursor_bytes(&mut out, &member);
             }
+        }
+        Retriever::Bm25 {
+            column_id,
+            query,
+            k,
+        } => {
+            out.push(3);
+            cursor_u16(&mut out, *column_id);
+            cursor_u64(&mut out, *k as u64);
+            cursor_bytes(&mut out, query.as_bytes());
         }
     }
     out

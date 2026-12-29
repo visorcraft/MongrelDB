@@ -107,6 +107,8 @@ pub enum MongrelError {
     CursorExpired,
     #[error("{0}")]
     Other(String),
+    #[error("{0}")]
+    EmbeddingIdentity(crate::embedding::EmbeddingError),
 }
 
 impl MongrelError {
@@ -218,6 +220,7 @@ impl MongrelError {
             // replication glue): treated as the serving replica failing to
             // complete the request. Callers must inspect the message.
             MongrelError::Other(_) => ErrorCategory::ReplicaUnavailable,
+            MongrelError::EmbeddingIdentity(_) => ErrorCategory::SchemaVersionMismatch,
         }
     }
 }

@@ -14,8 +14,8 @@ use crate::encryption::DEK_LEN;
 use crate::epoch::{Epoch, EpochAuthority, EpochGuard, MaintenanceReceipt, Snapshot, VersionStamp};
 use crate::global_idx;
 use crate::index::{
-    AnnIndex, BitmapIndex, ColumnLearnedRange, FmIndex, HotIndex, IndexGeneration, MinHashIndex,
-    SparseIndex,
+    AnnIndex, BitmapIndex, Bm25Index, ColumnLearnedRange, FmIndex, HotIndex, IndexGeneration,
+    MinHashIndex, SparseIndex,
 };
 use crate::manifest::{self, Manifest, RunRef, TtlPolicy};
 use crate::memtable::{Memtable, MemtableVisibleVersionCursor, Row, Value};
@@ -1487,6 +1487,7 @@ pub(crate) enum SecondaryIndexArtifact {
     Ann(u16, Box<AnnIndex>),
     Sparse(u16, SparseIndex),
     MinHash(u16, MinHashIndex),
+    Bm25(u16, Bm25Index),
 }
 
 /// The sealed in-memory deltas captured with a [`ReadGeneration`]: memtable,
@@ -1664,6 +1665,7 @@ pub struct Table {
     fm: HashMap<u16, FmIndex>,
     sparse: HashMap<u16, SparseIndex>,
     minhash: HashMap<u16, MinHashIndex>,
+    bm25: HashMap<u16, Bm25Index>,
     /// Per-column learned (PGM) range indexes for `IndexKind::LearnedRange`
     /// columns, built from the single sorted run.
     learned_range: Arc<HashMap<u16, ColumnLearnedRange>>,
@@ -3545,7 +3547,7 @@ impl Table {
     {
         let mut build_schema = self.schema.clone();
         build_schema.indexes = vec![definition.clone()];
-        let (mut bitmap, mut ann, mut fm, mut sparse, mut minhash) = empty_indexes(&build_schema);
+        let (mut bitmap, mut ann, mut fm, mut sparse, mut minhash, mut bm25) = empty_indexes(&build_schema);
         let name_to_id: HashMap<&str, u16> = self
             .schema
             .columns
@@ -3599,6 +3601,7 @@ impl Table {
                     &mut fm,
                     &mut sparse,
                     &mut minhash,
+                    &mut bm25,
                 );
             }
         }
@@ -3625,6 +3628,9 @@ impl Table {
             IndexKind::MinHash => minhash
                 .remove(&column_id)
                 .map(|index| SecondaryIndexArtifact::MinHash(column_id, index)),
+            IndexKind::Bm25 => bm25
+                .remove(&column_id)
+                .map(|index| SecondaryIndexArtifact::Bm25(column_id, index)),
             IndexKind::LearnedRange => {
                 let epsilon = definition
                     .options
@@ -3841,7 +3847,7 @@ impl Table {
             Some(root) => manifest::write_durable(root, &mut manifest, manifest_meta_dek.as_ref())?,
             None => manifest::write_atomic(&dir, &mut manifest, manifest_meta_dek.as_ref())?,
         }
-        let (bitmap, ann, fm, sparse, minhash) = empty_indexes(&schema);
+        let (bitmap, ann, fm, sparse, minhash, bm25) = empty_indexes(&schema);
         let column_keys = build_column_keys(ctx.kek.as_deref(), &schema);
         let auto_inc = resolve_auto_inc(&schema);
         let rcache_dir = dir.join(RCACHE_DIR);
@@ -3880,6 +3886,7 @@ impl Table {
             fm,
             sparse,
             minhash,
+            bm25,
             learned_range: Arc::new(HashMap::new()),
             pk_by_row: ReversePkMap::new(),
             pinned: BTreeMap::new(),
@@ -4246,6 +4253,7 @@ impl Table {
             fm: HashMap::new(),
             sparse: HashMap::new(),
             minhash: HashMap::new(),
+            bm25: HashMap::new(),
             learned_range: Arc::new(HashMap::new()),
             pk_by_row: ReversePkMap::new(),
             pinned: BTreeMap::new(),
@@ -4360,7 +4368,7 @@ impl Table {
                 // vectors yet). Re-seed any schema-declared maps that were
                 // skipped so retrievers like ANN do not fail with "has no
                 // ANN index" after reopen.
-                let (bitmap0, ann0, fm0, sparse0, minhash0) = empty_indexes(&db.schema);
+                let (bitmap0, ann0, fm0, sparse0, minhash0, bm250) = empty_indexes(&db.schema);
                 for (cid, idx) in bitmap0 {
                     db.bitmap.entry(cid).or_insert(idx);
                 }
@@ -4376,6 +4384,10 @@ impl Table {
                 for (cid, idx) in minhash0 {
                     db.minhash.entry(cid).or_insert(idx);
                 }
+                for (cid, idx) in bm250 {
+                    db.bm25.entry(cid).or_insert(idx);
+                }
+                db.rebuild_bm25_from_visible()?;
                 db.checkpoint_format_needs_upgrade = loaded.format_version
                     < global_idx::IDX_VERSION
                     || (!db.bitmap.is_empty() && !loaded_bitmap_current_only);
@@ -4394,12 +4406,13 @@ impl Table {
                 }
             });
             let t_rebuild = crate::trace::OpenProfile::capturing().then(std::time::Instant::now);
-            let (bitmap, ann, fm, sparse, minhash) = empty_indexes(&db.schema);
+            let (bitmap, ann, fm, sparse, minhash, bm25) = empty_indexes(&db.schema);
             db.bitmap = bitmap;
             db.ann = ann;
             db.fm = fm;
             db.sparse = sparse;
             db.minhash = minhash;
+            db.bm25 = bm25;
             db.rebuild_indexes_from_runs()?;
             db.build_learned_ranges()?;
             if let Some(t) = t_rebuild {
@@ -4917,12 +4930,13 @@ impl Table {
         );
         self.hot = HotIndex::new();
         self.pk_by_row.clear();
-        let (bitmap, ann, fm, sparse, minhash) = empty_indexes(&self.schema);
+        let (bitmap, ann, fm, sparse, minhash, bm25) = empty_indexes(&self.schema);
         self.bitmap = bitmap;
         self.ann = ann;
         self.fm = fm;
         self.sparse = sparse;
         self.minhash = minhash;
+        self.bm25 = bm25;
         // REM-001: rebuild the current-state index from a *globally merged*
         // candidate set rather than indexing each run's visible versions in
         // iteration order. For every RowId we collect the candidate from each
@@ -5163,6 +5177,7 @@ impl Table {
                     &mut self.fm,
                     &mut self.sparse,
                     &mut self.minhash,
+                    &mut self.bm25,
                 );
                 continue;
             }
@@ -5189,6 +5204,7 @@ impl Table {
                     &mut self.fm,
                     &mut self.sparse,
                     &mut self.minhash,
+                    &mut self.bm25,
                 );
             }
         }
@@ -5248,6 +5264,7 @@ impl Table {
                 &mut self.fm,
                 &mut self.sparse,
                 &mut self.minhash,
+                &mut self.bm25,
             );
         }
     }
@@ -5398,6 +5415,7 @@ impl Table {
         });
         self.rebuild_indexes_from_runs()?;
         self.build_learned_ranges()?;
+        self.rebuild_bm25_from_visible()?;
         self.indexes_complete = true;
         let epoch = self.current_epoch();
         self.checkpoint_indexes(epoch);
@@ -5443,6 +5461,7 @@ impl Table {
         let maintenance_epoch = self.current_epoch();
         self.rebuild_indexes_from_runs_inner(Some(control))?;
         self.build_learned_ranges_inner(Some(control))?;
+        self.rebuild_bm25_from_visible()?;
         control.checkpoint()?;
         if !before_publish() {
             return Err(MongrelError::Cancelled);
@@ -6503,6 +6522,7 @@ impl Table {
                 &mut self.fm,
                 &mut self.sparse,
                 &mut self.minhash,
+                &mut self.bm25,
             );
         }
         if let Some(pk_col) = self.schema.primary_key() {
@@ -6945,12 +6965,13 @@ impl Table {
         self.memtable = Memtable::new();
         self.mutable_run = MutableRun::new();
         self.hot = HotIndex::new();
-        let (bitmap, ann, fm, sparse, minhash) = empty_indexes(&self.schema);
+        let (bitmap, ann, fm, sparse, minhash, bm25) = empty_indexes(&self.schema);
         self.bitmap = bitmap;
         self.ann = ann;
         self.fm = fm;
         self.sparse = sparse;
         self.minhash = minhash;
+        self.bm25 = bm25;
         self.learned_range = Arc::new(HashMap::new());
         self.pk_by_row.clear();
         self.pk_by_row_complete = false;
@@ -8055,6 +8076,7 @@ impl Table {
                     &mut self.fm,
                     &mut self.sparse,
                     &mut self.minhash,
+                    &mut self.bm25,
                 );
             }
             if let Some(pk_col) = self.schema.primary_key() {
@@ -8082,6 +8104,7 @@ impl Table {
                 &mut self.fm,
                 &mut self.sparse,
                 &mut self.minhash,
+                &mut self.bm25,
             );
             return;
         }
@@ -8095,6 +8118,7 @@ impl Table {
             &mut self.fm,
             &mut self.sparse,
             &mut self.minhash,
+            &mut self.bm25,
         );
     }
 
@@ -8159,7 +8183,15 @@ impl Table {
             }
             return Ok(self.epoch.visible());
         }
-        self.commit_new_epoch_inner(controlled)
+        let epoch = self.commit_new_epoch_inner(controlled)?;
+        self.compact_ann_deltas();
+        Ok(epoch)
+    }
+
+    fn compact_ann_deltas(&mut self) {
+        for index in self.ann.values_mut() {
+            index.compact_if_needed(false);
+        }
     }
 
     /// Seal a real logical write at a fresh epoch. Bulk-load paths publish
@@ -10226,7 +10258,182 @@ impl Table {
         self.retrieve_filtered(retriever, snapshot, None, None, authorization, context)
     }
 
+    /// ANN retrieval after the caller has already verified model identity.
+    /// Used by [`crate::Database::retrieve_text_for_principal`].
+    pub(crate) fn retrieve_at_verified_model_identity(
+        &self,
+        retriever: &crate::query::Retriever,
+        snapshot: Snapshot,
+        authorization: Option<&crate::security::CandidateAuthorization<'_>>,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Vec<crate::query::RetrieverHit>> {
+        self.require_select()?;
+        self.validate_retriever_with_identity_gate(retriever, false)?;
+        self.retrieve_filtered(retriever, snapshot, None, None, authorization, context)
+    }
+
+    fn reject_raw_ann_if_model_bound(&self, column_id: u16) -> Result<()> {
+        let Some(column) = self.schema.columns.iter().find(|column| column.id == column_id) else {
+            return Ok(());
+        };
+        if column
+            .embedding_source
+            .as_ref()
+            .is_some_and(crate::embedding::EmbeddingSource::requires_model_identity)
+        {
+            return Err(MongrelError::EmbeddingIdentity(
+                crate::embedding::EmbeddingError::RawQueryRejected { column_id },
+            ));
+        }
+        Ok(())
+    }
+
+    fn rebuild_bm25_from_visible(&mut self) -> Result<()> {
+        if self.bm25.is_empty() {
+            return Ok(());
+        }
+        let snapshot = self.snapshot();
+        let rows = self.visible_rows(snapshot)?;
+        for index in self.bm25.values_mut() {
+            *index = Bm25Index::with_options(index.options().clone());
+        }
+        for row in rows {
+            if row.deleted {
+                continue;
+            }
+            for (column_id, index) in self.bm25.iter_mut() {
+                if let Some(Value::Bytes(bytes)) = row.columns.get(column_id) {
+                    index.insert_bytes(bytes, row.row_id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn retrieve_bm25(
+        &self,
+        column_id: u16,
+        query: &str,
+        k: usize,
+        snapshot: Snapshot,
+        hard_filter: Option<&RowIdSet>,
+        allowed: Option<&std::collections::HashSet<RowId>>,
+        candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
+        context: Option<&crate::query::AiExecutionContext>,
+        read_ctx: &mut SearchReadContext<'_>,
+    ) -> Result<Vec<(RowId, crate::query::RetrieverScore)>> {
+        let Some(index) = self.bm25.get(&column_id) else {
+            return Ok(Vec::new());
+        };
+        let historical = self.snapshot_is_historical(snapshot, context)?;
+        let overfetch = k.saturating_mul(8).max(k + 16);
+        let raw = index.search(query, overfetch.max(k));
+        let unchecked: Vec<RowId> = raw
+            .iter()
+            .map(|(row_id, _)| *row_id)
+            .filter(|row_id| {
+                hard_filter.is_none_or(|filter| filter.contains(row_id.0))
+                    && allowed.is_none_or(|allowed| allowed.contains(row_id))
+            })
+            .collect();
+        let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
+            &unchecked,
+            column_id,
+            snapshot,
+            candidate_authorization,
+            context,
+            read_ctx,
+        )?;
+        if historical || self.has_pending_mutations() || self.schema.clustered {
+            let visible_ids = self.snapshot_visible_row_ids(snapshot, context)?;
+            let options = index.options();
+            let query_terms = crate::index::analyze_text(query, &options.analyzer);
+            let mut df: HashMap<String, f64> = HashMap::new();
+            let mut total_len = 0.0;
+            // Corpus stats come from every visible document at this snapshot so
+            // IDF and avgdl stay MVCC-consistent with the dense index.
+            let corpus =
+                read_ctx.gather_column_for_rids_with_context(&visible_ids, column_id, context)?;
+            for (_, cell) in &corpus {
+                if let Value::Bytes(bytes) = cell {
+                    let terms =
+                        crate::index::analyze_text(&String::from_utf8_lossy(bytes), &options.analyzer);
+                    if terms.is_empty() {
+                        continue;
+                    }
+                    total_len += terms.len() as f64;
+                    let mut seen = HashSet::new();
+                    for term in terms {
+                        if seen.insert(term.clone()) {
+                            *df.entry(term).or_insert(0.0) += 1.0;
+                        }
+                    }
+                }
+            }
+            let doc_count = corpus
+                .iter()
+                .filter(|(_, cell)| matches!(cell, Value::Bytes(_)))
+                .count() as f64;
+            let avgdl = if doc_count == 0.0 {
+                1.0
+            } else {
+                total_len / doc_count
+            };
+            let mut rescored: Vec<(RowId, f64)> = Vec::new();
+            for (row_id, cell) in
+                read_ctx.gather_column_for_rids_with_context(&unchecked, column_id, context)?
+            {
+                if !eligible.contains(&row_id) {
+                    continue;
+                }
+                let Value::Bytes(bytes) = cell else {
+                    continue;
+                };
+                let terms =
+                    crate::index::analyze_text(&String::from_utf8_lossy(&bytes), &options.analyzer);
+                let score = crate::index::bm25::score_document(
+                    &query_terms,
+                    &terms,
+                    doc_count.max(1.0),
+                    avgdl,
+                    &df,
+                    options.k1 as f64,
+                    options.b as f64,
+                );
+                if score > 0.0 {
+                    rescored.push((row_id, score));
+                }
+            }
+            rescored.sort_by(|left, right| {
+                right
+                    .1
+                    .total_cmp(&left.1)
+                    .then_with(|| left.0.cmp(&right.0))
+            });
+            rescored.truncate(k);
+            return Ok(rescored
+                .into_iter()
+                .map(|(row_id, score)| (row_id, crate::query::RetrieverScore::Bm25(score)))
+                .collect());
+        }
+        Ok(raw
+            .into_iter()
+            .filter(|(row_id, _)| eligible.contains(row_id))
+            .take(k)
+            .map(|(row_id, score)| (row_id, crate::query::RetrieverScore::Bm25(score)))
+            .collect())
+    }
+
     fn validate_retriever(&self, retriever: &crate::query::Retriever) -> Result<()> {
+        self.validate_retriever_with_identity_gate(retriever, true)
+    }
+
+    fn validate_retriever_with_identity_gate(
+        &self,
+        retriever: &crate::query::Retriever,
+        enforce_model_identity: bool,
+    ) -> Result<()> {
         use crate::query::{Retriever, MAX_RETRIEVER_K, MAX_SET_MEMBERS, MAX_SPARSE_TERMS};
         let (column_id, k) = match retriever {
             Retriever::Ann {
@@ -10234,6 +10441,9 @@ impl Table {
                 query,
                 k,
             } => {
+                if enforce_model_identity {
+                    self.reject_raw_ann_if_model_bound(*column_id)?;
+                }
                 let index = self.ann.get(column_id).ok_or_else(|| {
                     MongrelError::InvalidArgument(format!("column {column_id} has no ANN index"))
                 })?;
@@ -10311,6 +10521,23 @@ impl Table {
                         "MinHash input exceeds {} bytes",
                         crate::query::MAX_SET_INPUT_BYTES
                     )));
+                }
+                (*column_id, *k)
+            }
+            Retriever::Bm25 {
+                column_id,
+                query,
+                k,
+            } => {
+                if !self.bm25.contains_key(column_id) {
+                    return Err(MongrelError::InvalidArgument(format!(
+                        "column {column_id} has no BM25 index"
+                    )));
+                }
+                if query.trim().is_empty() {
+                    return Err(MongrelError::InvalidArgument(
+                        "BM25 query must not be empty".into(),
+                    ));
                 }
                 (*column_id, *k)
             }
@@ -11281,11 +11508,27 @@ impl Table {
                     .transpose()?
                     .unwrap_or_default()
             }
+            Retriever::Bm25 {
+                column_id,
+                query,
+                k,
+            } => self.retrieve_bm25(
+                *column_id,
+                query,
+                *k,
+                snapshot,
+                hard_filter,
+                allowed,
+                candidate_authorization,
+                context,
+                read_ctx,
+            )?,
         };
         let requested_k = match retriever {
             Retriever::Ann { k, .. }
             | Retriever::Sparse { k, .. }
-            | Retriever::MinHash { k, .. } => *k,
+            | Retriever::MinHash { k, .. }
+            | Retriever::Bm25 { k, .. } => *k,
         };
         crate::trace::QueryTrace::record(|trace| {
             trace.final_hits = scored.len();
@@ -11317,6 +11560,10 @@ impl Table {
                 Retriever::MinHash { .. } => {
                     trace.minhash_candidate_nanos =
                         trace.minhash_candidate_nanos.saturating_add(elapsed)
+                }
+                Retriever::Bm25 { .. } => {
+                    trace.sparse_candidate_nanos =
+                        trace.sparse_candidate_nanos.saturating_add(elapsed)
                 }
             }
             trace.candidate_count = trace.candidate_count.saturating_add(scored.len());
@@ -11661,6 +11908,11 @@ impl Table {
                 "ranked ANN, Sparse, and MinHash conditions must be retrievers, not must filters"
                     .into(),
             ));
+        }
+        for named in &request.retrievers {
+            if let crate::query::Retriever::Ann { column_id, .. } = named.retriever {
+                self.reject_raw_ann_if_model_bound(column_id)?;
+            }
         }
         let mut names = std::collections::HashSet::new();
         for named in &request.retrievers {
@@ -14393,6 +14645,7 @@ impl Table {
         }
         for index in self.ann.values_mut() {
             index.seal();
+            index.compact_if_needed(true);
         }
         for index in self.fm.values_mut() {
             index.seal();
@@ -14401,6 +14654,9 @@ impl Table {
             index.seal();
         }
         for index in self.minhash.values_mut() {
+            index.seal();
+        }
+        for index in self.bm25.values_mut() {
             index.seal();
         }
         self.pk_by_row.seal();
@@ -15085,6 +15341,13 @@ impl Table {
                             if let Some(bytes) = columnar::native_bytes_at(col, i) {
                                 let tokens = crate::index::token_hashes_from_bytes(bytes);
                                 mh.insert(&tokens, row_id);
+                            }
+                        }
+                    }
+                    IndexKind::Bm25 => {
+                        if let Some(index) = self.bm25.get_mut(&idef.column_id) {
+                            if let Some(bytes) = columnar::native_bytes_at(col, i) {
+                                index.insert_bytes(bytes, row_id);
                             }
                         }
                     }
@@ -17277,6 +17540,9 @@ impl Table {
             SecondaryIndexArtifact::MinHash(column_id, index) => {
                 self.minhash.insert(column_id, index);
             }
+            SecondaryIndexArtifact::Bm25(column_id, index) => {
+                self.bm25.insert(column_id, index);
+            }
         }
         self.indexes_complete = true;
         self.seal_generations();
@@ -18561,6 +18827,7 @@ type SecondaryIndexes = (
     HashMap<u16, FmIndex>,
     HashMap<u16, SparseIndex>,
     HashMap<u16, MinHashIndex>,
+    HashMap<u16, Bm25Index>,
 );
 
 fn empty_indexes(schema: &Schema) -> SecondaryIndexes {
@@ -18569,6 +18836,7 @@ fn empty_indexes(schema: &Schema) -> SecondaryIndexes {
     let mut fm = HashMap::new();
     let mut sparse = HashMap::new();
     let mut minhash = HashMap::new();
+    let mut bm25 = HashMap::new();
     for idef in &schema.indexes {
         match idef.kind {
             IndexKind::Bitmap => {
@@ -18609,10 +18877,14 @@ fn empty_indexes(schema: &Schema) -> SecondaryIndexes {
                     MinHashIndex::with_options(options.permutations, options.bands),
                 );
             }
+            IndexKind::Bm25 => {
+                let options = idef.options.bm25.clone().unwrap_or_default();
+                bm25.insert(idef.column_id, Bm25Index::with_options(options));
+            }
             _ => {}
         }
     }
-    (bitmap, ann, fm, sparse, minhash)
+    (bitmap, ann, fm, sparse, minhash, bm25)
 }
 
 const ALTER_COLUMN_PROTECTED_FLAGS: u32 = ColumnFlags::PRIMARY_KEY
@@ -18692,6 +18964,7 @@ fn index_into(
     fm: &mut HashMap<u16, FmIndex>,
     sparse: &mut HashMap<u16, SparseIndex>,
     minhash: &mut HashMap<u16, MinHashIndex>,
+    bm25: &mut HashMap<u16, Bm25Index>,
 ) {
     for idef in &schema.indexes {
         let Some(val) = row.columns.get(&idef.column_id) else {
@@ -18741,6 +19014,11 @@ fn index_into(
                     mh.insert(&tokens, row.row_id);
                 }
             }
+            IndexKind::Bm25 => {
+                if let (Some(index), Value::Bytes(b)) = (bm25.get_mut(&idef.column_id), val) {
+                    index.insert_bytes(b, row.row_id);
+                }
+            }
             _ => {}
         }
     }
@@ -18764,6 +19042,7 @@ fn index_into_single(
     fm: &mut HashMap<u16, FmIndex>,
     sparse: &mut HashMap<u16, SparseIndex>,
     minhash: &mut HashMap<u16, MinHashIndex>,
+    bm25: &mut HashMap<u16, Bm25Index>,
 ) {
     let Some(val) = row.columns.get(&idef.column_id) else {
         return;
@@ -18806,6 +19085,11 @@ fn index_into_single(
             if let (Some(mh), Value::Bytes(b)) = (minhash.get_mut(&idef.column_id), val) {
                 let tokens = crate::index::token_hashes_from_bytes(b);
                 mh.insert(&tokens, row.row_id);
+            }
+        }
+        IndexKind::Bm25 => {
+            if let (Some(index), Value::Bytes(b)) = (bm25.get_mut(&idef.column_id), val) {
+                index.insert_bytes(b, row.row_id);
             }
         }
         _ => {}

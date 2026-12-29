@@ -917,6 +917,7 @@ fn index_definition(spec: IndexSpec) -> IndexDef {
                         }),
                 },
             ),
+            bm25: None,
         },
     }
 }
@@ -4087,6 +4088,9 @@ impl TableHandle {
                                 mongreldb_core::query::RetrieverScore::MinHashEstimatedJaccard(
                                     v,
                                 ) => ("minhash_estimated_jaccard".into(), f64::from(v)),
+                                mongreldb_core::query::RetrieverScore::Bm25(v) => {
+                                    ("bm25".into(), v)
+                                }
                             };
                             SearchComponentJs {
                                 retriever_name: c.retriever_name.to_string(),

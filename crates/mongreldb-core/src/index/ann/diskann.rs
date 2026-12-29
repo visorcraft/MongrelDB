@@ -482,6 +482,12 @@ impl AnnBackend for DiskAnnBackend {
     fn clone_box(&self) -> Box<dyn AnnBackend> {
         Box::new(self.clone())
     }
+
+    fn insert_native_entry(&mut self, bytes: &[u8], row_id: RowId) -> crate::Result<()> {
+        let vec = le_bytes_to_vec(bytes, self.dim);
+        self.insert_vec(vec, row_id);
+        Ok(())
+    }
 }
 
 fn le_bytes_to_vec(bytes: &[u8], dim: usize) -> Vec<f32> {

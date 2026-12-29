@@ -4,9 +4,22 @@ Indexes are how databases find data fast. Without an index, finding rows that
 match a condition requires scanning every row. With an index, the database
 jumps directly to the matching rows.
 
-MongrelDB exposes six secondary index kinds: Bitmap, LearnedRange, FmIndex,
-Ann, Sparse, and MinHash. Primary-key lookup and the PMA mutable-run tier are
-internal and require no schema declaration.
+MongrelDB exposes seven secondary index kinds: Bitmap, LearnedRange, FmIndex,
+Ann, Sparse, MinHash, and Bm25. Primary-key lookup and the PMA mutable-run tier
+are internal and require no schema declaration.
+
+## BM25 text retrieval
+
+`IndexKind::Bm25` builds an inverted index over a Bytes text column. The
+default analyzer lowercases, drops English stopwords, and applies the Porter
+stemmer. Search uses Robertson/Sparck Jones IDF, term-frequency saturation
+`k1` (default 1.2), and length normalization `b` (default 0.75). Postings are
+maintained incrementally on insert and update. Snapshot visibility filters
+stale row ids, and historical reads rescore from the visible document text so
+IDF and average document length stay consistent with the pinned epoch. Hybrid
+search accepts a `bm25` retriever and fuses it with dense ANN through
+reciprocal rank fusion under the same eligibility and row-level security
+filters as the other retrievers.
 
 ## Bitmap maintenance on update / PK replace
 
