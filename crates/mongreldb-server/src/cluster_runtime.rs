@@ -324,6 +324,25 @@ impl ClusterRuntimeHandle {
         locked.database()
     }
 
+    /// Resolve the applied engine core for one locally hosted tablet, awaiting
+    /// the runtime mutex instead of dropping on transient lock contention.
+    pub async fn tablet_database(
+        &self,
+        tablet_id: TabletId,
+    ) -> Result<Option<std::sync::Arc<mongreldb_core::Database>>, ClusterRuntimeError> {
+        let guard = self.inner.lock().await;
+        let runtime = guard
+            .as_ref()
+            .ok_or_else(|| ClusterRuntimeError::Config("cluster runtime not running".into()))?;
+        let Some(sink) = runtime.tablet_sink(tablet_id) else {
+            return Ok(None);
+        };
+        let locked = sink.lock().map_err(|_| {
+            ClusterRuntimeError::Config(format!("tablet {tablet_id} sink lock poisoned"))
+        })?;
+        Ok(locked.database())
+    }
+
     /// Hosted tablet ids on this node (tablet-id order), for public data routing.
     pub async fn tablet_ids(&self) -> Result<Vec<TabletId>, ClusterRuntimeError> {
         let guard = self.inner.lock().await;

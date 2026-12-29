@@ -77,6 +77,8 @@ export interface IvfOptionsSpec {
   nlist?: number
   /** Number of lists to probe at query time. Zero selects the default (8). */
   nprobe?: number
+  /** Cap on training samples for k-means. Zero selects the default (256_000). */
+  trainingSamples?: number
 }
 /**
  * Product-quantizer training parameters. Used when

@@ -8982,6 +8982,11 @@ impl Table {
         let epoch = self.commit_new_epoch()?;
         let live_before = self.live_count;
         let eager_index_build = self.index_build_policy == IndexBuildPolicy::Eager
+            && !self
+                .schema
+                .indexes
+                .iter()
+                .any(|idx| idx.predicate.is_some())
             && self.indexes_complete
             && self.run_refs.is_empty()
             && self.memtable.is_empty()
@@ -10007,6 +10012,19 @@ impl Table {
         control: &crate::ExecutionControl,
     ) -> Result<Vec<Row>> {
         self.require_select()?;
+        self.query_at_with_allowed_projected_controlled_authorized(
+            q, snapshot, allowed, projection, control,
+        )
+    }
+
+    pub(crate) fn query_at_with_allowed_projected_controlled_authorized(
+        &mut self,
+        q: &crate::query::Query,
+        snapshot: Snapshot,
+        allowed: Option<&std::collections::HashSet<RowId>>,
+        projection: Option<&[u16]>,
+        control: &crate::ExecutionControl,
+    ) -> Result<Vec<Row>> {
         self.ensure_indexes_complete_controlled(control, || true)?;
         self.validate_native_query(q)?;
         self.query_conditions_projected_at(
@@ -12061,6 +12079,7 @@ impl Table {
             context,
             after,
             None,
+            crate::query::MAX_FINAL_LIMIT,
         )
     }
 
@@ -12074,9 +12093,10 @@ impl Table {
         context: Option<&crate::query::AiExecutionContext>,
         after: Option<crate::query::SearchAfter>,
         providers: Option<&crate::embedding::RetrievalProviders<'_>>,
+        max_limit: usize,
     ) -> Result<Vec<crate::query::SearchHit>> {
         use crate::query::{
-            ComponentScore, Condition, Fusion, SearchHit, MAX_FINAL_LIMIT, MAX_HARD_CONDITIONS,
+            ComponentScore, Condition, Fusion, SearchHit, MAX_HARD_CONDITIONS,
             MAX_PROJECTION_COLUMNS, MAX_RETRIEVERS, MAX_RETRIEVER_WEIGHT,
         };
         let total_started = std::time::Instant::now();
@@ -12086,9 +12106,9 @@ impl Table {
                 "search limit must be > 0".into(),
             ));
         }
-        if request.limit > MAX_FINAL_LIMIT {
+        if request.limit > max_limit {
             return Err(MongrelError::InvalidArgument(format!(
-                "search limit exceeds {MAX_FINAL_LIMIT}"
+                "search limit exceeds {max_limit}"
             )));
         }
         if after.is_some_and(|cursor| !cursor.final_score.is_finite()) {
@@ -15477,6 +15497,11 @@ impl Table {
         let epoch = self.commit_new_epoch()?;
         let live_before = self.live_count;
         let eager_index_build = self.index_build_policy == IndexBuildPolicy::Eager
+            && !self
+                .schema
+                .indexes
+                .iter()
+                .any(|idx| idx.predicate.is_some())
             && self.indexes_complete
             && self.run_refs.is_empty()
             && self.memtable.is_empty()

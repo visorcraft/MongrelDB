@@ -783,8 +783,17 @@ pub async fn try_kit_schema_all(
     };
     let mut tables = Map::new();
     for id in ids {
-        let Some(engine) = runtime.tablet_database_try(id) else {
-            continue;
+        let engine = match runtime.tablet_database(id).await {
+            Ok(Some(engine)) => engine,
+            Ok(None) => {
+                return Some(kit_cluster_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "UNAVAILABLE",
+                    "tablet engine unavailable for schema listing",
+                    None,
+                ))
+            }
+            Err(error) => return Some(cluster_runtime_error_response(error)),
         };
         let effective_principal = resolve_tablet_principal(&engine, principal);
         for name in engine.table_names() {
@@ -815,12 +824,19 @@ pub async fn try_kit_schema_one(
         Ok(ids) => ids,
         Err(response) => return Some(response),
     };
-    let mut saw_engine = false;
     for tablet_id in tablet_ids {
-        let Some(engine) = runtime.tablet_database_try(tablet_id) else {
-            continue;
+        let engine = match runtime.tablet_database(tablet_id).await {
+            Ok(Some(engine)) => engine,
+            Ok(None) => {
+                return Some(kit_cluster_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "UNAVAILABLE",
+                    "tablet engine unavailable for schema lookup",
+                    None,
+                ))
+            }
+            Err(error) => return Some(cluster_runtime_error_response(error)),
         };
-        saw_engine = true;
         if engine.table(table).is_err() {
             continue;
         }
@@ -831,14 +847,6 @@ pub async fn try_kit_schema_one(
                 Err(error) => crate::kit::kit_core_error(&error),
             },
         );
-    }
-    if !saw_engine {
-        return Some(kit_cluster_error(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "UNAVAILABLE",
-            "tablet engine unavailable for schema lookup",
-            None,
-        ));
     }
     Some(crate::kit::kit_core_error(
         &mongreldb_core::MongrelError::NotFound(format!("table {table:?} not found")),
@@ -872,29 +880,27 @@ pub async fn try_kit_retrieve(
         Err(response) => return Some(response),
     };
     let mut engines = Vec::with_capacity(tablet_ids.len());
-    let mut saw_engine = false;
     for &tablet_id in &tablet_ids {
-        if let Some(engine) = runtime.tablet_database_try(tablet_id) {
-            saw_engine = true;
-            if engine.table(&req.table).is_ok() {
-                engines.push((tablet_id, engine));
+        let engine = match runtime.tablet_database(tablet_id).await {
+            Ok(Some(engine)) => engine,
+            Ok(None) => {
+                return Some(kit_cluster_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "UNAVAILABLE",
+                    "tablet engine unavailable for retrieval",
+                    None,
+                ))
             }
+            Err(error) => return Some(cluster_runtime_error_response(error)),
+        };
+        if engine.table(&req.table).is_ok() {
+            engines.push((tablet_id, engine));
         }
     }
     if engines.is_empty() {
-        return Some(if !saw_engine {
-            kit_cluster_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "UNAVAILABLE",
-                "tablet engine unavailable for retrieval",
-                None,
-            )
-        } else {
-            crate::kit::kit_core_error(&mongreldb_core::MongrelError::NotFound(format!(
-                "table {:?} not found",
-                req.table
-            )))
-        });
+        return Some(crate::kit::kit_core_error(
+            &mongreldb_core::MongrelError::NotFound(format!("table {:?} not found", req.table)),
+        ));
     }
     let primary_tablet = engines[0].0;
     let queried_tablets: Vec<String> = engines.iter().map(|(id, _)| id.to_string()).collect();
@@ -976,6 +982,12 @@ pub async fn try_kit_search(
             "search limit must be at least 1".into(),
         ));
     }
+    if req.limit > mongreldb_core::query::MAX_FINAL_LIMIT {
+        return Some(crate::kit::kit_bad_request(format!(
+            "search limit exceeds {}",
+            mongreldb_core::query::MAX_FINAL_LIMIT
+        )));
+    }
     if req.cursor.is_some() {
         return Some(crate::kit::kit_bad_request(
             "pagination cursors are not supported in cluster mode".into(),
@@ -1022,18 +1034,25 @@ pub async fn try_kit_search(
     let primary_tablet = tablet_ids[0];
 
     let mut tablet_engines: Vec<(TabletId, Arc<mongreldb_core::Database>, Schema)> = Vec::new();
-    let mut saw_engine = false;
     for &tablet_id in &tablet_ids {
-        if let Some(engine) = runtime.tablet_database_try(tablet_id) {
-            saw_engine = true;
-            if let Ok(handle) = engine.table(&req.table) {
-                let schema = match mongreldb_core::lock_table_with_context(&handle, Some(&context))
-                {
-                    Ok(guard) => guard.schema().clone(),
-                    Err(error) => return Some(crate::kit::kit_core_error(&error)),
-                };
-                tablet_engines.push((tablet_id, engine, schema));
+        let engine = match runtime.tablet_database(tablet_id).await {
+            Ok(Some(engine)) => engine,
+            Ok(None) => {
+                return Some(kit_cluster_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "UNAVAILABLE",
+                    "tablet engine unavailable for search",
+                    None,
+                ))
             }
+            Err(error) => return Some(cluster_runtime_error_response(error)),
+        };
+        if let Ok(handle) = engine.table(&req.table) {
+            let schema = match mongreldb_core::lock_table_with_context(&handle, Some(&context)) {
+                Ok(guard) => guard.schema().clone(),
+                Err(error) => return Some(crate::kit::kit_core_error(&error)),
+            };
+            tablet_engines.push((tablet_id, engine, schema));
         }
     }
 
@@ -1091,21 +1110,12 @@ pub async fn try_kit_search(
             }
         }
     } else if has_bm25 {
-        return Some(if !saw_engine {
-            kit_cluster_error(
-                StatusCode::SERVICE_UNAVAILABLE,
-                "UNAVAILABLE",
-                "tablet engine unavailable for BM25 search",
-                None,
-            )
-        } else {
-            kit_cluster_error(
-                StatusCode::NOT_FOUND,
-                "NOT_FOUND",
-                format!("table {:?} not found on hosted tablet", req.table),
-                None,
-            )
-        });
+        return Some(kit_cluster_error(
+            StatusCode::NOT_FOUND,
+            "NOT_FOUND",
+            format!("table {:?} not found on hosted tablet", req.table),
+            None,
+        ));
     }
 
     let raw_hits = match load_table_rows_json(runtime, primary_tablet, &req.table).await {
@@ -1247,23 +1257,52 @@ fn execute_tablet_engines_kit_search(
     let primary_tablet = tablets[0].0;
     let queried_tablets: Vec<String> = tablets.iter().map(|(id, _, _)| id.to_string()).collect();
 
-    if explain {
-        let effective = resolve_tablet_principal(&tablets[0].1, principal);
-        tablets[0]
-            .1
-            .require_for(effective.as_ref(), &mongreldb_core::Permission::Admin)?;
+    if search_request.limit == 0 {
+        return Err(mongreldb_core::MongrelError::InvalidArgument(
+            "search limit must be > 0".into(),
+        ));
     }
+    if search_request.limit > mongreldb_core::query::MAX_FINAL_LIMIT {
+        return Err(mongreldb_core::MongrelError::InvalidArgument(format!(
+            "search limit exceeds {}",
+            mongreldb_core::query::MAX_FINAL_LIMIT
+        )));
+    }
+    if let Some(mongreldb_core::query::Rerank::ExactVector {
+        candidate_limit, ..
+    }) = &search_request.rerank
+    {
+        if *candidate_limit < search_request.limit
+            || *candidate_limit > mongreldb_core::query::MAX_RETRIEVER_K
+        {
+            return Err(mongreldb_core::MongrelError::InvalidArgument(format!(
+                "rerank candidate_limit must be between search limit and {}",
+                mongreldb_core::query::MAX_RETRIEVER_K
+            )));
+        }
+    }
+
+    let required_permissions: &[mongreldb_core::Permission] = if explain {
+        for (_, engine, _) in tablets {
+            let effective = resolve_tablet_principal(engine, principal);
+            engine.require_for(effective.as_ref(), &mongreldb_core::Permission::Admin)?;
+        }
+        &[mongreldb_core::Permission::Admin]
+    } else {
+        &[]
+    };
 
     // Single tablet + single retriever: engine executes the single authoritative
     // scoring, exact reranking (including Euclidean), RLS, masking, and limit.
     if tablets.len() == 1 && named_retrievers.len() == 1 {
         let (tablet_id, engine, schema) = &tablets[0];
         let effective_principal = resolve_tablet_principal(engine, principal);
-        let hits = engine.search_for_principal_with_context(
+        let hits = engine.search_for_principal_with_context_and_permissions(
             table_name,
             search_request,
             effective_principal.as_ref(),
             Some(context),
+            required_permissions,
         )?;
         let out_hits: Vec<JsonValue> = hits
             .into_iter()
@@ -1307,33 +1346,33 @@ fn execute_tablet_engines_kit_search(
 
     // Multi-tablet or multi-retriever execution across hosted tablet engines:
     // gather authorized, masked per-tablet candidates (keeping at least
-    // `candidate_limit` candidates when exact rerank is requested so global
-    // Euclidean baseline normalization matches standalone without losing
-    // candidates before reranking), rank each retriever globally across
-    // tablets, and fuse via production `fuse_distributed_hits`.
+    // `candidate_limit` candidates up to `MAX_RETRIEVER_K` when exact rerank is
+    // requested so global Euclidean baseline normalization matches standalone
+    // without clamping to `MAX_FINAL_LIMIT`), rank each retriever globally
+    // across tablets (truncated to each retriever's `k`), enforce
+    // `context.max_fused_candidates()`, and fuse via production
+    // `fuse_distributed_hits`.
     use mongreldb_query::{
         fuse_distributed_hits, AiTabletHit, AiWorkBudget, FusionMethod, LocalCandidate,
         LocalRetrieverContribution,
     };
     use std::collections::{BTreeMap, HashMap};
 
+    let max_fused_candidates = context.max_fused_candidates();
     let gather_limit = match &search_request.rerank {
         Some(mongreldb_core::query::Rerank::ExactVector {
             candidate_limit, ..
-        }) => search_request
-            .limit
-            .max(*candidate_limit)
-            .min(mongreldb_core::query::MAX_FINAL_LIMIT),
+        }) => search_request.limit.max(*candidate_limit),
         _ if tablets.len() > 1 => {
-            let max_k = named_retrievers
+            let sum_k = named_retrievers
                 .iter()
+                .filter(|r| r.weight != 0.0)
                 .map(|r| retriever_k(&r.retriever))
-                .max()
-                .unwrap_or(1);
+                .fold(0usize, usize::saturating_add);
             search_request
                 .limit
-                .max(max_k)
-                .min(mongreldb_core::query::MAX_FINAL_LIMIT)
+                .max(sum_k)
+                .min(max_fused_candidates.max(1))
         }
         _ => search_request.limit,
     };
@@ -1345,46 +1384,59 @@ fn execute_tablet_engines_kit_search(
     for (tablet_id, engine, schema) in tablets {
         context.checkpoint()?;
         let effective_principal = resolve_tablet_principal(engine, principal);
-        let hits = engine.search_for_principal_with_context(
+        let hits = engine.search_tablet_candidates_for_principal_with_context(
             table_name,
             &tablet_request,
             effective_principal.as_ref(),
             Some(context),
+            required_permissions,
         )?;
         for hit in hits {
             per_tablet_hits.push((*tablet_id, schema, hit));
         }
     }
 
-    // Compute global 1-based rank per retriever across all queried tablets.
-    // On a single tablet this preserves exact engine ranks; across multiple
-    // tablets it ensures global RRF reflects true cross-tablet score ordering.
-    let mut by_retriever: HashMap<
-        &str,
-        Vec<(
-            TabletId,
-            mongreldb_core::RowId,
-            mongreldb_core::query::RetrieverScore,
-        )>,
-    > = HashMap::new();
-    for (tablet_id, _, hit) in &per_tablet_hits {
-        for component in &hit.components {
-            by_retriever
-                .entry(&component.retriever_name)
-                .or_default()
-                .push((*tablet_id, hit.row_id, component.raw_score));
-        }
-    }
+    // Across multiple tablets, compute global 1-based rank per retriever and
+    // truncate each retriever at its `k` so hits beyond global `k` do not enter
+    // RRF. On a single tablet, preserve the engine's authoritative
+    // `component.rank` directly so truncated results (e.g. `limit = 1`) never
+    // distort RRF ranks or scores.
+    let multi_tablet = tablets.len() > 1;
     let mut global_ranks: HashMap<(String, TabletId, mongreldb_core::RowId), usize> =
         HashMap::new();
-    for (name, mut entries) in by_retriever {
-        entries.sort_by(|(tid_a, rid_a, score_a), (tid_b, rid_b, score_b)| {
-            retriever_score_better_first(score_a, score_b)
-                .then_with(|| tid_a.cmp(tid_b))
-                .then_with(|| rid_a.cmp(rid_b))
-        });
-        for (idx, (tid, rid, _)) in entries.into_iter().enumerate() {
-            global_ranks.insert((name.to_owned(), tid, rid), idx + 1);
+    if multi_tablet {
+        let retriever_k_by_name: HashMap<&str, usize> = named_retrievers
+            .iter()
+            .map(|named| (named.name.as_str(), retriever_k(&named.retriever)))
+            .collect();
+        let mut by_retriever: HashMap<
+            &str,
+            Vec<(
+                TabletId,
+                mongreldb_core::RowId,
+                mongreldb_core::query::RetrieverScore,
+            )>,
+        > = HashMap::new();
+        for (tablet_id, _, hit) in &per_tablet_hits {
+            for component in &hit.components {
+                by_retriever
+                    .entry(&component.retriever_name)
+                    .or_default()
+                    .push((*tablet_id, hit.row_id, component.raw_score));
+            }
+        }
+        for (name, mut entries) in by_retriever {
+            entries.sort_by(|(tid_a, rid_a, score_a), (tid_b, rid_b, score_b)| {
+                retriever_score_better_first(score_a, score_b)
+                    .then_with(|| tid_a.cmp(tid_b))
+                    .then_with(|| rid_a.cmp(rid_b))
+            });
+            if let Some(&k) = retriever_k_by_name.get(name) {
+                entries.truncate(k);
+            }
+            for (idx, (tid, rid, _)) in entries.into_iter().enumerate() {
+                global_ranks.insert((name.to_owned(), tid, rid), idx + 1);
+            }
         }
     }
 
@@ -1410,15 +1462,23 @@ fn execute_tablet_engines_kit_search(
     let mut ai_hits: Vec<AiTabletHit> = Vec::with_capacity(per_tablet_hits.len());
 
     for (tablet_id, schema, hit) in &per_tablet_hits {
-        hit_by_key.insert((*tablet_id, hit.row_id), (*schema, hit));
+        context.consume(1)?;
         let mut contributions = Vec::with_capacity(hit.components.len());
         let mut best_rank = u32::MAX;
         for component in &hit.components {
-            let global_rank = global_ranks
-                .get(&(component.retriever_name.to_string(), *tablet_id, hit.row_id))
-                .copied()
-                .unwrap_or(component.rank);
-            let local_rank = u32::try_from(global_rank).unwrap_or(u32::MAX).max(1);
+            let rank = if multi_tablet {
+                let Some(&global_rank) = global_ranks.get(&(
+                    component.retriever_name.to_string(),
+                    *tablet_id,
+                    hit.row_id,
+                )) else {
+                    continue;
+                };
+                global_rank
+            } else {
+                component.rank
+            };
+            let local_rank = u32::try_from(rank).unwrap_or(u32::MAX).max(1);
             best_rank = best_rank.min(local_rank);
             let (weight, kind_label) = retriever_meta
                 .get(&*component.retriever_name)
@@ -1437,6 +1497,14 @@ fn execute_tablet_engines_kit_search(
             });
             total_contributions += 1;
         }
+        if contributions.is_empty() {
+            continue;
+        }
+        let key = (*tablet_id, hit.row_id);
+        if !hit_by_key.contains_key(&key) && hit_by_key.len() >= max_fused_candidates {
+            return Err(mongreldb_core::MongrelError::WorkBudgetExceeded);
+        }
+        hit_by_key.insert(key, (*schema, hit));
         ai_hits.push(AiTabletHit {
             candidate: LocalCandidate {
                 tablet_id: *tablet_id,
@@ -1454,19 +1522,37 @@ fn execute_tablet_engines_kit_search(
     }
 
     let fusion = FusionMethod::Rrf { k: rrf_constant };
-    // Retain up to `gather_limit` candidates through hybrid merge so exact
-    // global reranking sees the full candidate_limit baseline (critical for
-    // Euclidean distance normalization), then truncate to `search_request.limit`.
+    // Retain up to `candidate_limit` candidates through hybrid merge when exact
+    // rerank is active so exact global reranking sees the full candidate_limit
+    // baseline (critical for Euclidean distance normalization), then truncate
+    // to `search_request.limit`.
+    let candidate_ceiling = match &search_request.rerank {
+        Some(mongreldb_core::query::Rerank::ExactVector {
+            candidate_limit, ..
+        }) => search_request.limit.max(*candidate_limit),
+        _ => search_request.limit,
+    }
+    .min(max_fused_candidates.max(1));
     let budget = AiWorkBudget {
-        candidate_ceiling: gather_limit,
+        candidate_ceiling,
         max_local_candidates: total_contributions.max(16),
         max_retained_contributions: total_contributions.max(64),
-        max_exact_gathers: per_tablet_hits.len().max(16),
+        max_exact_gathers: hit_by_key.len().max(16),
         ..AiWorkBudget::default()
     };
 
-    let mut fused = fuse_distributed_hits(&ai_hits, search_request, fusion, &budget)
-        .map_err(|error| mongreldb_core::MongrelError::InvalidArgument(error.to_string()))?;
+    let mut fused = if ai_hits.is_empty() {
+        Vec::new()
+    } else {
+        fuse_distributed_hits(&ai_hits, search_request, fusion, &budget).map_err(|error| {
+            match error {
+                mongreldb_query::AiRetrievalError::BudgetExceeded(_) => {
+                    mongreldb_core::MongrelError::WorkBudgetExceeded
+                }
+                other => mongreldb_core::MongrelError::InvalidArgument(other.to_string()),
+            }
+        })?
+    };
     fused.truncate(search_request.limit);
 
     let out_hits: Vec<JsonValue> = fused
@@ -1479,27 +1565,30 @@ fn execute_tablet_engines_kit_search(
             let components: Vec<JsonValue> = hit
                 .components
                 .iter()
-                .map(|c| {
-                    let rank = global_ranks
-                        .get(&(
-                            c.retriever_name.to_string(),
-                            candidate.tablet_id,
-                            candidate.row_id,
-                        ))
-                        .copied()
-                        .unwrap_or(c.rank);
+                .filter_map(|c| {
+                    let rank = if multi_tablet {
+                        global_ranks
+                            .get(&(
+                                c.retriever_name.to_string(),
+                                candidate.tablet_id,
+                                candidate.row_id,
+                            ))
+                            .copied()?
+                    } else {
+                        c.rank
+                    };
                     let weight = retriever_meta
                         .get(&*c.retriever_name)
                         .map(|(w, _)| *w)
                         .unwrap_or(1.0);
                     let contribution = weight / (f64::from(rrf_constant) + rank as f64);
                     fused_score += contribution;
-                    json!({
+                    Some(json!({
                         "retriever_name": c.retriever_name,
                         "rank": rank,
                         "raw_score": crate::kit::retriever_score_json(c.raw_score),
                         "contribution": contribution,
-                    })
+                    }))
                 })
                 .collect();
             Some(json!({
@@ -2089,12 +2178,21 @@ async fn hosted_tablets_for_table(
         let bound = runtime
             .tablet_table_binding(id)
             .await
-            .ok()
-            .flatten()
+            .map_err(cluster_runtime_error_response)?
             .is_some_and(|binding| binding.local_table_name == table);
-        let has_engine_table = runtime
-            .tablet_database_try(id)
-            .is_some_and(|engine| engine.table(table).is_ok());
+        let engine = runtime
+            .tablet_database(id)
+            .await
+            .map_err(cluster_runtime_error_response)?
+            .ok_or_else(|| {
+                kit_cluster_error(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    "UNAVAILABLE",
+                    "tablet engine unavailable while resolving hosted tablets",
+                    None,
+                )
+            })?;
+        let has_engine_table = engine.table(table).is_ok();
         if bound || has_engine_table {
             matching.push(id);
         }
@@ -2757,6 +2855,388 @@ mod tests {
         assert_eq!(
             extract_from_table("SELECT region, SUM(amount) FROM orders GROUP BY region").as_deref(),
             Some("orders")
+        );
+    }
+
+    #[test]
+    fn execute_tablet_engines_kit_search_enforces_explain_k_rank_limits_and_candidate_cap() {
+        use mongreldb_core::auth::Permission;
+        use mongreldb_core::query::{
+            AiExecutionContext, Fusion, NamedRetriever, Rerank, Retriever, SearchRequest,
+            VectorMetric, MAX_FINAL_LIMIT,
+        };
+        use mongreldb_core::schema::{
+            ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema, TypeId,
+        };
+        use mongreldb_core::{Database, Value};
+        use std::time::Duration;
+
+        let schema = Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "title".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 3,
+                    name: "body".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 4,
+                    name: "vec".into(),
+                    ty: TypeId::Embedding { dim: 2 },
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![
+                IndexDef {
+                    name: "docs_title_bm25".into(),
+                    column_id: 2,
+                    kind: IndexKind::Bm25,
+                    predicate: None,
+                    options: IndexOptions::default(),
+                },
+                IndexDef {
+                    name: "docs_body_bm25".into(),
+                    column_id: 3,
+                    kind: IndexKind::Bm25,
+                    predicate: None,
+                    options: IndexOptions::default(),
+                },
+            ],
+            colocation: Vec::new(),
+            constraints: Default::default(),
+            clustered: false,
+        };
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let db1 = Arc::new(Database::create_with_credentials(dir1.path(), "admin", "pw").unwrap());
+        db1.create_table("docs", schema.clone()).unwrap();
+        db1.create_user("alice", "pw").unwrap();
+        db1.set_user_admin("alice", true).unwrap();
+        // On Tablet 1:
+        // - Row 10: strong title match only (rank 1 on title, no body match)
+        // - Row 11: weak title match (rank 2 on title) + strong body match (rank 1 on body)
+        // So single-tablet RRF puts Row 11 first with title rank=2 and body rank=1!
+        let mut t1 = db1.begin();
+        t1.put(
+            "docs",
+            vec![
+                (1, Value::Int64(10)),
+                (
+                    2,
+                    Value::Bytes(b"portfolio portfolio portfolio review".to_vec()),
+                ),
+                (3, Value::Bytes(b"unrelated text".to_vec())),
+                (4, Value::Embedding(vec![0.0, 1.0])),
+            ],
+        )
+        .unwrap();
+        t1.put(
+            "docs",
+            vec![
+                (1, Value::Int64(11)),
+                (
+                    2,
+                    Value::Bytes(b"brief note about portfolio in long unrelated heading".to_vec()),
+                ),
+                (
+                    3,
+                    Value::Bytes(b"portfolio portfolio portfolio allocation".to_vec()),
+                ),
+                (4, Value::Embedding(vec![1.0, 0.0])),
+            ],
+        )
+        .unwrap();
+        t1.commit().unwrap();
+
+        let dir2 = tempfile::tempdir().unwrap();
+        let db2 = Arc::new(Database::create_with_credentials(dir2.path(), "admin", "pw").unwrap());
+        db2.create_table("docs", schema.clone()).unwrap();
+        db2.create_user("alice", "pw").unwrap();
+        db2.create_role("reader").unwrap();
+        db2.grant_permission(
+            "reader",
+            Permission::Select {
+                table: "docs".into(),
+            },
+        )
+        .unwrap();
+        db2.grant_role("alice", "reader").unwrap();
+        // On Tablet 2: Row 20 has a very strong title match and weak body match.
+        let mut t2 = db2.begin();
+        t2.put(
+            "docs",
+            vec![
+                (1, Value::Int64(20)),
+                (
+                    2,
+                    Value::Bytes(b"portfolio portfolio portfolio portfolio top".to_vec()),
+                ),
+                (
+                    3,
+                    Value::Bytes(b"one brief mention of portfolio in long filler essay".to_vec()),
+                ),
+                (4, Value::Embedding(vec![0.0, 1.0])),
+            ],
+        )
+        .unwrap();
+        t2.commit().unwrap();
+
+        let tid1 = TabletId::from_bytes([1; 16]);
+        let tid2 = TabletId::from_bytes([2; 16]);
+        let alice = db1.resolve_principal("alice").unwrap();
+        let admin = db1.resolve_principal("admin").unwrap();
+        let ctx = AiExecutionContext::with_limits(Duration::from_secs(5), 100_000, 100_000);
+
+        // 1. Codex #2: `explain: true` checks Permission::Admin on EVERY tablet.
+        // Alice is admin on Tablet 1 but only a non-admin reader on Tablet 2 -> denied!
+        let retrievers_two = vec![
+            NamedRetriever {
+                name: "title".into(),
+                weight: 1.0,
+                retriever: Retriever::Bm25 {
+                    column_id: 2,
+                    query: "portfolio".into(),
+                    k: 5,
+                },
+            },
+            NamedRetriever {
+                name: "body".into(),
+                weight: 1.0,
+                retriever: Retriever::Bm25 {
+                    column_id: 3,
+                    query: "portfolio".into(),
+                    k: 5,
+                },
+            },
+        ];
+        let req_basic = SearchRequest {
+            must: Vec::new(),
+            retrievers: retrievers_two.clone(),
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: None,
+            limit: 5,
+            projection: None,
+        };
+        let explain_err = execute_tablet_engines_kit_search(
+            &[
+                (tid1, Arc::clone(&db1), schema.clone()),
+                (tid2, Arc::clone(&db2), schema.clone()),
+            ],
+            "docs",
+            Some(&alice),
+            &req_basic,
+            &retrievers_two,
+            true,
+            &ctx,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(
+                explain_err,
+                mongreldb_core::MongrelError::PermissionDenied { .. }
+            ),
+            "explain must enforce Admin on every queried tablet, got {explain_err:?}"
+        );
+
+        // 2. Codex #6: Single-tablet hybrid with `limit = 1` preserves authoritative
+        // engine `component.rank` (Row 11 has title rank=2, body rank=1 -> 1/62 + 1/61).
+        let req_limit_one = SearchRequest {
+            limit: 1,
+            ..req_basic.clone()
+        };
+        let single_body = execute_tablet_engines_kit_search(
+            &[(tid1, Arc::clone(&db1), schema.clone())],
+            "docs",
+            Some(&admin),
+            &req_limit_one,
+            &retrievers_two,
+            false,
+            &ctx,
+        )
+        .unwrap();
+        let single_hits = single_body["hits"].as_array().unwrap();
+        assert_eq!(single_hits.len(), 1);
+        assert_eq!(single_hits[0]["row"]["id"], 11, "{single_body}");
+        let expected_rrf = 1.0 / 62.0 + 1.0 / 61.0;
+        let got_fused = single_hits[0]["fused_score"].as_f64().unwrap();
+        let got_final = single_hits[0]["final_score"].as_f64().unwrap();
+        assert!(
+            (got_fused - expected_rrf).abs() < 1e-12 && (got_final - expected_rrf).abs() < 1e-12,
+            "single-tablet hybrid limit=1 must keep rank=2 on title (expected {expected_rrf}, got fused={got_fused}, final={got_final}): {single_body}"
+        );
+
+        // 3. Codex #5: Multi-tablet global `k` truncation drops contributions beyond `k`.
+        // With title.k = 1 and body.k = 5, only Tablet 2's Row 20 survives title's top-1,
+        // so Tablet 1's Row 11 must NOT receive a title contribution (only body rank=1).
+        let retrievers_k1 = vec![
+            NamedRetriever {
+                name: "title".into(),
+                weight: 1.0,
+                retriever: Retriever::Bm25 {
+                    column_id: 2,
+                    query: "portfolio".into(),
+                    k: 1,
+                },
+            },
+            NamedRetriever {
+                name: "body".into(),
+                weight: 1.0,
+                retriever: Retriever::Bm25 {
+                    column_id: 3,
+                    query: "portfolio".into(),
+                    k: 5,
+                },
+            },
+        ];
+        let req_k1 = SearchRequest {
+            retrievers: retrievers_k1.clone(),
+            ..req_basic.clone()
+        };
+        let multi_k1 = execute_tablet_engines_kit_search(
+            &[
+                (tid1, Arc::clone(&db1), schema.clone()),
+                (tid2, Arc::clone(&db2), schema.clone()),
+            ],
+            "docs",
+            Some(&admin),
+            &req_k1,
+            &retrievers_k1,
+            false,
+            &ctx,
+        )
+        .unwrap();
+        let k1_hits = multi_k1["hits"].as_array().unwrap();
+        // Row 10 only matched title (global rank 2 > k=1) and did not match body -> excluded!
+        assert!(
+            !k1_hits.iter().any(|h| h["row"]["id"] == 10),
+            "row beyond global k=1 on its only matching retriever must be excluded: {multi_k1}"
+        );
+        let row11 = k1_hits
+            .iter()
+            .find(|h| h["row"]["id"] == 11)
+            .expect("row 11 survives via body retriever");
+        let row11_comps = row11["components"].as_array().unwrap();
+        assert_eq!(
+            row11_comps.len(),
+            1,
+            "row 11 must drop title component beyond global k=1: {row11}"
+        );
+        assert_eq!(row11_comps[0]["retriever_name"], "body");
+        assert!(
+            (row11["fused_score"].as_f64().unwrap() - 1.0 / 61.0).abs() < 1e-12,
+            "row 11 fused_score must reflect only surviving body contribution: {row11}"
+        );
+
+        // 4. Codex #7: Reject limit > MAX_FINAL_LIMIT; accept candidate_limit > MAX_FINAL_LIMIT
+        // (up to MAX_RETRIEVER_K) without clamping or losing Euclidean baseline.
+        let req_over_limit = SearchRequest {
+            limit: MAX_FINAL_LIMIT + 1,
+            ..req_basic.clone()
+        };
+        let over_err = execute_tablet_engines_kit_search(
+            &[(tid1, Arc::clone(&db1), schema.clone())],
+            "docs",
+            Some(&admin),
+            &req_over_limit,
+            &retrievers_two,
+            false,
+            &ctx,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            over_err,
+            mongreldb_core::MongrelError::InvalidArgument(_)
+        ));
+
+        let req_large_cand = SearchRequest {
+            limit: 1,
+            rerank: Some(Rerank::ExactVector {
+                embedding_column: 4,
+                query: vec![1.0, 0.0],
+                metric: VectorMetric::Euclidean,
+                candidate_limit: MAX_FINAL_LIMIT + 5_000,
+                weight: 5.0,
+            }),
+            ..req_basic.clone()
+        };
+        let large_cand_body = execute_tablet_engines_kit_search(
+            &[(tid1, Arc::clone(&db1), schema.clone())],
+            "docs",
+            Some(&admin),
+            &req_large_cand,
+            &retrievers_two,
+            false,
+            &ctx,
+        )
+        .unwrap();
+        let lc_hit = &large_cand_body["hits"].as_array().unwrap()[0];
+        assert_eq!(lc_hit["row"]["id"], 11, "{large_cand_body}");
+        let expected_boost = 5.0 * std::f64::consts::SQRT_2 / 61.0;
+        let lc_fused = lc_hit["fused_score"].as_f64().unwrap();
+        let lc_final = lc_hit["final_score"].as_f64().unwrap();
+        assert!(
+            (lc_final - (lc_fused + expected_boost)).abs() < 1e-4,
+            "large candidate_limit > MAX_FINAL_LIMIT must preserve Euclidean baseline: {large_cand_body}"
+        );
+
+        // 5. Codex #8: Enforce `context.max_fused_candidates()` against combined multi-tablet union.
+        // Each tablet returns 1 hit for `body` (`db1` has Row 11, `db2` has Row 20), so per-tablet
+        // union is 1 (within cap 1), while combined union across both tablets is 2 (> cap 1)!
+        let body_only = vec![NamedRetriever {
+            name: "body".into(),
+            weight: 1.0,
+            retriever: Retriever::Bm25 {
+                column_id: 3,
+                query: "portfolio".into(),
+                k: 5,
+            },
+        }];
+        let req_body = SearchRequest {
+            must: Vec::new(),
+            retrievers: body_only.clone(),
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: None,
+            limit: 5,
+            projection: None,
+        };
+        let tight_ctx = AiExecutionContext::with_limits(Duration::from_secs(5), 100_000, 1);
+        let cap_err = execute_tablet_engines_kit_search(
+            &[
+                (tid1, Arc::clone(&db1), schema.clone()),
+                (tid2, Arc::clone(&db2), schema),
+            ],
+            "docs",
+            Some(&admin),
+            &req_body,
+            &body_only,
+            false,
+            &tight_ctx,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(cap_err, mongreldb_core::MongrelError::WorkBudgetExceeded),
+            "combined union exceeding max_fused_candidates must fail with WorkBudgetExceeded, got {cap_err:?}"
         );
     }
 }

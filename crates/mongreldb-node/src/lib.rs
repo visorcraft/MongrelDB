@@ -428,6 +428,8 @@ pub struct IvfOptionsSpec {
     pub nlist: Option<u32>,
     /// Number of lists to probe at query time. Zero selects the default (8).
     pub nprobe: Option<u32>,
+    /// Cap on training samples for k-means. Zero selects the default (256_000).
+    pub training_samples: Option<u32>,
 }
 
 /// Product-quantizer training parameters. Used when
@@ -850,6 +852,7 @@ fn from_index_def(index: &IndexDef) -> IndexSpec {
         let ivf = ann.ivf.as_ref().map(|i| IvfOptionsSpec {
             nlist: Some(i.nlist as u32),
             nprobe: Some(i.nprobe as u32),
+            training_samples: Some(i.training_samples as u32),
         });
         let product = match ann.quantization {
             mongreldb_core::schema::AnnQuantization::Product {
@@ -991,7 +994,10 @@ fn index_definition(spec: IndexSpec) -> IndexDef {
                             .nprobe
                             .map(|v| v as usize)
                             .unwrap_or(defaults.nprobe),
-                        training_samples: defaults.training_samples,
+                        training_samples: options
+                            .training_samples
+                            .map(|v| v as usize)
+                            .unwrap_or(defaults.training_samples),
                     }
                 }),
                 product: spec.product.as_ref().map(|options| {

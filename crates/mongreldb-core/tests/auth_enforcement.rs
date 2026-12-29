@@ -2331,3 +2331,133 @@ fn select_columns_grant_allows_bm25_search_and_retrieve_with_rls_and_masking() {
     assert_eq!(retrieve_hits.len(), 1);
     assert_eq!(retrieve_hits[0].row_id, hits[0].row_id);
 }
+
+#[test]
+fn condition_pk_in_search_and_query_requires_select_on_pk_column() {
+    use mongreldb_core::query::{
+        Condition, Fusion, NamedRetriever, Query, Retriever, SearchRequest,
+    };
+    use mongreldb_core::schema::{IndexDef, IndexKind, IndexOptions};
+
+    let dir = tempdir().unwrap();
+    let path = dir.path().to_path_buf();
+    {
+        let db = Database::create_with_credentials(&path, "admin", "admin-pw").unwrap();
+        db.create_table(
+            "docs",
+            Schema {
+                schema_id: 1,
+                columns: vec![
+                    ColumnDef {
+                        id: 1,
+                        name: "doc_id".into(),
+                        ty: TypeId::Int64,
+                        flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                        default_value: None,
+                        embedding_source: None,
+                    },
+                    ColumnDef {
+                        id: 2,
+                        name: "body".into(),
+                        ty: TypeId::Bytes,
+                        flags: ColumnFlags::empty(),
+                        default_value: None,
+                        embedding_source: None,
+                    },
+                ],
+                indexes: vec![IndexDef {
+                    name: "docs_body_bm25".into(),
+                    column_id: 2,
+                    kind: IndexKind::Bm25,
+                    predicate: None,
+                    options: IndexOptions::default(),
+                }],
+                colocation: Vec::new(),
+                constraints: Default::default(),
+                clustered: false,
+            },
+        )
+        .unwrap();
+        let mut txn = db.begin();
+        txn.put(
+            "docs",
+            vec![
+                (1, Value::Int64(1)),
+                (2, Value::Bytes(b"portfolio alpha".to_vec())),
+            ],
+        )
+        .unwrap();
+        txn.commit().unwrap();
+
+        db.create_user("alice", "alice-pw").unwrap();
+        db.create_role("body_only").unwrap();
+        db.grant_permission(
+            "body_only",
+            Permission::SelectColumns {
+                table: "docs".into(),
+                columns: vec!["body".into()],
+            },
+        )
+        .unwrap();
+        db.grant_role("alice", "body_only").unwrap();
+
+        db.create_user("bob", "bob-pw").unwrap();
+        db.create_role("pk_and_body").unwrap();
+        db.grant_permission(
+            "pk_and_body",
+            Permission::SelectColumns {
+                table: "docs".into(),
+                columns: vec!["doc_id".into(), "body".into()],
+            },
+        )
+        .unwrap();
+        db.grant_role("bob", "pk_and_body").unwrap();
+    }
+
+    let pk_cond = Condition::Pk(Value::Int64(1).encode_key());
+    let search_req = SearchRequest {
+        must: vec![pk_cond.clone()],
+        retrievers: vec![NamedRetriever {
+            name: "bm25".into(),
+            weight: 1.0,
+            retriever: Retriever::Bm25 {
+                column_id: 2,
+                query: "portfolio".into(),
+                k: 5,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: None,
+        limit: 5,
+        projection: Some(vec![2]),
+    };
+
+    // Alice lacks Select on PK column `doc_id` -> both search and query must deny Condition::Pk.
+    let alice_db = Database::open_with_credentials(&path, "alice", "alice-pw").unwrap();
+    let search_err = alice_db
+        .search_for_current_principal_with_schema("docs", &search_req)
+        .unwrap_err();
+    assert!(
+        matches!(search_err, MongrelError::PermissionDenied { .. }),
+        "Condition::Pk in search must require Select on PK column, got {search_err:?}"
+    );
+    let query_err = alice_db
+        .query_for_current_principal("docs", &Query::new().and(pk_cond.clone()), Some(&[2]))
+        .unwrap_err();
+    assert!(
+        matches!(query_err, MongrelError::PermissionDenied { .. }),
+        "Condition::Pk in query must require Select on PK column, got {query_err:?}"
+    );
+    drop(alice_db);
+
+    // Bob has Select on both `doc_id` and `body` -> both search and query succeed.
+    let bob_db = Database::open_with_credentials(&path, "bob", "bob-pw").unwrap();
+    let (hits, _schema) = bob_db
+        .search_for_current_principal_with_schema("docs", &search_req)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    let rows = bob_db
+        .query_for_current_principal("docs", &Query::new().and(pk_cond), Some(&[2]))
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+}

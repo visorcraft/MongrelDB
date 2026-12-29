@@ -1816,6 +1816,121 @@ async fn cluster_mode_kit_bm25_multi_tablet_and_typed_clients() {
     .await
     .unwrap();
 
+    // 3. HTTP validation & fail-closed guarantees on multi-tablet cluster:
+    //    - `limit > MAX_FINAL_LIMIT` fails closed with 400 (never silently clamped).
+    //    - `k = 1` across 2 tablets returns only the global rank-1 winner (row 3).
+    //    - Closing tablet 2's engine fails closed with 503 on schema/retrieve/search
+    //      instead of returning partial HTTP 200 results from tablet 1.
+    let http = reqwest::Client::new();
+    let over_limit_resp = http
+        .post(format!("{base_url}/kit/search"))
+        .bearer_auth("cluster-token")
+        .json(&json!({
+            "table": "docs",
+            "retrievers": [{
+                "name": "body_bm25",
+                "weight": 1.0,
+                "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+            }],
+            "fusion": { "reciprocal_rank": { "constant": 60 } },
+            "limit": mongreldb_core::query::MAX_FINAL_LIMIT + 1
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(over_limit_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let k1_resp = async_client
+        .kit_search(&KitSearchRequest {
+            table: "docs".into(),
+            must: vec![],
+            retrievers: vec![json!({
+                "name": "body_bm25",
+                "weight": 1.0,
+                "bm25": { "column_id": 3, "query": "portfolio", "k": 1 }
+            })],
+            fusion: json!({ "reciprocal_rank": { "constant": 60 } }),
+            rerank: None,
+            limit: 5,
+            projection: None,
+            deadline_ms: None,
+            max_work: None,
+            explain: false,
+            cursor: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        k1_resp.hits.len(),
+        1,
+        "global k=1 across 2 tablets must drop rank-2 hit: {k1_resp:?}"
+    );
+    assert_eq!(k1_resp.hits[0].row_id, "3");
+
+    // Simulate tablet 2 engine unavailability (sink closed -> database() == None):
+    // schema, retrieve, and search MUST fail closed with 503 SERVICE_UNAVAILABLE.
+    {
+        let mutex = handle.runtime_mutex();
+        let guard = mutex.lock().await;
+        let runtime: &NodeRuntime = guard.as_ref().expect("runtime live");
+        let sink = runtime.tablet_sink(tablet_2).expect("tablet 2 sink");
+        sink.lock().unwrap().close().unwrap();
+    }
+    let unavail_schema = http
+        .get(format!("{base_url}/kit/schema"))
+        .bearer_auth("cluster-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unavail_schema.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let unavail_schema_one = http
+        .get(format!("{base_url}/kit/schema/docs"))
+        .bearer_auth("cluster-token")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unavail_schema_one.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let unavail_retrieve = http
+        .post(format!("{base_url}/kit/retrieve"))
+        .bearer_auth("cluster-token")
+        .json(&json!({
+            "table": "docs",
+            "retriever": { "bm25": { "column_id": 3, "query": "portfolio", "k": 5 } }
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unavail_retrieve.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+    let unavail_search = http
+        .post(format!("{base_url}/kit/search"))
+        .bearer_auth("cluster-token")
+        .json(&json!({
+            "table": "docs",
+            "retrievers": [{
+                "name": "body_bm25",
+                "weight": 1.0,
+                "bm25": { "column_id": 3, "query": "portfolio", "k": 5 }
+            }],
+            "fusion": { "reciprocal_rank": { "constant": 60 } },
+            "limit": 5
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unavail_search.status(),
+        reqwest::StatusCode::SERVICE_UNAVAILABLE
+    );
+
     server_task.abort();
     control.shutdown().await;
 }

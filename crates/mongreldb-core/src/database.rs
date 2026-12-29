@@ -7027,6 +7027,10 @@ impl Database {
             crate::query::MAX_FUSED_CANDIDATES,
         );
         let condition_columns = crate::query::condition_columns(&query.conditions);
+        let has_pk_condition = query
+            .conditions
+            .iter()
+            .any(|condition| matches!(condition, crate::query::Condition::Pk(_)));
         self.with_authorized_read_context(
             table_name,
             principal,
@@ -7037,10 +7041,19 @@ impl Database {
             |table, snapshot, allowed, principal| {
                 control.checkpoint()?;
                 let allowed_columns = self.select_column_ids_for(table_name, principal)?;
+                let mut required_condition_columns = condition_columns.clone();
+                if has_pk_condition {
+                    if let Some(pk) = table.schema().primary_key() {
+                        if !required_condition_columns.contains(&pk.id) {
+                            required_condition_columns.push(pk.id);
+                            required_condition_columns.sort_unstable();
+                        }
+                    }
+                }
                 self.require_columns_for(
                     table_name,
                     crate::auth::ColumnOperation::Select,
-                    &condition_columns,
+                    &required_condition_columns,
                     principal,
                 )?;
                 if let Some(projection) = projection {
@@ -7085,7 +7098,7 @@ impl Database {
                 } else {
                     None
                 };
-                let rows = table.query_at_with_allowed_projected_controlled(
+                let rows = table.query_at_with_allowed_projected_controlled_authorized(
                     query,
                     snapshot,
                     allowed,
@@ -7131,7 +7144,7 @@ impl Database {
                 "z must be finite and > 0".into(),
             ));
         }
-        let mut columns = crate::query::condition_columns(conditions);
+        let mut columns = self.condition_columns_with_pk(table_name, conditions, None)?;
         columns.extend(column);
         columns.sort_unstable();
         columns.dedup();
@@ -7178,7 +7191,7 @@ impl Database {
         principal: Option<&crate::auth::Principal>,
         catalog_bound: bool,
     ) -> Result<crate::engine::IncrementalAggResult> {
-        let mut columns = crate::query::condition_columns(conditions);
+        let mut columns = self.condition_columns_with_pk(table_name, conditions, None)?;
         columns.extend(column);
         columns.sort_unstable();
         columns.dedup();
@@ -7294,6 +7307,8 @@ impl Database {
             None,
             false,
             Some(snapshot),
+            &[],
+            crate::query::MAX_FINAL_LIMIT,
         )
         .map(|(hits, _)| hits)
     }
@@ -7314,6 +7329,8 @@ impl Database {
             None,
             true,
             None,
+            &[],
+            crate::query::MAX_FINAL_LIMIT,
         )
         .map(|(hits, schema)| (hits, schema.expect("schema requested")))
     }
@@ -7365,7 +7382,69 @@ impl Database {
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::SearchHit>> {
         self.search_for_principal_with_context_inner(
-            table_name, request, principal, context, false, None,
+            table_name,
+            request,
+            principal,
+            context,
+            false,
+            None,
+            &[],
+            crate::query::MAX_FINAL_LIMIT,
+        )
+        .map(|(hits, _)| hits)
+    }
+
+    /// Run a hybrid scored search as an explicitly validated principal with
+    /// extra permissions (such as [`crate::auth::Permission::Admin`] for
+    /// `explain`) checked inside every authorized retry attempt.
+    pub fn search_for_principal_with_context_and_permissions(
+        &self,
+        table_name: &str,
+        request: &crate::query::SearchRequest,
+        principal: Option<&crate::auth::Principal>,
+        context: Option<&crate::query::AiExecutionContext>,
+        permissions: &[crate::auth::Permission],
+    ) -> Result<Vec<crate::query::SearchHit>> {
+        self.search_for_principal_with_context_inner(
+            table_name,
+            request,
+            principal,
+            context,
+            false,
+            None,
+            permissions,
+            crate::query::MAX_FINAL_LIMIT,
+        )
+        .map(|(hits, _)| hits)
+    }
+
+    /// Distributed tablet-candidate gathering variant of
+    /// [`Self::search_for_principal_with_context_and_permissions`].
+    ///
+    /// Preserves every security boundary (PK/column grants, RLS, masking,
+    /// `permissions`, work budget, and `max_fused_candidates`) while allowing
+    /// the tablet-internal gather limit to reach `MAX_FUSED_CANDIDATES` when
+    /// the coordinator has already validated the public `limit <= MAX_FINAL_LIMIT`
+    /// and needs up to `rerank.candidate_limit` (up to `MAX_RETRIEVER_K`) or
+    /// cross-tablet `k` candidates for global fusion/rerank.
+    #[doc(hidden)]
+    pub fn search_tablet_candidates_for_principal_with_context(
+        &self,
+        table_name: &str,
+        request: &crate::query::SearchRequest,
+        principal: Option<&crate::auth::Principal>,
+        context: Option<&crate::query::AiExecutionContext>,
+        permissions: &[crate::auth::Permission],
+    ) -> Result<Vec<crate::query::SearchHit>> {
+        self.search_for_principal_with_context_inner(
+            table_name,
+            request,
+            principal,
+            context,
+            false,
+            None,
+            permissions,
+            crate::query::MAX_FUSED_CANDIDATES,
         )
         .map(|(hits, _)| hits)
     }
@@ -7386,10 +7465,39 @@ impl Database {
             context,
             false,
             Some(snapshot),
+            &[],
+            crate::query::MAX_FINAL_LIMIT,
         )
         .map(|(hits, _)| hits)
     }
 
+    fn condition_columns_with_pk(
+        &self,
+        table_name: &str,
+        conditions: &[crate::query::Condition],
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Vec<u16>> {
+        let mut columns = crate::query::condition_columns(conditions);
+        if conditions
+            .iter()
+            .any(|condition| matches!(condition, crate::query::Condition::Pk(_)))
+        {
+            let handle = self.table(table_name)?;
+            let pk_id = crate::lock_table_with_context(&handle, context)?
+                .schema()
+                .primary_key()
+                .map(|pk| pk.id);
+            if let Some(pk_id) = pk_id {
+                if !columns.contains(&pk_id) {
+                    columns.push(pk_id);
+                    columns.sort_unstable();
+                }
+            }
+        }
+        Ok(columns)
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn search_for_principal_with_context_inner(
         &self,
         table_name: &str,
@@ -7398,8 +7506,14 @@ impl Database {
         context: Option<&crate::query::AiExecutionContext>,
         include_schema: bool,
         snapshot_override: Option<Snapshot>,
+        extra_permissions: &[crate::auth::Permission],
+        max_limit: usize,
     ) -> Result<(Vec<crate::query::SearchHit>, Option<Schema>)> {
-        let mut columns = crate::query::condition_columns(&request.must);
+        let has_pk_condition = request
+            .must
+            .iter()
+            .any(|condition| matches!(condition, crate::query::Condition::Pk(_)));
+        let mut columns = self.condition_columns_with_pk(table_name, &request.must, context)?;
         for named in &request.retrievers {
             columns.push(named.retriever.column_id());
         }
@@ -7430,11 +7544,21 @@ impl Database {
             Some(&ReadAuthorization {
                 operation: crate::auth::ColumnOperation::Select,
                 columns,
-                permissions: Vec::new(),
+                permissions: extra_permissions.to_vec(),
             }),
             context,
             snapshot_override,
             |table, snapshot, authorization, principal, security, version| {
+                if has_pk_condition {
+                    if let Some(pk) = table.schema().primary_key() {
+                        self.require_columns_for(
+                            table_name,
+                            crate::auth::ColumnOperation::Select,
+                            &[pk.id],
+                            principal,
+                        )?;
+                    }
+                }
                 if let Some(inputs) = &inputs {
                     let mut scoring = inputs.clone();
                     for column in &table.schema().columns {
@@ -7479,6 +7603,7 @@ impl Database {
                     context,
                     None,
                     providers.as_ref(),
+                    max_limit,
                 )?;
                 if local {
                     self.check_retrieval_security(version)?;
