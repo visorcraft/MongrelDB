@@ -2209,9 +2209,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-core"
-version = "0.70.4"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8f86a330da10de1b9400a71e8dad72bf1c89209d57b40f01fd559acc289ea053"
+checksum = "e09718bee0c405e5303688eb790c1937c418b01334b13fe8fef4a35368937fc3"
 dependencies = [
  "aes-gcm",
  "arc-swap",
@@ -2250,9 +2250,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-fault"
-version = "0.70.4"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8637f9e9d06997df648eab4f354c95a0d2c0ba13626d2956ed001836f017c318"
+checksum = "45200ed048c116591fbc8e14c437a1de6035074de0a06d43192c6ef6f49c436e"
 dependencies = [
  "thiserror",
 ]
@@ -2270,9 +2270,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-kit"
-version = "0.70.4"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "775113d76b14c8830eb8eb559f4e58aeeb0cd780be2f5c0ae6da50066c59d75b"
+checksum = "d4fc5ad40e7eb75579522a7476fa43e2c8a02487697b08d4b90a9a7823c906c2"
 dependencies = [
  "arrow",
  "bincode",
@@ -2290,9 +2290,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-kit-core"
-version = "0.70.4"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80430039f2bf44bef4e812ec769de2e73219dbda9bb78e9db5510da80aa60d65"
+checksum = "faf1920d16e063a849b215097ac312c60916c9150ffb25b2de01aa612f52f918"
 dependencies = [
  "hex",
  "regex",
@@ -2304,9 +2304,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-log"
-version = "0.70.4"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "84193f106d711c863e6d2fec024094c083ec30c2c09f678299441894c607795d"
+checksum = "a261d7492a4eb20c2d2f1f9c17f095f520a7e1a74abd02846ce3301b45b3a1c2"
 dependencies = [
  "mongreldb-types",
  "serde",
@@ -2316,9 +2316,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-query"
-version = "0.70.4"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "912e6225ff9ad9ecfcfc72edb365b85f828676185c8c11ab09cef8679697b737"
+checksum = "539ecfc0da906cccc10ff66583fc0c8c9ea6f73b7dbd857b69d76df924bc7428"
 dependencies = [
  "aes-gcm",
  "arrow",
@@ -2343,9 +2343,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-types"
-version = "0.70.4"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "103f761c6f2b758aa751160f9e58b12b0d4056d236d2df7419b1b730cc08fa23"
+checksum = "a36709d844590cc860dc855bd5b4b043929baef3972c44e40a998ac542fce729"
 dependencies = [
  "getrandom 0.4.3",
  "serde",

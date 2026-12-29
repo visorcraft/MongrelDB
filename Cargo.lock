@@ -3542,9 +3542,9 @@ dependencies = [
 
 [[package]]
 name = "mongreldb-kit-core"
-version = "0.70.4"
+version = "0.71.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "80430039f2bf44bef4e812ec769de2e73219dbda9bb78e9db5510da80aa60d65"
+checksum = "faf1920d16e063a849b215097ac312c60916c9150ffb25b2de01aa612f52f918"
 dependencies = [
  "hex",
  "regex",
