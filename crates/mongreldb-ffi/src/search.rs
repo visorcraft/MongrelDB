@@ -198,7 +198,7 @@ unsafe fn build_retriever_common(
             format!("retriever k must be between 1 and {MAX_RETRIEVER_K}"),
         ));
     }
-    if !weight.is_finite() || weight < 0.0 || weight > MAX_RETRIEVER_WEIGHT {
+    if !weight.is_finite() || !(0.0..=MAX_RETRIEVER_WEIGHT).contains(&weight) {
         return Err(set_error_msg(
             ErrorCode::InvalidArgument,
             "retriever weight must be finite, non-negative, and within limit",
