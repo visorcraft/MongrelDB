@@ -216,20 +216,38 @@ fn voter(node_id: NodeId, raft_node_id: RaftNodeId) -> ReplicaDescriptor {
     }
 }
 
-async fn propose_write(group: &ConsensusGroup<TcpTransport>, seq: u64) -> GroupCommitReceipt {
-    let envelope = CommandEnvelope::new(
-        COMMAND_TYPE_MAINTENANCE,
-        command_id(seq),
-        format!("write-{seq}").into_bytes(),
-    );
-    group
-        .propose(
-            CommandKind::Maintenance,
-            envelope,
-            &ExecutionControl::default(),
-        )
-        .await
-        .unwrap()
+async fn propose_write(
+    nodes: &[&NodeRuntime],
+    tablet_id: TabletId,
+    seq: u64,
+) -> (GroupCommitReceipt, SessionToken) {
+    let deadline = std::time::Instant::now() + LEADER_TIMEOUT;
+    loop {
+        let leader = tablet_leader(nodes, tablet_id).await;
+        let group = leader.tablet_group(tablet_id).unwrap();
+        let envelope = CommandEnvelope::new(
+            COMMAND_TYPE_MAINTENANCE,
+            command_id(seq),
+            format!("write-{seq}").into_bytes(),
+        );
+        match group
+            .propose(
+                CommandKind::Maintenance,
+                envelope,
+                &ExecutionControl::default(),
+            )
+            .await
+        {
+            Ok(receipt) => {
+                let token = session_token(group, &receipt);
+                return (receipt, token);
+            }
+            Err(ConsensusError::NotLeader { .. }) if std::time::Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("propose_write({seq}) failed: {error}"),
+        }
+    }
 }
 
 fn session_token(
@@ -244,22 +262,110 @@ fn session_token(
 }
 
 /// The runtime (of `nodes`) whose tablet group replica currently leads.
+/// Waits through transient elections or a stale leader hint pointing at a
+/// recently shut-down peer.
 async fn tablet_leader<'a>(nodes: &[&'a NodeRuntime], tablet_id: TabletId) -> &'a NodeRuntime {
-    let leader = nodes
-        .iter()
-        .find_map(|node| node.tablet_group(tablet_id))
-        .expect("a tablet group")
-        .wait_leader(LEADER_TIMEOUT)
-        .await
-        .unwrap();
-    nodes
-        .iter()
-        .find(|node| {
+    let deadline = std::time::Instant::now() + LEADER_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "no tablet leader among live runtimes");
+        let leader = nodes
+            .iter()
+            .find_map(|node| node.tablet_group(tablet_id))
+            .expect("a tablet group")
+            .wait_leader(remaining)
+            .await
+            .unwrap();
+        if let Some(runtime) = nodes.iter().copied().find(|node| {
             node.tablet_group(tablet_id)
                 .is_some_and(|group| group.node_id() == leader)
-        })
-        .copied()
-        .expect("the leader is one of the runtimes")
+        }) {
+            return runtime;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the leader is one of the runtimes"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn meta_leader<'a>(nodes: &[&'a NodeRuntime]) -> &'a NodeRuntime {
+    let deadline = std::time::Instant::now() + LEADER_TIMEOUT;
+    loop {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        assert!(!remaining.is_zero(), "no meta leader among live runtimes");
+        let leader = nodes[0]
+            .meta_group()
+            .unwrap()
+            .group()
+            .wait_leader(remaining)
+            .await
+            .unwrap();
+        if let Some(runtime) = nodes
+            .iter()
+            .copied()
+            .find(|node| raft_node_id(&node.identity().node_id) == leader)
+        {
+            return runtime;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the meta leader is one of the runtimes"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+async fn meta_propose_on_leader(
+    nodes: &[&NodeRuntime],
+    id: [u8; 16],
+    command: MetaCommand,
+    control: &ExecutionControl,
+) {
+    let deadline = std::time::Instant::now() + LEADER_TIMEOUT;
+    loop {
+        let leader = meta_leader(nodes).await;
+        match leader
+            .meta_group()
+            .unwrap()
+            .propose(id, command.clone(), control)
+            .await
+        {
+            Ok(_) => return,
+            Err(MetaError::Consensus(ConsensusError::NotLeader { .. }))
+                if std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("meta propose failed: {error}"),
+        }
+    }
+}
+
+async fn meta_add_member_on_leader(
+    nodes: &[&NodeRuntime],
+    member: &NodeDescriptor,
+    control: &ExecutionControl,
+) {
+    let deadline = std::time::Instant::now() + LEADER_TIMEOUT;
+    loop {
+        let leader = meta_leader(nodes).await;
+        match leader
+            .meta_group()
+            .unwrap()
+            .add_member(member, control)
+            .await
+        {
+            Ok(_) => return,
+            Err(MetaError::Consensus(ConsensusError::NotLeader { .. }))
+                if std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("meta add_member failed: {error}"),
+        }
+    }
 }
 
 async fn create_bootstrapped_tablet(
@@ -297,10 +403,10 @@ async fn create_bootstrapped_tablet(
 
 /// Publishes the database and table schema the tablet descriptor references
 /// (meta apply enforces the reference).
-async fn publish_schema(node: &NodeRuntime, database_id: DatabaseId, table_id: TableId) {
+async fn publish_schema(nodes: &[&NodeRuntime], database_id: DatabaseId, table_id: TableId) {
     let control = ExecutionControl::default();
-    let meta = node.meta_group().unwrap();
-    meta.propose(
+    meta_propose_on_leader(
+        nodes,
         command_id(90),
         MetaCommand::CreateDatabase {
             descriptor: DatabaseDescriptor {
@@ -313,9 +419,9 @@ async fn publish_schema(node: &NodeRuntime, database_id: DatabaseId, table_id: T
         },
         &control,
     )
-    .await
-    .unwrap();
-    meta.propose(
+    .await;
+    meta_propose_on_leader(
+        nodes,
         command_id(91),
         MetaCommand::SetTableSchema {
             record: TableSchemaRecord {
@@ -328,8 +434,7 @@ async fn publish_schema(node: &NodeRuntime, database_id: DatabaseId, table_id: T
         },
         &control,
     )
-    .await
-    .unwrap();
+    .await;
 }
 
 async fn publish_tablet_descriptor_on_meta_leader(
@@ -463,28 +568,42 @@ async fn three_node_runtime_cluster_end_to_end_once() -> Result<(), RuntimeError
 
     let control = ExecutionControl::default();
     {
-        let meta = node1.meta_group().unwrap();
-        meta.group().wait_leader(LEADER_TIMEOUT).await.unwrap();
+        let meta_nodes = [&node1, &node2, &node3];
         // Node 1 registers itself; nodes 2/3 join through the membership
         // workflow (learner, catch-up, promote, descriptor registration).
-        meta.propose(
+        meta_propose_on_leader(
+            &meta_nodes,
             command_id(1),
             MetaCommand::RegisterNode {
                 descriptor: descriptor(identities[0].node_id, &addrs[0]),
             },
             &control,
         )
-        .await
-        .unwrap();
-        meta.add_member(&descriptor(identities[1].node_id, &addrs[1]), &control)
-            .await
-            .unwrap();
-        meta.add_member(&descriptor(identities[2].node_id, &addrs[2]), &control)
-            .await
-            .unwrap();
-        assert_eq!(meta.state().nodes.len(), 3);
+        .await;
+        meta_add_member_on_leader(
+            &meta_nodes,
+            &descriptor(identities[1].node_id, &addrs[1]),
+            &control,
+        )
+        .await;
+        meta_add_member_on_leader(
+            &meta_nodes,
+            &descriptor(identities[2].node_id, &addrs[2]),
+            &control,
+        )
+        .await;
+        assert_eq!(
+            meta_leader(&meta_nodes)
+                .await
+                .meta_group()
+                .unwrap()
+                .state()
+                .nodes
+                .len(),
+            3
+        );
+        publish_schema(&meta_nodes, DatabaseId::new_random(), TableId::new(1)).await;
     }
-    publish_schema(&node1, DatabaseId::new_random(), TableId::new(1)).await;
     let table_id = TableId::new(1);
 
     // One tablet group spanning all three nodes (raft ids 1..=3).
@@ -536,10 +655,7 @@ async fn three_node_runtime_cluster_end_to_end_once() -> Result<(), RuntimeError
     // Writes through the tablet group leader; read-your-writes on both
     // followers (spec section 11.4).
     let nodes: Vec<&NodeRuntime> = vec![&node1, &node2, &node3];
-    let leader = tablet_leader(&nodes, tablet_id).await;
-    let leader_group = leader.tablet_group(tablet_id).unwrap();
-    let receipt = propose_write(leader_group, 1).await;
-    let token = session_token(leader_group, &receipt);
+    let (receipt, token) = propose_write(&nodes, tablet_id, 1).await;
     for node in &nodes {
         let group = node.tablet_group(tablet_id).unwrap();
         let watermark = group
@@ -576,10 +692,7 @@ async fn three_node_runtime_cluster_end_to_end_once() -> Result<(), RuntimeError
 
     // A fresh write lands on the restarted node too (read-your-writes).
     let nodes: Vec<&NodeRuntime> = vec![&node1, &node2, &node3];
-    let leader = tablet_leader(&nodes, tablet_id).await;
-    let leader_group = leader.tablet_group(tablet_id).unwrap();
-    let receipt = propose_write(leader_group, 2).await;
-    let token = session_token(leader_group, &receipt);
+    let (_receipt, token) = propose_write(&nodes, tablet_id, 2).await;
     let watermark = restarted_group
         .consistent_read(
             &ReadConsistency::ReadYourWrites {
@@ -603,8 +716,7 @@ async fn three_node_runtime_cluster_end_to_end_once() -> Result<(), RuntimeError
         node2
     };
     let survivors: Vec<&NodeRuntime> = vec![&node1, &survivor];
-    let leader = tablet_leader(&survivors, tablet_id).await;
-    let receipt = propose_write(leader.tablet_group(tablet_id).unwrap(), 3).await;
+    let (receipt, _) = propose_write(&survivors, tablet_id, 3).await;
     assert!(receipt.position.index > 0);
 
     node1.shutdown().await.unwrap();
@@ -672,34 +784,32 @@ async fn replica_join_workflow_promotes_a_new_voter() {
 
     let control = ExecutionControl::default();
     {
-        let meta = node1.meta_group().unwrap();
-        meta.group().wait_leader(LEADER_TIMEOUT).await.unwrap();
-        meta.propose(
+        let meta_nodes = [&node1, &node2, &node3];
+        meta_propose_on_leader(
+            &meta_nodes,
             command_id(1),
             MetaCommand::RegisterNode {
                 descriptor: descriptor(identities[0].node_id, &addrs[0]),
             },
             &control,
         )
-        .await
-        .unwrap();
+        .await;
         for (identity, addr) in identities[1..3].iter().zip(&addrs[1..3]) {
-            meta.add_member(&descriptor(identity.node_id, addr), &control)
-                .await
-                .unwrap();
+            meta_add_member_on_leader(&meta_nodes, &descriptor(identity.node_id, addr), &control)
+                .await;
         }
         // Register node 4's descriptor so its locality is known to placement.
-        meta.propose(
+        meta_propose_on_leader(
+            &meta_nodes,
             command_id(2),
             MetaCommand::RegisterNode {
                 descriptor: descriptor(identities[3].node_id, &addrs[3]),
             },
             &control,
         )
-        .await
-        .unwrap();
+        .await;
+        publish_schema(&meta_nodes, DatabaseId::new_random(), TableId::new(1)).await;
     }
-    publish_schema(&node1, DatabaseId::new_random(), TableId::new(1)).await;
     let table_id = TableId::new(1);
 
     let tablet_id = TabletId::new_random();
@@ -777,9 +887,8 @@ async fn replica_join_workflow_promotes_a_new_voter() {
 
     // The group serves writes, and the promoted replica answers
     // read-your-writes.
-    let leader_group = leader.tablet_group(tablet_id).unwrap();
-    let receipt = propose_write(leader_group, 1).await;
-    let token = session_token(leader_group, &receipt);
+    let all_nodes: Vec<&NodeRuntime> = vec![&node1, &node2, &node3, &node4];
+    let (receipt, token) = propose_write(&all_nodes, tablet_id, 1).await;
     let watermark = node4
         .tablet_group(tablet_id)
         .unwrap()
@@ -1144,9 +1253,20 @@ async fn create_tablet_on_cluster(
     partition: PartitionBounds,
 ) -> TabletDescriptor {
     let control = ExecutionControl::default();
-    let leader = meta_leader_index(nodes).await;
-    let meta = nodes[leader].meta_group().unwrap();
-    let raft_ids = meta.allocate_raft_node_ids(3, &control).await.unwrap();
+    let deadline = std::time::Instant::now() + LEADER_TIMEOUT;
+    let raft_ids = loop {
+        let leader = meta_leader_index(nodes).await;
+        let meta = nodes[leader].meta_group().unwrap();
+        match meta.allocate_raft_node_ids(3, &control).await {
+            Ok(ids) => break ids,
+            Err(MetaError::Consensus(ConsensusError::NotLeader { .. }))
+                if std::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            Err(error) => panic!("allocate_raft_node_ids failed: {error}"),
+        }
+    };
     let tablet = TabletDescriptor {
         tablet_id: TabletId::new_random(),
         database_id: mongreldb_types::ids::DatabaseId::ZERO,
@@ -1301,7 +1421,8 @@ async fn split_end_to_end_on_three_node_cluster() {
     let control = ExecutionControl::default();
     let database_id = DatabaseId::new_random();
     let table_id = TableId::new(1);
-    publish_schema(&nodes[0], database_id, table_id).await;
+    let node_refs: Vec<&NodeRuntime> = nodes.iter().collect();
+    publish_schema(&node_refs, database_id, table_id).await;
     let source = create_tablet_on_cluster(&mut nodes, table_id, bounds(b"a", b"z")).await;
     let g = source.generation;
 
@@ -1706,7 +1827,8 @@ async fn split_crash_at_each_phase_resumes_via_the_runtime() {
         let control = ExecutionControl::default();
         let database_id = DatabaseId::new_random();
         let table_id = TableId::new(1);
-        publish_schema(&nodes[0], database_id, table_id).await;
+        let node_refs: Vec<&NodeRuntime> = nodes.iter().collect();
+        publish_schema(&node_refs, database_id, table_id).await;
         let source = create_tablet_on_cluster(&mut nodes, table_id, bounds(b"a", b"z")).await;
         let rows = row_map(&[(b"apple", b"v-apple"), (b"yam", b"v-yam")]);
         write_rows(
@@ -1779,7 +1901,8 @@ async fn split_abort_mid_split_restores_the_source() {
     let control = ExecutionControl::default();
     let database_id = DatabaseId::new_random();
     let table_id = TableId::new(1);
-    publish_schema(&nodes[0], database_id, table_id).await;
+    let node_refs: Vec<&NodeRuntime> = nodes.iter().collect();
+    publish_schema(&node_refs, database_id, table_id).await;
     let source = create_tablet_on_cluster(&mut nodes, table_id, bounds(b"a", b"z")).await;
     let rows = row_map(&[(b"apple", b"v-apple"), (b"yam", b"v-yam")]);
     write_rows(
@@ -1906,7 +2029,8 @@ async fn merge_end_to_end_on_three_node_cluster() {
     let control = ExecutionControl::default();
     let database_id = DatabaseId::new_random();
     let table_id = TableId::new(1);
-    publish_schema(&nodes[0], database_id, table_id).await;
+    let node_refs: Vec<&NodeRuntime> = nodes.iter().collect();
+    publish_schema(&node_refs, database_id, table_id).await;
     // Two adjacent tablets, each spanning the cluster.
     let first = create_tablet_on_cluster(&mut nodes, table_id, bounds(b"a", b"m")).await;
     let second = create_tablet_on_cluster(&mut nodes, table_id, bounds(b"m", b"z")).await;

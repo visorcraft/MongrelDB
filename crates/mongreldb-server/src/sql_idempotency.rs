@@ -1694,6 +1694,7 @@ mod tests {
         ));
     }
 
+    #[cfg(unix)]
     #[tokio::test]
     async fn renamed_root_stays_descriptor_pinned() {
         let parent = tempdir().unwrap();

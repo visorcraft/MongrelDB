@@ -3737,6 +3737,7 @@ mod native_ipc_tests {
         assert!(registry.status(id).is_none());
         assert_eq!(handle.status().unwrap().phase, "completed");
         drop(handle);
+        drop(session);
         std::fs::remove_dir_all(path).unwrap();
     }
 

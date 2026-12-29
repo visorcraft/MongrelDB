@@ -378,24 +378,49 @@ async fn prepared_statement_parameter_contract_is_enforced() {
 
 #[tokio::test]
 async fn request_body_over_limit_is_rejected_with_structured_413() {
+    use std::io::{Read, Write};
+    use std::net::TcpStream;
+
     let (_dir, _store, addr) = setup().await;
-    let client = reqwest::Client::new();
-    // Default request-bytes bound: 2 MiB. Exceed it with a comment tail.
-    let huge = format!("SELECT 1 /* {} */", "x".repeat(3 * 1024 * 1024));
-    let response = client
-        .post(format!("http://{addr}/sql"))
-        .json(&json!({ "sql": huge }))
-        .send()
-        .await
-        .unwrap();
-    assert_eq!(response.status(), 413);
-    let body = response.json::<Value>().await.unwrap();
+    // Default request-bytes bound: 2 MiB. Send HTTP/1.1 headers declaring a
+    // 3 MiB body without blasting body bytes so the server's immediate 413 +
+    // socket close never races a client body write into TCP RST.
+    let declared_len = 3 * 1024 * 1024;
+    let raw_response = tokio::task::spawn_blocking(move || {
+        let mut stream = TcpStream::connect(addr).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream
+            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        let request = format!(
+            "POST /sql HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nContent-Length: {declared_len}\r\nConnection: close\r\n\r\n"
+        );
+        stream.write_all(request.as_bytes()).unwrap();
+        stream.flush().unwrap();
+        let mut response = Vec::new();
+        stream.read_to_end(&mut response).unwrap();
+        String::from_utf8(response).unwrap()
+    })
+    .await
+    .unwrap();
+    let (head, body_text) = raw_response
+        .split_once("\r\n\r\n")
+        .expect("HTTP response must separate headers and body");
+    let status_line = head.lines().next().expect("HTTP status line");
+    assert!(
+        status_line.starts_with("HTTP/1.1 413 "),
+        "expected HTTP 413, got {status_line:?}; body={body_text}"
+    );
+    let body: Value = serde_json::from_str(body_text).unwrap();
     let error = body.get("error").unwrap();
     assert_eq!(error.get("code").unwrap(), "REQUEST_BODY_TOO_LARGE");
     assert_eq!(error.get("category").unwrap(), "resource exhausted");
     assert_eq!(error.get("category_code").unwrap(), 18);
 
     // The same statement within the bound is served normally.
+    let client = reqwest::Client::new();
     let (status, _) = sql(&client, &addr, None, json!({ "sql": "SELECT 1" })).await;
     assert_eq!(status, 200);
 }
