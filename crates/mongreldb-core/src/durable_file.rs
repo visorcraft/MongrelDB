@@ -580,6 +580,50 @@ impl DurableRoot {
         ))
     }
 
+    /// Lightweight file-identity snapshot (dev/ino/size/mtime/ctime) captured
+    /// without opening or mapping the file, staying pinned to this directory FD
+    /// on Unix (`statat(..., SYMLINK_NOFOLLOW)`).
+    pub(crate) fn regular_stat_identity(
+        &self,
+        relative: impl AsRef<Path>,
+    ) -> io::Result<crate::sorted_run::FileStatIdentity> {
+        #[cfg(all(
+            unix,
+            any(target_os = "linux", target_os = "android", target_vendor = "apple")
+        ))]
+        {
+            use rustix::fs::{statat, AtFlags, FileType};
+            let (directory, name) = self.unix_parent(relative.as_ref())?;
+            let st = statat(&directory, Path::new(&name), AtFlags::SYMLINK_NOFOLLOW)
+                .map_err(io::Error::from)?;
+            if FileType::from_raw_mode(st.st_mode) != FileType::RegularFile {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "expected regular file",
+                ));
+            }
+            Ok(crate::sorted_run::FileStatIdentity {
+                len: st.st_size as u64,
+                modified_secs: st.st_mtime as i64,
+                modified_nanos: st.st_mtime_nsec as u32,
+                dev: st.st_dev as u64,
+                ino: st.st_ino as u64,
+                ctime_secs: st.st_ctime as i64,
+                ctime_nanos: st.st_ctime_nsec as i64,
+            })
+        }
+
+        #[cfg(not(all(
+            unix,
+            any(target_os = "linux", target_os = "android", target_vendor = "apple")
+        )))]
+        {
+            let file = self.open_regular(relative)?;
+            let meta = file.metadata()?;
+            Ok(crate::sorted_run::FileStatIdentity::from_metadata(&meta))
+        }
+    }
+
     pub fn entry_exists(&self, relative: impl AsRef<Path>) -> io::Result<bool> {
         #[cfg(all(
             unix,

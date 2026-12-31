@@ -15,7 +15,10 @@ pub const V8_FLAG_ENCRYPTED: u16 = 1 << 0;
 /// Set on checkpoints written by engines that guarantee bitmap indexes hold
 /// only current winning row membership (no stale pre-v0.70.4 keys).
 pub const V8_FLAG_BITMAP_CURRENT_ONLY: u16 = 1 << 1;
-pub const V8_KNOWN_FLAGS: u16 = V8_FLAG_ENCRYPTED | V8_FLAG_BITMAP_CURRENT_ONLY;
+/// Set on checkpoints written by engines that persist BM25 sections (`K_BM25`)
+/// so clean reopens can skip `rebuild_bm25` completely.
+pub const V8_FLAG_HAS_BM25: u16 = 1 << 2;
+pub const V8_KNOWN_FLAGS: u16 = V8_FLAG_ENCRYPTED | V8_FLAG_BITMAP_CURRENT_ONLY | V8_FLAG_HAS_BM25;
 
 pub const CODEC_RAW: u8 = 0;
 pub const CODEC_ZSTD: u8 = 1;

@@ -132,22 +132,11 @@ impl ColumnLearnedRange {
         let hi_key = i64_key(hi);
         let start = self.lower_bound(lo_key);
         let end = self.upper_bound(hi_key);
-        // PGM model miss safety: if the PGM window was so far off that the
-        // galloping still produced a degenerate `start > end` (or an empty
-        // result while keys clearly exist in `[lo_key, hi_key]`), fall back
-        // to a full linear scan so a learned-index miss never silently drops
-        // a row that the model should have served.
-        if start > end {
-            return self.linear_range(lo_key, hi_key);
+        debug_assert!(start <= end && end <= self.row_ids.len());
+        if start > end || end > self.row_ids.len() {
+            return HashSet::new();
         }
-        let hits: HashSet<u64> = self.row_ids[start..end].iter().copied().collect();
-        if hits.is_empty() {
-            let fallback = self.linear_range(lo_key, hi_key);
-            if !fallback.is_empty() {
-                return fallback;
-            }
-        }
-        hits
+        self.row_ids[start..end].iter().copied().collect()
     }
 
     /// Same membership as [`Self::range`], without building a `HashSet`.
@@ -159,40 +148,11 @@ impl ColumnLearnedRange {
         let hi_key = i64_key(hi);
         let start = self.lower_bound(lo_key);
         let end = self.upper_bound(hi_key);
-        if start > end {
-            return self.linear_range_row_ids(lo_key, hi_key);
+        debug_assert!(start <= end && end <= self.row_ids.len());
+        if start > end || end > self.row_ids.len() {
+            return Vec::new();
         }
-        let hits = self.row_ids[start..end].to_vec();
-        if hits.is_empty() {
-            let fallback = self.linear_range_row_ids(lo_key, hi_key);
-            if !fallback.is_empty() {
-                return fallback;
-            }
-        }
-        hits
-    }
-
-    fn linear_range_row_ids(&self, lo_key: u64, hi_key: u64) -> Vec<u64> {
-        let mut hits = Vec::new();
-        for (k, rid) in self.keys.iter().zip(self.row_ids.iter()) {
-            if *k >= lo_key && *k <= hi_key {
-                hits.push(*rid);
-            }
-        }
-        hits
-    }
-
-    /// Brute-force range scan over the sorted `(key, row_id)` arrays. Used
-    /// only as a PGM-miss safety net from [`Self::range`]; the hot path is
-    /// the PGM-seeded `lower_bound`/`upper_bound` window.
-    fn linear_range(&self, lo_key: u64, hi_key: u64) -> HashSet<u64> {
-        let mut hits = HashSet::new();
-        for (k, rid) in self.keys.iter().zip(self.row_ids.iter()) {
-            if *k >= lo_key && *k <= hi_key {
-                hits.insert(*rid);
-            }
-        }
-        hits
+        self.row_ids[start..end].to_vec()
     }
 
     /// Build from `(f64_value, row_id)` pairs (Phase 13.3).
@@ -223,26 +183,30 @@ impl ColumnLearnedRange {
         hi: f64,
         hi_inclusive: bool,
     ) -> HashSet<u64> {
-        if self.keys.is_empty() {
+        if self.keys.is_empty() || lo.is_nan() || hi.is_nan() || hi < lo {
             return HashSet::new();
         }
-        // Convert to key space. For inclusive bounds, use the value's key
-        // directly (it maps to the exact position). For exclusive bounds,
-        // nudge inward by ±1 in key space (which is the next representable
-        // value in the order-preserving encoding).
-        let lo_key = if lo == 0.0 && lo_inclusive {
-            f64_key(-0.0)
+        // IEEE-754 treats `-0.0 == +0.0`, while `f64_key(-0.0) < f64_key(+0.0)`.
+        // Inclusive bounds include both zeros; exclusive bounds exclude both.
+        let lo_key = if lo == 0.0 {
+            if lo_inclusive {
+                f64_key(-0.0)
+            } else {
+                f64_key(0.0)
+            }
         } else {
             f64_key(lo)
         };
-        let hi_key = if hi == 0.0 && hi_inclusive {
-            f64_key(0.0)
+        let hi_key = if hi == 0.0 {
+            if hi_inclusive {
+                f64_key(0.0)
+            } else {
+                f64_key(-0.0)
+            }
         } else {
             f64_key(hi)
         };
-        let (start, end) = if hi < lo {
-            return HashSet::new();
-        } else if lo_inclusive && hi_inclusive {
+        let (start, end) = if lo_inclusive && hi_inclusive {
             (self.lower_bound(lo_key), self.upper_bound(hi_key))
         } else if lo_inclusive {
             // hi exclusive

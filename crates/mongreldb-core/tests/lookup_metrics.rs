@@ -888,3 +888,73 @@ fn checkpoint_rejected_fallback_remains_correct() {
         "hot_checkpoint_rejected_total must advance (got delta={rejected_delta})",
     );
 }
+
+#[test]
+fn unrelated_table_commits_preserve_hot_fast_path_for_pinned_snapshots() {
+    let dir = tempdir().unwrap();
+    let db = mongreldb_core::Database::create(dir.path()).unwrap();
+    db.create_table("memories", schema()).unwrap();
+    db.create_table("stats", schema()).unwrap();
+
+    let mem = db.table("memories").unwrap();
+    let stats = db.table("stats").unwrap();
+    {
+        let mut m = mem.lock();
+        m.put(vec![
+            (1, Value::Int64(42)),
+            (2, Value::Bytes(b"payload-42".to_vec())),
+        ])
+        .unwrap();
+        m.commit().unwrap();
+        m.flush().unwrap();
+    }
+
+    // Pin a database snapshot before an unrelated table commits.
+    let (pinned, _guard) = db.snapshot_owned();
+    {
+        let mut s = stats.lock();
+        s.put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Bytes(b"stat-1".to_vec())),
+        ])
+        .unwrap();
+        s.commit().unwrap();
+    }
+
+    // The shared DB epoch advanced, but `memories` itself has not mutated since
+    // `pinned`, so PK lookup on `memories` stays on the O(1) HOT fast path.
+    let (rows, trace) = mongreldb_core::trace::QueryTrace::capture(|| {
+        let mut m = mem.lock();
+        m.query_at_with_allowed(&Query::new().and(Condition::Pk(pk_bytes(42))), pinned, None)
+            .unwrap()
+    });
+    assert_eq!(rows.len(), 1);
+    assert!(
+        trace.hot_lookup_hit,
+        "unrelated table commit must not evict pinned snapshot from HOT fast path"
+    );
+    assert_eq!(trace.hot_fallback_reason, None);
+
+    // Once `memories` itself mutates, the same pinned snapshot MUST fall back
+    // and still return the pre-mutation image.
+    {
+        let mut m = mem.lock();
+        m.put(vec![
+            (1, Value::Int64(42)),
+            (2, Value::Bytes(b"payload-42-v2".to_vec())),
+        ])
+        .unwrap();
+        m.commit().unwrap();
+    }
+    let (hist_rows, hist_trace) = mongreldb_core::trace::QueryTrace::capture(|| {
+        let mut m = mem.lock();
+        m.query_at_with_allowed(&Query::new().and(Condition::Pk(pk_bytes(42))), pinned, None)
+            .unwrap()
+    });
+    assert_eq!(hist_rows.len(), 1);
+    assert_eq!(
+        hist_rows[0].columns.get(&2),
+        Some(&Value::Bytes(b"payload-42".to_vec()))
+    );
+    assert_eq!(hist_trace.hot_fallback_reason, Some("historical_snapshot"));
+}

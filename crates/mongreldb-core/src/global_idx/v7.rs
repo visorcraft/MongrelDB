@@ -557,6 +557,7 @@ pub(crate) fn read_file(
     Ok(Some(LoadedIndexes {
         format_version: IDX_VERSION_V7,
         bitmap_current_only: false,
+        bm25_loaded: false,
         epoch_built: body.epoch_built,
         hot,
         bitmap,
@@ -565,6 +566,7 @@ pub(crate) fn read_file(
         sparse,
         minhash,
         learned_range,
+        bm25: HashMap::new(),
     }))
 }
 

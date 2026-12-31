@@ -141,6 +141,24 @@ impl RowIdSet {
         }
     }
 
+    pub(crate) fn count_in(
+        &self,
+        allowed: &std::collections::HashSet<crate::rowid::RowId>,
+    ) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(id) => usize::from(allowed.contains(&crate::rowid::RowId(*id))),
+            Self::Roaring(bitmap) => bitmap
+                .iter()
+                .filter(|&id| allowed.contains(&crate::rowid::RowId(id as u64)))
+                .count(),
+            Self::Sorted(row_ids) => row_ids
+                .iter()
+                .filter(|&&id| allowed.contains(&crate::rowid::RowId(id)))
+                .count(),
+        }
+    }
+
     pub(crate) fn into_sorted_vec(self) -> Vec<u64> {
         match self {
             Self::Empty => Vec::new(),

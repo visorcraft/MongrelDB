@@ -815,3 +815,90 @@ fn multi_run_projected_read_fails_closed_on_corrupted_newer_version_or_tombstone
         );
     }
 }
+
+#[test]
+fn rls_cache_miss_projects_only_policy_columns_and_warm_cache_hits() {
+    use mongreldb_core::query::{Condition, Query};
+    use mongreldb_core::trace::QueryTrace;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db = Database::create_with_credentials(dir.path(), "admin", "admin-pw").unwrap();
+    db.create_table("docs", schema()).unwrap();
+    db.create_user("alice", "pw-alice").unwrap();
+    db.create_role("reader").unwrap();
+    db.grant_permission(
+        "reader",
+        Permission::Select {
+            table: "docs".into(),
+        },
+    )
+    .unwrap();
+    db.grant_role("alice", "reader").unwrap();
+
+    let mut security = SecurityCatalog::default();
+    security.rls_tables.push("docs".into());
+    security.policies.push(RowPolicy {
+        name: "owner_select".into(),
+        table: "docs".into(),
+        command: PolicyCommand::Select,
+        subjects: vec!["alice".into()],
+        permissive: true,
+        using: Some(SecurityExpr::ColumnEqCurrentUser { column: 2 }),
+        with_check: None,
+    });
+    db.set_security_catalog(security).unwrap();
+
+    db.transaction(|txn| {
+        for i in 1..=32i64 {
+            let owner: &[u8] = if i % 2 == 0 { b"alice" } else { b"bob" };
+            txn.put(
+                "docs",
+                vec![
+                    (1, Value::Int64(i)),
+                    (2, Value::Bytes(owner.to_vec())),
+                    (3, Value::Bytes(vec![b'X'; 4096])),
+                    (4, Value::Int64(i)),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    db.flush_table("docs").unwrap();
+    drop(db);
+
+    let alice_db = Database::open_with_credentials(dir.path(), "alice", "pw-alice").unwrap();
+    let q = Query::new().and(Condition::Pk(Value::Int64(2).encode_key()));
+
+    // Cold RLS miss: evaluates all 32 visible rows, decoding only the 1 policy column.
+    let (cold_rows, cold_trace) = QueryTrace::capture(|| {
+        alice_db
+            .query_for_current_principal("docs", &q, Some(&[1, 2]))
+            .unwrap()
+    });
+    assert_eq!(cold_rows.len(), 1);
+    assert!(!cold_trace.rls_cache_hit);
+    assert_eq!(cold_trace.rls_rows_evaluated, 32);
+    assert_eq!(cold_trace.rls_policy_columns_decoded, 1);
+    assert!(cold_trace.authorization_nanos > 0);
+    assert!(cold_trace.hot_lookup_hit);
+
+    // Warm RLS hit: skips full-table policy evaluation completely.
+    let (warm_rows, warm_trace) = QueryTrace::capture(|| {
+        alice_db
+            .query_for_current_principal("docs", &q, Some(&[1, 2]))
+            .unwrap()
+    });
+    assert_eq!(warm_rows.len(), 1);
+    assert!(warm_trace.rls_cache_hit);
+    assert_eq!(warm_trace.rls_rows_evaluated, 0);
+    assert_eq!(warm_trace.rls_policy_columns_decoded, 0);
+    assert!(warm_trace.hot_lookup_hit);
+
+    // Unauthorized row belonging to bob is denied.
+    let bob_q = Query::new().and(Condition::Pk(Value::Int64(1).encode_key()));
+    let denied = alice_db
+        .query_for_current_principal("docs", &bob_q, Some(&[1, 2]))
+        .unwrap();
+    assert!(denied.is_empty());
+}

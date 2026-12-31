@@ -47,6 +47,7 @@ pub(crate) const K_ANN: u8 = 5;
 pub(crate) const K_SPARSE: u8 = 9;
 pub(crate) const K_LEARNED: u8 = 10;
 pub(crate) const K_MINHASH: u8 = 11;
+pub(crate) const K_BM25: u8 = 12;
 
 /// All in-memory secondary indexes bundled for a single checkpoint write.
 pub struct IndexSnapshot<'a> {
@@ -63,6 +64,7 @@ pub struct IndexSnapshot<'a> {
 pub struct LoadedIndexes {
     pub(crate) format_version: u16,
     pub(crate) bitmap_current_only: bool,
+    pub(crate) bm25_loaded: bool,
     pub epoch_built: u64,
     pub hot: crate::index::HotIndex,
     pub bitmap: HashMap<u16, crate::index::BitmapIndex>,
@@ -71,6 +73,7 @@ pub struct LoadedIndexes {
     pub sparse: HashMap<u16, crate::index::SparseIndex>,
     pub minhash: HashMap<u16, crate::index::MinHashIndex>,
     pub learned_range: HashMap<u16, ColumnLearnedRange>,
+    pub(crate) bm25: HashMap<u16, crate::index::Bm25Index>,
 }
 
 /// Path of the checkpoint file under `dir`.
@@ -110,15 +113,30 @@ pub fn write_atomic_with_schema(
     v8::write_atomic_root(&idx_root, table_id, schema_id, epoch_built, snap, dek)
 }
 
-pub(crate) fn write_atomic_root(
+pub(crate) fn write_atomic_root_with_bm25(
     idx_root: &crate::durable_file::DurableRoot,
     table_id: u64,
     schema_id: u64,
     epoch_built: u64,
     snap: IndexSnapshot<'_>,
+    bm25: &HashMap<u16, crate::index::Bm25Index>,
     dek: Option<&[u8; 32]>,
 ) -> Result<()> {
-    v8::write_atomic_root(idx_root, table_id, schema_id, epoch_built, snap, dek)
+    v8::write_atomic_root_with_bm25(idx_root, table_id, schema_id, epoch_built, snap, bm25, dek)
+}
+
+pub(crate) fn write_atomic_with_schema_and_bm25(
+    dir: &Path,
+    table_id: u64,
+    schema_id: u64,
+    epoch_built: u64,
+    snap: IndexSnapshot<'_>,
+    bm25: &HashMap<u16, crate::index::Bm25Index>,
+    dek: Option<&[u8; 32]>,
+) -> Result<()> {
+    let table_root = crate::durable_file::DurableRoot::open(dir)?;
+    let idx_root = table_root.create_directory_all_pinned(IDX_DIR)?;
+    v8::write_atomic_root_with_bm25(&idx_root, table_id, schema_id, epoch_built, snap, bm25, dek)
 }
 
 /// Read and validate a v8 (lazy) or legacy v7 checkpoint.
@@ -343,6 +361,15 @@ pub(crate) fn expected_minhash_options(
         .unwrap_or_default()
 }
 
+pub(crate) fn expected_bm25_options(column_id: u16, schema: &Schema) -> crate::index::Bm25Options {
+    schema
+        .indexes
+        .iter()
+        .find(|index| index.column_id == column_id && index.kind == IndexKind::Bm25)
+        .and_then(|index| index.options.bm25.clone())
+        .unwrap_or_default()
+}
+
 pub(crate) fn expected_learned_range_epsilon(column_id: u16, schema: &Schema) -> usize {
     schema
         .indexes
@@ -373,6 +400,7 @@ pub(crate) fn record_matches_schema_kind(kind: u8, column_id: u16, schema: &Sche
         K_SPARSE => IndexKind::Sparse,
         K_LEARNED => IndexKind::LearnedRange,
         K_MINHASH => IndexKind::MinHash,
+        K_BM25 => IndexKind::Bm25,
         _ => return false,
     };
     schema
@@ -447,6 +475,7 @@ pub(crate) fn kind_label(kind: u8) -> &'static str {
         K_SPARSE => "sparse",
         K_LEARNED => "learned_range",
         K_MINHASH => "minhash",
+        K_BM25 => "bm25",
         _ => "unknown",
     }
 }

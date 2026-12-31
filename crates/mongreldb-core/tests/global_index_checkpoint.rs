@@ -1931,3 +1931,243 @@ fn shared_wal_recovery_reconciles_bitmap_replacements_without_full_repair() {
             .is_empty());
     }
 }
+
+#[test]
+fn bm25_v8_checkpoint_persists_skips_rebuild_and_preserves_scores_and_history() {
+    use mongreldb_core::query::{Fusion, NamedRetriever, Retriever, SearchRequest};
+    use mongreldb_core::{Database, OpenProfile};
+
+    let dir = tempdir().unwrap();
+    let mut table_schema = schema();
+    table_schema.indexes.retain(|i| i.column_id != 3);
+    table_schema.indexes.push(IndexDef {
+        name: "text_bm25".into(),
+        column_id: 3,
+        kind: IndexKind::Bm25,
+        predicate: None,
+        options: Default::default(),
+    });
+
+    let (before_current, before_hist, snap_v1);
+    {
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", table_schema.clone()).unwrap();
+        db.set_history_retention_epochs(100).unwrap();
+        db.transaction(|txn| {
+            txn.put(
+                "docs",
+                vec![
+                    (1, Value::Int64(1)),
+                    (2, Value::Bytes(b"red".to_vec())),
+                    (
+                        3,
+                        Value::Bytes(b"kestrel archive control plane checksum".to_vec()),
+                    ),
+                    (4, Value::Int64(10)),
+                ],
+            )?;
+            txn.put(
+                "docs",
+                vec![
+                    (1, Value::Int64(2)),
+                    (2, Value::Bytes(b"blue".to_vec())),
+                    (
+                        3,
+                        Value::Bytes(b"database transaction rollback retry".to_vec()),
+                    ),
+                    (4, Value::Int64(20)),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let (s1, _guard) = db.snapshot();
+        snap_v1 = s1;
+        // Update row 1 in a second commit so BM25 history has multiple revisions.
+        let r1 = db
+            .rows_for("docs", None)
+            .unwrap()
+            .into_iter()
+            .find(|r| r.columns.get(&1) == Some(&Value::Int64(1)))
+            .unwrap()
+            .row_id;
+        db.transaction(|txn| {
+            txn.update_many(
+                "docs",
+                vec![(
+                    r1,
+                    vec![(
+                        3,
+                        Value::Bytes(b"kestrel replication port updated".to_vec()),
+                    )],
+                )],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let req = SearchRequest {
+            must: Vec::new(),
+            retrievers: vec![NamedRetriever {
+                name: "bm25".into(),
+                retriever: Retriever::Bm25 {
+                    column_id: 3,
+                    query: "kestrel checksum".into(),
+                    k: 5,
+                },
+                weight: 1.0,
+            }],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: None,
+            limit: 5,
+            projection: Some(vec![1]),
+        };
+        before_current = db.search_for_current_principal("docs", &req).unwrap();
+        before_hist = db
+            .search_for_current_principal_at_snapshot("docs", &req, snap_v1)
+            .unwrap();
+        drop(_guard);
+        db.checkpoint().unwrap();
+    }
+
+    let (reopened, profile) = OpenProfile::capture(|| Database::open(dir.path()).unwrap());
+    assert_eq!(profile.checkpoint_rejection_reason, None);
+    assert_eq!(profile.index_rebuild_from_runs_ns, 0);
+    assert_eq!(
+        profile.bm25_rebuild_ns, 0,
+        "clean v8 checkpoint with V8_FLAG_HAS_BM25 must skip rebuild_bm25 on reopen"
+    );
+    assert!(
+        profile.bm25_decode_ns > 0,
+        "clean v8 checkpoint must decode K_BM25 section"
+    );
+
+    let req = SearchRequest {
+        must: Vec::new(),
+        retrievers: vec![NamedRetriever {
+            name: "bm25".into(),
+            retriever: Retriever::Bm25 {
+                column_id: 3,
+                query: "kestrel checksum".into(),
+                k: 5,
+            },
+            weight: 1.0,
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: None,
+        limit: 5,
+        projection: Some(vec![1]),
+    };
+    let after_current = reopened.search_for_current_principal("docs", &req).unwrap();
+    let after_hist = reopened
+        .search_for_current_principal_at_snapshot("docs", &req, snap_v1)
+        .unwrap();
+    assert_eq!(after_current.len(), before_current.len());
+    for (a, b) in after_current.iter().zip(before_current.iter()) {
+        assert_eq!(a.row_id, b.row_id);
+        assert!((a.final_score - b.final_score).abs() < 1e-12);
+    }
+    assert_eq!(after_hist.len(), before_hist.len());
+    for (a, b) in after_hist.iter().zip(before_hist.iter()) {
+        assert_eq!(a.row_id, b.row_id);
+        assert!((a.final_score - b.final_score).abs() < 1e-12);
+    }
+}
+
+#[test]
+fn candidate_restricted_range_and_zero_clone_overlay_match_exhaustive_across_layouts() {
+    use mongreldb_core::Database;
+
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    let mut s = schema();
+    s.columns.push(ColumnDef {
+        id: 5,
+        name: "valid_from".into(),
+        ty: TypeId::TimestampNanos,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    s.columns.push(ColumnDef {
+        id: 6,
+        name: "valid_to".into(),
+        ty: TypeId::TimestampNanos,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    db.create_table("items", s).unwrap();
+
+    // Populate WAL-only overlay first, then flush + add second overlay + checkpoint.
+    db.transaction(|txn| {
+        for i in 1..=200i64 {
+            let bucket = if i % 20 == 0 {
+                b"hot".as_slice()
+            } else {
+                b"cold".as_slice()
+            };
+            let text_val = if i % 3 == 0 {
+                Value::Null
+            } else {
+                Value::Bytes(format!("doc_{i}").into_bytes())
+            };
+            txn.put(
+                "items",
+                vec![
+                    (1, Value::Int64(i)),
+                    (2, Value::Bytes(bucket.to_vec())),
+                    (3, text_val),
+                    (4, Value::Int64(i * 10)),
+                    (5, Value::Int64(i * 100)),
+                    (6, Value::Int64(if i % 40 == 0 { 500 } else { i64::MAX })),
+                ],
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let check_all = |db: &Database| {
+        let q = Query::new()
+            .and(Condition::BitmapEq {
+                column_id: 2,
+                value: b"hot".to_vec(),
+            })
+            .and(Condition::Range {
+                column_id: 5,
+                lo: i64::MIN,
+                hi: 10_000,
+            })
+            .and(Condition::Range {
+                column_id: 6,
+                lo: 10_000,
+                hi: i64::MAX,
+            })
+            .and(Condition::IsNotNull { column_id: 3 });
+        let rows = db
+            .query_for_current_principal("items", &q, Some(&[1, 5, 6]))
+            .unwrap();
+        let mut got: Vec<i64> = rows
+            .iter()
+            .map(|r| match r.columns.get(&1) {
+                Some(Value::Int64(v)) => *v,
+                other => panic!("unexpected id: {other:?}"),
+            })
+            .collect();
+        got.sort_unstable();
+        // i in 1..=200 where i%20==0, i*100<=10_000 (i<=100), i%40!=0 (not expired), i%3!=0 (not null)
+        // i%20==0 && i<=100 => {20, 40, 60, 80, 100}; i%40!=0 => {20, 60, 100}; i%3!=0 => {20, 100}
+        assert_eq!(got, vec![20, 100]);
+    };
+
+    // Layout 1: WAL-only (zero runs)
+    check_all(&db);
+    // Layout 2: single flushed run
+    db.flush_table("items").unwrap();
+    check_all(&db);
+    // Layout 3: checkpointed + reopen
+    db.checkpoint().unwrap();
+    drop(db);
+    let reopened = Database::open(dir.path()).unwrap();
+    check_all(&reopened);
+}

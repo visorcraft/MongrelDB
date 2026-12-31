@@ -640,7 +640,29 @@ pub fn encode_page_with_compression(
         out.extend_from_slice(&compressed);
         return Ok(out);
     }
-    let enc = encode_column(ty, values)?;
+    let enc = encode_column(ty.clone(), values)?;
+    // High-entropy dense float embeddings (e.g. L2-normalized neural vectors)
+    // barely compress under Zstd/LZ4 while being randomly accessed during exact
+    // vector reranking. Probe the first 64 KiB of large embedding pages: when
+    // compression saves < 20%, store ALGO_PLAIN so unencrypted mmap readers can
+    // gather scattered vectors in O(1) zero-copy without decompressing 32 MiB
+    // pages or thrashing the page/embedding caches.
+    if matches!(ty, TypeId::Embedding { .. }) && enc.len() >= 64 * 1024 {
+        let probe = &enc[..64 * 1024];
+        let probe_compressed = match compression {
+            Compress::Lz4 => lz4_compress_checked(probe)?,
+            Compress::Zstd(_) => zstd_compress_level(probe, 1)?,
+            Compress::Plain => unreachable!(),
+        };
+        if probe_compressed.len().saturating_mul(5) > probe.len().saturating_mul(4) {
+            ensure_raw_page_fits(enc.len())?;
+            let mut out = Vec::with_capacity(1 + enc.len());
+            out.push(ALGO_PLAIN);
+            out.extend_from_slice(&enc);
+            ensure_encoded_page_fits(out.len())?;
+            return Ok(out);
+        }
+    }
     let (algo, compressed) = match compression {
         Compress::Lz4 => (ALGO_LZ4_PLAIN, lz4_compress_checked(&enc)?),
         Compress::Zstd(level) => (ALGO_ZSTD_PLAIN, zstd_compress_level(&enc, level)?),
@@ -698,6 +720,31 @@ pub fn decode_page(ty: TypeId, page: &[u8], n: usize) -> Result<Vec<Value>> {
     }
 }
 
+/// Validate that an uncompressed `TypeId::Embedding { dim }` page payload
+/// (`[validity_len][validity][f32 BE payload]`) has no generated-embedding
+/// trailer and matches the exact expected byte length for `n` rows.
+/// Returns `Ok(false)` when a trailer is present (callers fall back to
+/// [`decode_page`]).
+pub fn validate_plain_embedding_raw(dim: u32, raw: &[u8], n: usize) -> Result<bool> {
+    if raw.len() < 4 {
+        return Err(MongrelError::InvalidArgument("page truncated".into()));
+    }
+    let vlen = u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize;
+    let header_end = 4usize
+        .checked_add(vlen)
+        .ok_or_else(|| MongrelError::InvalidArgument("validity length overflow".into()))?;
+    if header_end > raw.len() {
+        return Err(MongrelError::InvalidArgument(
+            "validity bitmap truncated".into(),
+        ));
+    }
+    let expected_payload = n
+        .checked_mul(dim as usize)
+        .and_then(|v| v.checked_mul(4))
+        .ok_or_else(|| MongrelError::InvalidArgument("embedding payload size overflow".into()))?;
+    Ok(raw.len() - header_end == expected_payload)
+}
+
 /// Decompress a plain/Zstd/LZ4 `TypeId::Embedding { dim }` page into its raw
 /// `[validity_len][validity][f32 BE payload]` buffer when no generated-embedding
 /// trailer is present. Returns `Ok(None)` if a trailer is present (callers fall
@@ -716,23 +763,7 @@ pub fn decompress_plain_embedding_page(dim: u32, page: &[u8], n: usize) -> Resul
         ALGO_LZ4_PLAIN => lz4_decompress(body, max_decompressed_bytes(ty, n, base))?,
         _ => return Ok(None),
     };
-    if raw.len() < 4 {
-        return Err(MongrelError::InvalidArgument("page truncated".into()));
-    }
-    let vlen = u32::from_be_bytes(raw[0..4].try_into().unwrap()) as usize;
-    let header_end = 4usize
-        .checked_add(vlen)
-        .ok_or_else(|| MongrelError::InvalidArgument("validity length overflow".into()))?;
-    if header_end > raw.len() {
-        return Err(MongrelError::InvalidArgument(
-            "validity bitmap truncated".into(),
-        ));
-    }
-    let expected_payload = n
-        .checked_mul(dim as usize)
-        .and_then(|v| v.checked_mul(4))
-        .ok_or_else(|| MongrelError::InvalidArgument("embedding payload size overflow".into()))?;
-    if raw.len() - header_end != expected_payload {
+    if !validate_plain_embedding_raw(dim, &raw, n)? {
         return Ok(None);
     }
     Ok(Some(raw))
@@ -2983,5 +3014,66 @@ mod native_tests {
                 "expected ResourceLimitExceeded for native ({enc:?}, {comp:?}), got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn incompressible_large_embedding_page_uses_plain_and_round_trips() {
+        let dim = 256u32;
+        let n = 80usize; // 80 * 256 * 4 = 80 KiB >= 64 KiB probe threshold
+        let mut state: u64 = 0x9E37_79B9_7F4A_7C15;
+        let mut next_f32 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = ((state >> 32) as u32 & 0x007F_FFFF) | 0x3F80_0000;
+            f32::from_bits(bits) - 1.5
+        };
+        let mut values = Vec::with_capacity(n);
+        for i in 0..n {
+            if i == 7 {
+                values.push(Value::Null);
+            } else {
+                values.push(Value::Embedding((0..dim).map(|_| next_f32()).collect()));
+            }
+        }
+        let page = encode_page_with_compression(
+            TypeId::Embedding { dim },
+            &values,
+            Encoding::Zstd,
+            Compress::Zstd(3),
+        )
+        .unwrap();
+        assert_eq!(
+            page[0], ALGO_PLAIN,
+            "high-entropy >=64 KiB embedding page must store ALGO_PLAIN"
+        );
+        assert!(validate_plain_embedding_raw(dim, &page[1..], n).unwrap());
+        for (i, expected) in values.iter().enumerate() {
+            assert_eq!(
+                decode_embedding_from_raw(&page[1..], n, dim, i).as_ref(),
+                Some(expected)
+            );
+        }
+        assert_eq!(
+            decode_page(TypeId::Embedding { dim }, &page, n).unwrap(),
+            values
+        );
+
+        // Compressible embeddings (constant/binary) still compress with Zstd.
+        let compressible: Vec<Value> = (0..n)
+            .map(|_| Value::Embedding(vec![1.0f32; dim as usize]))
+            .collect();
+        let zpage = encode_page_with_compression(
+            TypeId::Embedding { dim },
+            &compressible,
+            Encoding::Zstd,
+            Compress::Zstd(3),
+        )
+        .unwrap();
+        assert_eq!(zpage[0], ALGO_ZSTD_PLAIN);
+        assert_eq!(
+            decode_page(TypeId::Embedding { dim }, &zpage, n).unwrap(),
+            compressible
+        );
     }
 }

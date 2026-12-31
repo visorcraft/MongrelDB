@@ -6363,9 +6363,16 @@ impl Database {
         if let Some(context) = context {
             context.checkpoint()?;
         }
-        // ponytail: full RLS universe scan; replace with policy-column candidate checks if RLS search throughput matters.
+        // Evaluate RLS policies over ONLY the columns referenced by active
+        // Select policies (never materializing unrelated wide columns such as
+        // dense embeddings or document content on RLS cache misses).
         let started = std::time::Instant::now();
-        let rows = table.visible_rows(table_snapshot)?;
+        let policy_cols = security.select_policy_columns(table_name, principal);
+        let rows = table.visible_rows_projected_at_time(
+            table_snapshot,
+            crate::engine::unix_nanos_now(),
+            &policy_cols,
+        )?;
         let rows_evaluated = rows.len() as u64;
         let mut allowed = HashSet::new();
         for chunk in rows.chunks(256) {
@@ -6395,6 +6402,9 @@ impl Database {
             trace.rls_rows_evaluated = trace
                 .rls_rows_evaluated
                 .saturating_add(rows_evaluated as usize);
+            trace.rls_policy_columns_decoded = trace
+                .rls_policy_columns_decoded
+                .saturating_add(policy_cols.len());
             trace.authorization_nanos = trace
                 .authorization_nanos
                 .saturating_add(authorization_started.elapsed().as_nanos() as u64);

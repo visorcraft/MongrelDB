@@ -360,6 +360,8 @@ pub struct OpenProfile {
     pub ann_decode_ns: u64,
     pub sparse_decode_ns: u64,
     pub fm_decode_ns: u64,
+    pub bm25_decode_ns: u64,
+    pub bm25_rebuild_ns: u64,
     pub fm_structural_validation_ns: u64,
     pub fm_inverse_lf_validation_ns: u64,
     pub fm_build_inner_calls: u64,

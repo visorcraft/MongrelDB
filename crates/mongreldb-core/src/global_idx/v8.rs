@@ -6,13 +6,13 @@ use super::section::{
     V8CheckpointCrypto, CODEC_ZSTD, HARD_ZSTD_CAP_BYTES, MAX_SECTION_STORED_BYTES,
     ROLE_FM_MANIFEST, ROLE_FM_SEGMENT_DATA, ROLE_SPARSE_POSTINGS, ROLE_SPARSE_TOKEN_DIR,
     ROLE_WHOLE_INDEX, V8_DIR_ENTRY_LEN, V8_FLAG_BITMAP_CURRENT_ONLY, V8_FLAG_ENCRYPTED,
-    V8_FOOTER_LEN, V8_HEADER_LEN, V8_KNOWN_FLAGS, V8_MAGIC,
+    V8_FLAG_HAS_BM25, V8_FOOTER_LEN, V8_HEADER_LEN, V8_KNOWN_FLAGS, V8_MAGIC,
 };
 use super::{
-    decode_bounded, expected_learned_range_epsilon, expected_minhash_options,
-    record_matches_schema_kind, validate_ann_schema, IndexRecordSize, IndexSnapshot, LoadedIndexes,
-    IDX_FILENAME, IDX_VERSION, K_ANN, K_BITMAP, K_FM, K_HOT, K_LEARNED, K_MINHASH, K_SPARSE,
-    MAX_INDEX_RECORDS,
+    decode_bounded, expected_bm25_options, expected_learned_range_epsilon,
+    expected_minhash_options, record_matches_schema_kind, validate_ann_schema, IndexRecordSize,
+    IndexSnapshot, LoadedIndexes, IDX_FILENAME, IDX_VERSION, K_ANN, K_BITMAP, K_BM25, K_FM, K_HOT,
+    K_LEARNED, K_MINHASH, K_SPARSE, MAX_INDEX_RECORDS,
 };
 use crate::index::fm_index::{FmSegmentMeta, PersistedFmSegment};
 use crate::index::sparse::{
@@ -97,6 +97,10 @@ impl V8Header {
 
     fn is_bitmap_current_only(&self) -> bool {
         (self.flags & V8_FLAG_BITMAP_CURRENT_ONLY) != 0
+    }
+
+    fn has_bm25(&self) -> bool {
+        (self.flags & V8_FLAG_HAS_BM25) != 0
     }
 }
 
@@ -199,14 +203,36 @@ pub(crate) fn write_atomic_root(
     snap: IndexSnapshot<'_>,
     dek: Option<&[u8; 32]>,
 ) -> Result<()> {
-    write_atomic_root_with_flags(
+    write_atomic_root_inner(
         idx_root,
         table_id,
         schema_id,
         epoch_built,
         snap,
+        None,
         dek,
         V8_FLAG_BITMAP_CURRENT_ONLY,
+    )
+}
+
+pub(crate) fn write_atomic_root_with_bm25(
+    idx_root: &crate::durable_file::DurableRoot,
+    table_id: u64,
+    schema_id: u64,
+    epoch_built: u64,
+    snap: IndexSnapshot<'_>,
+    bm25: &HashMap<u16, crate::index::Bm25Index>,
+    dek: Option<&[u8; 32]>,
+) -> Result<()> {
+    write_atomic_root_inner(
+        idx_root,
+        table_id,
+        schema_id,
+        epoch_built,
+        snap,
+        Some(bm25),
+        dek,
+        V8_FLAG_BITMAP_CURRENT_ONLY | V8_FLAG_HAS_BM25,
     )
 }
 
@@ -216,6 +242,29 @@ pub(crate) fn write_atomic_root_with_flags(
     schema_id: u64,
     epoch_built: u64,
     snap: IndexSnapshot<'_>,
+    dek: Option<&[u8; 32]>,
+    extra_flags: u16,
+) -> Result<()> {
+    write_atomic_root_inner(
+        idx_root,
+        table_id,
+        schema_id,
+        epoch_built,
+        snap,
+        None,
+        dek,
+        extra_flags,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn write_atomic_root_inner(
+    idx_root: &crate::durable_file::DurableRoot,
+    table_id: u64,
+    schema_id: u64,
+    epoch_built: u64,
+    snap: IndexSnapshot<'_>,
+    bm25: Option<&HashMap<u16, crate::index::Bm25Index>>,
     dek: Option<&[u8; 32]>,
     extra_flags: u16,
 ) -> Result<()> {
@@ -299,6 +348,18 @@ pub(crate) fn write_atomic_root_with_flags(
         for cid in lr_cols {
             let payload = bincode::serialize(&snap.learned_range[&cid].snapshot())?;
             sw.write_section(K_LEARNED, ROLE_WHOLE_INDEX, cid, 0, &payload, 0)?;
+        }
+
+        // 5b. BM25 indexes (explicit section for every declared BM25 column,
+        //     including empty indexes, so `V8_FLAG_HAS_BM25` attests section completeness).
+        if let Some(bm25_map) = bm25 {
+            let mut bm_cols: Vec<u16> = bm25_map.keys().copied().collect();
+            bm_cols.sort_unstable();
+            for cid in bm_cols {
+                let idx = &bm25_map[&cid];
+                let payload = bincode::serialize(&idx.snapshot())?;
+                sw.write_section(K_BM25, ROLE_WHOLE_INDEX, cid, 0, &payload, 0)?;
+            }
         }
 
         // 6. Sparse indexes (sorted fixed-width token dir + independently verified 32 KiB posting blocks).
@@ -797,6 +858,7 @@ pub(crate) fn read_file(
     let mut sparse = HashMap::new();
     let mut minhash = HashMap::new();
     let mut learned_range = HashMap::new();
+    let mut bm25 = HashMap::new();
 
     // Group lazy sparse and FM sections by column_id before installing.
     let mut sparse_dirs: HashMap<u16, SectionDesc> = HashMap::new();
@@ -838,9 +900,15 @@ pub(crate) fn read_file(
             (K_ANN, ROLE_WHOLE_INDEX) if desc.segment_ordinal == 0 => {
                 let t = profiling.then(std::time::Instant::now);
                 let Ok(raw) = section_file.read_section(&desc) else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_ann_read_failed")
+                    });
                     return Ok(V8ReadOutcome::Rejected);
                 };
                 let Ok(idx) = crate::index::AnnIndex::thaw_bounded(&raw, raw.len() as u64) else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_ann_thaw_failed")
+                    });
                     return Ok(V8ReadOutcome::Rejected);
                 };
                 if let Some(t) = t {
@@ -851,39 +919,97 @@ pub(crate) fn read_file(
                     });
                 }
                 if !validate_ann_schema(&idx, desc.column_id, schema) {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_ann_schema_mismatch")
+                    });
                     return Ok(V8ReadOutcome::Rejected);
                 }
                 ann.insert(desc.column_id, idx);
             }
             (K_MINHASH, ROLE_WHOLE_INDEX) if desc.segment_ordinal == 0 => {
                 let Ok(raw) = section_file.read_section(&desc) else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_minhash_read_failed")
+                    });
                     return Ok(V8ReadOutcome::Rejected);
                 };
                 let Some(snapshot) = decode_bounded::<crate::index::minhash::MinHashSnapshot>(&raw)
                 else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_minhash_decode_failed")
+                    });
                     return Ok(V8ReadOutcome::Rejected);
                 };
                 let expected = expected_minhash_options(desc.column_id, schema);
                 let Ok(idx) =
                     crate::index::MinHashIndex::try_from_snapshot(snapshot, Some(&expected))
                 else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_minhash_validate_failed")
+                    });
                     return Ok(V8ReadOutcome::Rejected);
                 };
                 minhash.insert(desc.column_id, idx);
             }
             (K_LEARNED, ROLE_WHOLE_INDEX) if desc.segment_ordinal == 0 => {
                 let Ok(raw) = section_file.read_section(&desc) else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_learned_read_failed")
+                    });
                     return Ok(V8ReadOutcome::Rejected);
                 };
                 let Some(snap) = decode_bounded::<ColumnLearnedRangeSnapshot>(&raw) else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_learned_decode_failed")
+                    });
                     return Ok(V8ReadOutcome::Rejected);
                 };
                 let expected_eps = expected_learned_range_epsilon(desc.column_id, schema);
                 let Ok(idx) = ColumnLearnedRange::try_from_snapshot(snap, Some(expected_eps))
                 else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_learned_validate_failed")
+                    });
                     return Ok(V8ReadOutcome::Rejected);
                 };
                 learned_range.insert(desc.column_id, idx);
+            }
+            (K_BM25, ROLE_WHOLE_INDEX) if desc.segment_ordinal == 0 => {
+                if !header.has_bm25() {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_bm25_unexpected_section")
+                    });
+                    return Ok(V8ReadOutcome::Rejected);
+                }
+                let t = profiling.then(std::time::Instant::now);
+                let Ok(raw) = section_file.read_section(&desc) else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_bm25_read_failed")
+                    });
+                    return Ok(V8ReadOutcome::Rejected);
+                };
+                let Some(snap) = decode_bounded::<crate::index::bm25::Bm25Snapshot>(&raw) else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_bm25_decode_failed")
+                    });
+                    return Ok(V8ReadOutcome::Rejected);
+                };
+                let expected = expected_bm25_options(desc.column_id, schema);
+                let Ok(idx) = crate::index::Bm25Index::try_from_snapshot(snap, Some(&expected))
+                else {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.checkpoint_rejection_reason = Some("v8_bm25_validate_failed")
+                    });
+                    return Ok(V8ReadOutcome::Rejected);
+                };
+                if let Some(t) = t {
+                    crate::trace::OpenProfile::record(|p| {
+                        p.bm25_decode_ns = p
+                            .bm25_decode_ns
+                            .saturating_add(t.elapsed().as_nanos() as u64);
+                    });
+                }
+                bm25.insert(desc.column_id, idx);
             }
             (K_SPARSE, ROLE_SPARSE_TOKEN_DIR) if desc.segment_ordinal == 0 => {
                 sparse_dirs.insert(desc.column_id, desc);
@@ -1010,9 +1136,23 @@ pub(crate) fn read_file(
         }
     }
 
+    // When `V8_FLAG_HAS_BM25` is advertised, every schema-declared BM25 index
+    // must be explicitly present (even if empty); reject incomplete checkpoints.
+    if header.has_bm25() {
+        for idx in &schema.indexes {
+            if idx.kind == crate::schema::IndexKind::Bm25 && !bm25.contains_key(&idx.column_id) {
+                crate::trace::OpenProfile::record(|p| {
+                    p.checkpoint_rejection_reason = Some("v8_bm25_missing_declared_section")
+                });
+                return Ok(V8ReadOutcome::Rejected);
+            }
+        }
+    }
+
     Ok(V8ReadOutcome::Loaded(Box::new(LoadedIndexes {
         format_version: IDX_VERSION,
         bitmap_current_only: header.is_bitmap_current_only(),
+        bm25_loaded: header.has_bm25(),
         epoch_built: header.epoch_built,
         hot,
         bitmap,
@@ -1021,6 +1161,7 @@ pub(crate) fn read_file(
         sparse,
         minhash,
         learned_range,
+        bm25,
     })))
 }
 

@@ -1524,6 +1524,9 @@ impl DenseHnsw {
         let Some(entry) = self.entry else {
             return Ok(Vec::new());
         };
+        if k == 0 {
+            return Ok(Vec::new());
+        }
         let query_norm = l2_norm(query);
         let ef = ef.max(k);
         if ef >= self.vectors.len() {
@@ -1540,13 +1543,17 @@ impl DenseHnsw {
                     node,
                 ));
             }
-            results.sort_by(|(da, na), (db, nb)| {
+            let cmp = |(da, na): &(f32, usize), (db, nb): &(f32, usize)| {
                 da.total_cmp(db)
                     .then_with(|| self.row_ids[*na].cmp(&self.row_ids[*nb]))
-            });
+            };
+            if k < results.len() {
+                results.select_nth_unstable_by(k, cmp);
+                results.truncate(k);
+            }
+            results.sort_by(cmp);
             return Ok(results
                 .into_iter()
-                .take(k)
                 .map(|(distance, node)| (self.row_ids[node], distance))
                 .collect());
         }
@@ -1620,12 +1627,16 @@ impl DenseHnsw {
                 ),
             ));
         }
-        scored.sort_by(|(left_id, left_d), (right_id, right_d)| {
+        let cmp = |(left_id, left_d): &(RowId, f32), (right_id, right_d): &(RowId, f32)| {
             left_d
                 .total_cmp(right_d)
                 .then_with(|| left_id.cmp(right_id))
-        });
-        scored.truncate(k);
+        };
+        if k < scored.len() {
+            scored.select_nth_unstable_by(k, cmp);
+            scored.truncate(k);
+        }
+        scored.sort_by(cmp);
         Ok(scored)
     }
 

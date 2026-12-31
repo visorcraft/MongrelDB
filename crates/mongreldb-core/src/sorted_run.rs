@@ -82,6 +82,60 @@ fn validate_page_size_for_write(
 /// the requested `run_id`, header `content_hash`, size, modification time, and
 /// (on Unix) `(dev, ino, ctime)`. Any file swap or modification forces full
 /// SHA-256 reverification.
+/// Filesystem identity attributes checked before reusing a cached `RunReader`
+/// so any external file replacement or in-place modification immediately
+/// invalidates the cached handle and forces full re-verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStatIdentity {
+    pub(crate) len: u64,
+    pub(crate) modified_secs: i64,
+    pub(crate) modified_nanos: u32,
+    #[cfg(unix)]
+    pub(crate) dev: u64,
+    #[cfg(unix)]
+    pub(crate) ino: u64,
+    #[cfg(unix)]
+    pub(crate) ctime_secs: i64,
+    #[cfg(unix)]
+    pub(crate) ctime_nanos: i64,
+}
+
+impl FileStatIdentity {
+    pub(crate) fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        let (modified_secs, modified_nanos) = match meta.modified() {
+            Ok(ts) => match ts.duration_since(std::time::UNIX_EPOCH) {
+                Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
+                Err(e) => {
+                    let d = e.duration();
+                    (-(d.as_secs() as i64), d.subsec_nanos())
+                }
+            },
+            Err(_) => (0, 0),
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                len: meta.len(),
+                modified_secs,
+                modified_nanos,
+                dev: meta.dev(),
+                ino: meta.ino(),
+                ctime_secs: meta.ctime(),
+                ctime_nanos: meta.ctime_nsec(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified_secs,
+                modified_nanos,
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct VerifiedRunIdentity {
     pub(crate) run_id: u128,
@@ -100,6 +154,25 @@ pub(crate) struct VerifiedRunIdentity {
 }
 
 impl VerifiedRunIdentity {
+    pub(crate) fn matches_stat(&self, stat: &FileStatIdentity) -> bool {
+        #[cfg(unix)]
+        {
+            self.len == stat.len
+                && self.modified_secs == stat.modified_secs
+                && self.modified_nanos == stat.modified_nanos
+                && self.dev == stat.dev
+                && self.ino == stat.ino
+                && self.ctime_secs == stat.ctime_secs
+                && self.ctime_nanos == stat.ctime_nanos
+        }
+        #[cfg(not(unix))]
+        {
+            self.len == stat.len
+                && self.modified_secs == stat.modified_secs
+                && self.modified_nanos == stat.modified_nanos
+        }
+    }
+
     pub(crate) fn from_file(header: &RunHeader, file: &File) -> Result<Self> {
         let meta = file.metadata()?;
         let (modified_secs, modified_nanos) = match meta.modified() {
@@ -1879,13 +1952,23 @@ impl<'a> RunWriter<'a> {
             });
         }
 
+        let auto_clean = !self.uniform_epoch
+            && !rows.is_empty()
+            && rows
+                .iter()
+                .all(|r| !r.deleted && r.committed_epoch.0 <= self.epoch_created.0)
+            && rows.windows(2).all(|w| w[0].row_id.0 < w[1].row_id.0);
         let spec = RunSpec {
             run_id: self.run_id,
             schema_id: self.schema.schema_id,
             epoch_created: self.epoch_created.0,
             level: self.level,
             flags: {
-                let mut f = if self.clean { RUN_FLAG_CLEAN } else { 0 };
+                let mut f = if (self.clean || auto_clean) && !self.uniform_epoch {
+                    RUN_FLAG_CLEAN
+                } else {
+                    0
+                };
                 if self.uniform_epoch {
                     f |= RUN_FLAG_UNIFORM_EPOCH;
                 }
@@ -2210,15 +2293,15 @@ fn row_id_bounds(rows: &[Row]) -> (u64, u64) {
 /// lookups via page-pruned `SYS_ROW_ID` bounds, and materializes visible rows
 /// for scans.
 pub struct RunReader {
-    file: File,
-    mmap: Option<memmap2::Mmap>,
+    file: Arc<parking_lot::Mutex<File>>,
+    mmap: Option<Arc<memmap2::Mmap>>,
     header: RunHeader,
-    dir: Vec<ColumnPageHeader>,
+    dir: Arc<Vec<ColumnPageHeader>>,
     schema: Schema,
     /// Owning table id — namespaces the shared page cache across tables.
     table_id: u64,
     /// Per-run page cipher, built from the unwrapped DEK (None when plaintext).
-    cipher: Option<Box<dyn Cipher>>,
+    cipher: Option<Arc<dyn Cipher>>,
     /// Per-run nonce prefix (overlaid per page with column_id + page_seq).
     nonce_prefix: [u8; 12],
     col_cache: HashMap<u16, Vec<Value>>,
@@ -2504,7 +2587,29 @@ impl RunReader {
     /// verified run reader so subsequent opens in the same process can skip
     /// re-hashing only when the exact underlying file is unchanged.
     pub(crate) fn verified_identity(&self) -> Result<VerifiedRunIdentity> {
-        VerifiedRunIdentity::from_file(&self.header, &self.file)
+        let file = self.file.lock();
+        VerifiedRunIdentity::from_file(&self.header, &file)
+    }
+
+    /// Cheaply clone an open reader sharing its immutable file handle, mmap,
+    /// column directory, cipher, and caches without reopening or remapping the
+    /// underlying `.sr` file, binding the caller's current table `schema`.
+    pub(crate) fn clone_light(&self, schema: Schema) -> Self {
+        Self {
+            file: Arc::clone(&self.file),
+            mmap: self.mmap.as_ref().map(Arc::clone),
+            header: self.header.clone(),
+            dir: Arc::clone(&self.dir),
+            schema,
+            table_id: self.table_id,
+            cipher: self.cipher.as_ref().map(Arc::clone),
+            nonce_prefix: self.nonce_prefix,
+            col_cache: HashMap::new(),
+            embedding_pages: self.embedding_pages.as_ref().map(Arc::clone),
+            page_cache: self.page_cache.as_ref().map(Arc::clone),
+            decoded_cache: self.decoded_cache.as_ref().map(Arc::clone),
+            epoch_override: self.epoch_override,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2642,16 +2747,18 @@ impl RunReader {
         // (Per-column `MADV_WILLNEED` read-ahead is issued from
         // `column_native_shared` — see Phase 15.2 — so a global advice policy is
         // not set here; that would degrade concurrent point lookups.)
-        let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }.ok();
+        let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }
+            .ok()
+            .map(Arc::new);
         let _ = path;
         Ok(Self {
-            file,
+            file: Arc::new(parking_lot::Mutex::new(file)),
             mmap,
             header,
-            dir,
+            dir: Arc::new(dir),
             schema,
             table_id,
-            cipher,
+            cipher: cipher.map(Arc::<dyn Cipher>::from),
             nonce_prefix,
             col_cache: HashMap::new(),
             embedding_pages: None,
@@ -2802,7 +2909,7 @@ impl RunReader {
 
         // 2. Validate column directory metadata up front before decoding pages.
         let dir_snapshot = self.dir.clone();
-        for column in &dir_snapshot {
+        for column in dir_snapshot.iter() {
             if !columns.insert(column.column_id) {
                 return Err(MongrelError::InvalidArgument(format!(
                     "sorted run contains duplicate column {}",
@@ -2965,7 +3072,7 @@ impl RunReader {
         //    semantic validation for every remaining column (zero duplicate
         //    page decodes, zero per-row schema cloning, zero Value cloning).
         let schema = self.schema.clone();
-        for column in &dir_snapshot {
+        for column in dir_snapshot.iter() {
             if matches!(column.column_id, SYS_ROW_ID | SYS_DELETED | SYS_EPOCH) {
                 continue;
             }
@@ -3389,9 +3496,10 @@ impl RunReader {
                 })?
                 .to_vec(),
             None => {
-                self.file.seek(SeekFrom::Start(offset))?;
+                let mut file = self.file.lock();
+                file.seek(SeekFrom::Start(offset))?;
                 let mut buf = vec![0u8; compressed_len as usize];
-                self.file.read_exact(&mut buf)?;
+                file.read_exact(&mut buf)?;
                 buf
             }
         };
@@ -3682,7 +3790,7 @@ impl RunReader {
     /// `commit_ts` in the return so metadata-preserving callers (e.g. the
     /// columnar visibility gather) can compare candidates by full version
     /// stamp without re-decoding SYS_COMMIT_TS.
-    fn find_version_page_at(
+    pub(crate) fn find_version_page_at(
         &mut self,
         row_id: RowId,
         snapshot: Snapshot,
@@ -3693,17 +3801,20 @@ impl RunReader {
         }
         let target = row_id.0 as i64;
         let ch = self.find_header(SYS_ROW_ID)?;
-        let mut page_start = 0u64;
-        let candidate_pages: Vec<(usize, u64)> = ch // (page_seq, row offset of page start)
-            .page_stats
-            .iter()
-            .enumerate()
-            .filter_map(|(seq, s)| {
-                let start = page_start;
-                page_start += s.row_count as u64;
-                (s.first_row_id <= row_id.0 && row_id.0 <= s.last_row_id).then_some((seq, start))
-            })
-            .collect();
+        // `page_stats` are ordered by ascending `(RowId, Epoch)` so `last_row_id`
+        // is monotonically non-decreasing across pages. Binary-search the first
+        // page whose `last_row_id >= row_id` and collect every overlapping page
+        // (multiple versions of one RowId can span adjacent page boundaries).
+        let first_seq = ch.page_stats.partition_point(|s| s.last_row_id < row_id.0);
+        let mut candidate_pages: Vec<usize> = Vec::new();
+        for (seq, s) in ch.page_stats.iter().enumerate().skip(first_seq) {
+            if s.first_row_id > row_id.0 {
+                break;
+            }
+            if s.first_row_id <= row_id.0 && row_id.0 <= s.last_row_id {
+                candidate_pages.push(seq);
+            }
+        }
         if candidate_pages.is_empty() {
             return Ok(None);
         }
@@ -3715,7 +3826,7 @@ impl RunReader {
         // resolved to the later physical write (`epoch::version_supersedes`)
         // because the page holds versions in write order.
         let mut best: Option<(u64, Option<HlcTimestamp>, usize, usize)> = None; // (epoch, commit_ts, page_seq, local index)
-        for (seq, _page_row_start) in candidate_pages {
+        for seq in candidate_pages {
             let page_rows = self.find_header(SYS_ROW_ID)?.page_stats[seq].row_count as usize;
             let row_id_col =
                 self.decode_page_native_cached(ty.clone(), SYS_ROW_ID, seq, page_rows)?;
@@ -3826,7 +3937,13 @@ impl RunReader {
             let ty = slf.resolve_type(cid);
             if !matches!(
                 ty,
-                TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
+                TypeId::Bool
+                    | TypeId::Int64
+                    | TypeId::TimestampNanos
+                    | TypeId::Date64
+                    | TypeId::Time64
+                    | TypeId::Float64
+                    | TypeId::Bytes
             ) {
                 return slf.decode_non_native_in_page(ty, cid, seq, page_rows, local_index);
             }
@@ -3862,7 +3979,13 @@ impl RunReader {
             let ty = slf.resolve_type(cid);
             if !matches!(
                 ty,
-                TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
+                TypeId::Bool
+                    | TypeId::Int64
+                    | TypeId::TimestampNanos
+                    | TypeId::Date64
+                    | TypeId::Time64
+                    | TypeId::Float64
+                    | TypeId::Bytes
             ) {
                 return slf.decode_non_native_in_page(ty, cid, seq, page_rows, local_index);
             }
@@ -4001,7 +4124,13 @@ impl RunReader {
         let ty = self.resolve_type(column_id);
         if matches!(
             ty,
-            TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
+            TypeId::Bool
+                | TypeId::Int64
+                | TypeId::TimestampNanos
+                | TypeId::Date64
+                | TypeId::Time64
+                | TypeId::Float64
+                | TypeId::Bytes
         ) {
             let native = self.decode_page_native_cached(ty, column_id, page_seq, page_rows)?;
             let mut out = Vec::with_capacity(local_indices.len());
@@ -4011,6 +4140,39 @@ impl RunReader {
             return Ok(out);
         }
         if let TypeId::Embedding { dim } = ty {
+            // Zero-copy direct mmap path for unencrypted ALGO_PLAIN embedding
+            // pages: reads only the requested row vectors directly from the
+            // mapped file without copying, decompressing, or polluting caches.
+            if let Some(mmap) = &self.mmap {
+                let ch = self.find_header(column_id)?;
+                if ch.flags & ColumnPageHeader::PAGE_ENCRYPTED == 0 {
+                    if let Some(stat) = ch.page_stats.get(page_seq) {
+                        if let Some(end_u64) = stat.offset.checked_add(stat.compressed_len as u64) {
+                            if let (Ok(start), Ok(end)) =
+                                (usize::try_from(stat.offset), usize::try_from(end_u64))
+                            {
+                                if let Some(page_slice) = mmap.get(start..end) {
+                                    if page_slice.first().copied() == Some(columnar::ALGO_PLAIN) {
+                                        let raw = &page_slice[1..];
+                                        if columnar::validate_plain_embedding_raw(
+                                            dim, raw, page_rows,
+                                        )? {
+                                            return Ok(local_indices
+                                                .iter()
+                                                .map(|&idx| {
+                                                    columnar::decode_embedding_from_raw(
+                                                        raw, page_rows, dim, idx,
+                                                    )
+                                                })
+                                                .collect());
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
             let key = page_cache_key(self.table_id, self.header.run_id, column_id, page_seq);
             let cached = self
                 .embedding_pages
@@ -4101,7 +4263,13 @@ impl RunReader {
             let ty = slf.resolve_type(column_id);
             if !matches!(
                 ty,
-                TypeId::Bool | TypeId::Int64 | TypeId::Float64 | TypeId::Bytes
+                TypeId::Bool
+                    | TypeId::Int64
+                    | TypeId::TimestampNanos
+                    | TypeId::Date64
+                    | TypeId::Time64
+                    | TypeId::Float64
+                    | TypeId::Bytes
             ) {
                 // Not a 1:1 NativeColumn scalar (e.g. Embedding, Decimal128,
                 // Uuid, Json, Enum) — decode only page `seq` (and only row
@@ -4830,12 +4998,11 @@ impl RunReader {
                     _ => true, // all-null / no stats → nulls never match
                 };
             if !skip {
-                let val_page = self.read_page(column_id, seq)?;
-                let vals = columnar::decode_page_native(TypeId::Int64, &val_page, nrows)?;
-                if let columnar::NativeColumn::Int64 { data: v, validity } = vals {
+                let vals = self.decode_page_native_cached(TypeId::Int64, column_id, seq, nrows)?;
+                if let columnar::NativeColumn::Int64 { data: v, validity } = vals.as_ref() {
                     while vis < positions.len() && positions[vis] < page_end {
                         let local = positions[vis] - page_start;
-                        if columnar::validity_bit(&validity, local)
+                        if columnar::validity_bit(validity, local)
                             && v[local] >= lo
                             && v[local] <= hi
                         {
@@ -4922,12 +5089,12 @@ impl RunReader {
                     _ => true,
                 };
             if !skip {
-                let val_page = self.read_page(column_id, seq)?;
-                let vals = columnar::decode_page_native(TypeId::Float64, &val_page, nrows)?;
-                if let columnar::NativeColumn::Float64 { data: v, validity } = vals {
+                let vals =
+                    self.decode_page_native_cached(TypeId::Float64, column_id, seq, nrows)?;
+                if let columnar::NativeColumn::Float64 { data: v, validity } = vals.as_ref() {
                     while vis < positions.len() && positions[vis] < page_end {
                         let local = positions[vis] - page_start;
-                        if columnar::validity_bit(&validity, local) && !v[local].is_nan() {
+                        if columnar::validity_bit(validity, local) && !v[local].is_nan() {
                             let val = v[local];
                             let ok_lo = if lo_inclusive { val >= lo } else { val > lo };
                             let ok_hi = if hi_inclusive { val <= hi } else { val < hi };
@@ -5405,11 +5572,193 @@ impl RunReader {
             return Ok(Vec::new());
         }
         use std::collections::HashMap;
-        let rid_col = self.column_native_shared(SYS_ROW_ID)?;
-        let epoch_col = self.column_native_shared(SYS_EPOCH)?;
-        let del_col = self.column_native_shared(SYS_DELETED)?;
+        // Sparse batch path: when fetching a small fraction of rows from a
+        // multi-page run, decode only the touched pages via the decoded-page
+        // cache rather than decompressing and concatenating every page of the
+        // entire run (avoids O(total_rows) decompression and cache thrashing on
+        // point/small-batch lookups over large Bytes columns).
+        let sys_page_rows: Vec<usize> = self
+            .find_header(SYS_ROW_ID)?
+            .page_stats
+            .iter()
+            .map(|s| s.row_count as usize)
+            .collect();
+        if !sys_page_rows.is_empty() && indices.len().saturating_mul(4) < self.row_count() {
+            let mut page_starts = Vec::with_capacity(sys_page_rows.len());
+            let mut offset = 0usize;
+            for &pr in &sys_page_rows {
+                page_starts.push(offset);
+                offset += pr;
+            }
+            let target_cols: Vec<(u16, TypeId)> = self
+                .schema
+                .columns
+                .iter()
+                .filter(|c| selected_columns.is_none_or(|cols| cols.contains(&c.id)))
+                .map(|c| (c.id, c.ty.clone()))
+                .collect();
+            let present: Vec<(u16, TypeId)> = target_cols
+                .iter()
+                .filter(|(id, _)| self.dir.iter().any(|h| h.column_id == *id))
+                .cloned()
+                .collect();
+            let has_commit_ts = self.has_column(SYS_COMMIT_TS);
+            let mut sys_page_cache: HashMap<(u16, usize), Arc<columnar::NativeColumn>> =
+                HashMap::new();
+            let mut resolve_page_col = |slf: &mut Self,
+                                        cid: u16,
+                                        ty: TypeId,
+                                        seq: usize|
+             -> Result<Arc<columnar::NativeColumn>> {
+                if let Some(hit) = sys_page_cache.get(&(cid, seq)) {
+                    return Ok(Arc::clone(hit));
+                }
+                let pr = slf
+                    .find_header(cid)?
+                    .page_stats
+                    .get(seq)
+                    .map(|s| s.row_count as usize)
+                    .unwrap_or(0);
+                let decoded = slf.decode_page_native_cached(ty, cid, seq, pr)?;
+                sys_page_cache.insert((cid, seq), Arc::clone(&decoded));
+                Ok(decoded)
+            };
+            let mut rows = Vec::with_capacity(indices.len());
+            let mut positions: Vec<(usize, usize)> = Vec::with_capacity(indices.len());
+            for &idx in indices {
+                let seq = page_starts.partition_point(|&s| s <= idx).saturating_sub(1);
+                let local = idx - page_starts[seq];
+                positions.push((seq, local));
+                let rid_col = resolve_page_col(self, SYS_ROW_ID, TypeId::Int64, seq)?;
+                let del_col = resolve_page_col(self, SYS_DELETED, TypeId::Bool, seq)?;
+                let row_id = RowId(match rid_col.as_ref() {
+                    columnar::NativeColumn::Int64 { data, .. } => {
+                        data.get(local).copied().unwrap_or(0) as u64
+                    }
+                    _ => 0,
+                });
+                let epoch = if let Some(ov) = self.epoch_override {
+                    ov
+                } else {
+                    let epoch_col = resolve_page_col(self, SYS_EPOCH, TypeId::Int64, seq)?;
+                    Epoch(match epoch_col.as_ref() {
+                        columnar::NativeColumn::Int64 { data, .. } => {
+                            data.get(local).copied().unwrap_or(0) as u64
+                        }
+                        _ => 0,
+                    })
+                };
+                let deleted = match del_col.as_ref() {
+                    columnar::NativeColumn::Bool { data, .. } => {
+                        data.get(local).copied().map(|b| b != 0).unwrap_or(false)
+                    }
+                    _ => false,
+                };
+                let commit_ts = if has_commit_ts {
+                    let ts_col = resolve_page_col(self, SYS_COMMIT_TS, TypeId::Bytes, seq)?;
+                    decode_commit_ts_value(ts_col.value_at(local).as_ref())
+                } else {
+                    None
+                };
+                let mut columns = HashMap::with_capacity(target_cols.len());
+                for (cid, _) in &target_cols {
+                    columns.insert(*cid, Value::Null);
+                }
+                rows.push(Row {
+                    row_id,
+                    committed_epoch: epoch,
+                    columns,
+                    deleted,
+                    commit_ts,
+                });
+            }
+            for (cid, ty) in present {
+                let col_page_rows: Vec<usize> = self
+                    .find_header(cid)?
+                    .page_stats
+                    .iter()
+                    .map(|s| s.row_count as usize)
+                    .collect();
+                let same_bounds = col_page_rows == sys_page_rows;
+                let col_page_starts: Vec<usize> = if same_bounds {
+                    Vec::new()
+                } else {
+                    let mut starts = Vec::with_capacity(col_page_rows.len());
+                    let mut off = 0usize;
+                    for &pr in &col_page_rows {
+                        starts.push(off);
+                        off += pr;
+                    }
+                    starts
+                };
+                let is_native = matches!(
+                    ty,
+                    TypeId::Bool
+                        | TypeId::Int64
+                        | TypeId::TimestampNanos
+                        | TypeId::Date64
+                        | TypeId::Time64
+                        | TypeId::Float64
+                        | TypeId::Bytes
+                );
+                let mut native_pages: HashMap<usize, Arc<columnar::NativeColumn>> = HashMap::new();
+                let mut decoded_pages: HashMap<usize, Vec<Value>> = HashMap::new();
+                for (pos, &idx) in indices.iter().enumerate() {
+                    let (seq, local) = if same_bounds {
+                        positions[pos]
+                    } else {
+                        let s = col_page_starts
+                            .partition_point(|&st| st <= idx)
+                            .saturating_sub(1);
+                        (s, idx - col_page_starts[s])
+                    };
+                    let Some(&pr) = col_page_rows.get(seq) else {
+                        continue;
+                    };
+                    let val = if is_native {
+                        let page = match native_pages.entry(seq) {
+                            std::collections::hash_map::Entry::Occupied(e) => Arc::clone(e.get()),
+                            std::collections::hash_map::Entry::Vacant(e) => {
+                                let p = self.decode_page_native_cached(ty.clone(), cid, seq, pr)?;
+                                e.insert(Arc::clone(&p));
+                                p
+                            }
+                        };
+                        page.value_at(local).unwrap_or(Value::Null)
+                    } else if let TypeId::Embedding { .. } = ty {
+                        self.decode_non_native_in_page(ty.clone(), cid, seq, pr, local)?
+                            .unwrap_or(Value::Null)
+                    } else {
+                        if let std::collections::hash_map::Entry::Vacant(e) =
+                            decoded_pages.entry(seq)
+                        {
+                            let page = self.read_page(cid, seq)?;
+                            let vals = columnar::decode_page(ty.clone(), &page, pr)?;
+                            e.insert(vals);
+                        }
+                        decoded_pages
+                            .get(&seq)
+                            .and_then(|vals| vals.get(local))
+                            .cloned()
+                            .unwrap_or(Value::Null)
+                    };
+                    rows[pos].columns.insert(cid, val);
+                }
+            }
+            return Ok(rows);
+        }
+        let load_sys = |this: &mut Self, col_id: u16| -> Result<columnar::NativeColumn> {
+            if this.mmap.is_some() {
+                this.column_native_shared(col_id)
+            } else {
+                this.column_native(col_id)
+            }
+        };
+        let rid_col = load_sys(self, SYS_ROW_ID)?;
+        let epoch_col = load_sys(self, SYS_EPOCH)?;
+        let del_col = load_sys(self, SYS_DELETED)?;
         let commit_ts_col = if self.has_column(SYS_COMMIT_TS) {
-            Some(self.column_native_shared(SYS_COMMIT_TS)?)
+            Some(load_sys(self, SYS_COMMIT_TS)?)
         } else {
             None
         };
@@ -6325,5 +6674,176 @@ mod tests {
             matches!(corrupt_err, MongrelError::ChecksumMismatch { .. }),
             "expected ChecksumMismatch on swapped run file, got {corrupt_err:?}"
         );
+    }
+
+    #[test]
+    fn run_writer_auto_stamps_clean_flag_only_when_strictly_live_and_unique() {
+        let dir = tempdir().unwrap();
+        let sc = schema();
+
+        // 1. Strictly ascending unique live rows at epoch <= epoch_created -> RUN_FLAG_CLEAN.
+        let clean_path = dir.path().join("clean.sr");
+        let clean_rows = vec![
+            Row::new(RowId(1), Epoch(1)).with_column(1, Value::Int64(10)),
+            Row::new(RowId(2), Epoch(2)).with_column(1, Value::Int64(20)),
+        ];
+        RunWriter::new(&sc, 10, Epoch(2), 0)
+            .write(&clean_path, &clean_rows)
+            .unwrap();
+        let r_clean = RunReader::open(&clean_path, sc.clone(), None).unwrap();
+        assert!(r_clean.is_clean(), "unique live rows must auto-stamp CLEAN");
+
+        // 2. Any tombstone disables RUN_FLAG_CLEAN.
+        let tomb_path = dir.path().join("tomb.sr");
+        let mut tomb = Row::new(RowId(2), Epoch(2)).with_column(1, Value::Int64(20));
+        tomb.deleted = true;
+        RunWriter::new(&sc, 11, Epoch(2), 0)
+            .write(&tomb_path, &[clean_rows[0].clone(), tomb])
+            .unwrap();
+        let r_tomb = RunReader::open(&tomb_path, sc.clone(), None).unwrap();
+        assert!(!r_tomb.is_clean(), "run with tombstone must not be CLEAN");
+
+        // 3. Duplicate RowId (multi-version) disables RUN_FLAG_CLEAN.
+        let dup_path = dir.path().join("dup.sr");
+        let dup_rows = vec![
+            Row::new(RowId(1), Epoch(1)).with_column(1, Value::Int64(10)),
+            Row::new(RowId(1), Epoch(2)).with_column(1, Value::Int64(11)),
+        ];
+        RunWriter::new(&sc, 12, Epoch(2), 0)
+            .write(&dup_path, &dup_rows)
+            .unwrap();
+        let r_dup = RunReader::open(&dup_path, sc, None).unwrap();
+        assert!(
+            !r_dup.is_clean(),
+            "run with duplicate RowIds must not be CLEAN"
+        );
+    }
+
+    #[test]
+    fn sparse_materialize_and_zero_copy_plain_embedding_gather_match_dense() {
+        let dir = tempdir().unwrap();
+        let dim = 256u32;
+        let sc = Schema {
+            schema_id: 77,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "ts".into(),
+                    ty: TypeId::TimestampNanos,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 3,
+                    name: "body".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 4,
+                    name: "vec".into(),
+                    ty: TypeId::Embedding { dim },
+                    flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![],
+            colocation: vec![],
+            constraints: Default::default(),
+            clustered: false,
+        };
+        let n = 80usize;
+        let mut state: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next_f32 = || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let bits = ((state >> 32) as u32 & 0x007F_FFFF) | 0x3F80_0000;
+            f32::from_bits(bits) - 1.5
+        };
+        let mut rows = Vec::with_capacity(n);
+        for i in 0..n {
+            let emb = if i % 19 == 0 {
+                Value::Null
+            } else {
+                Value::Embedding((0..dim).map(|_| next_f32()).collect())
+            };
+            rows.push(
+                Row::new(RowId((i + 1) as u64), Epoch(1))
+                    .with_column(1, Value::Int64(i as i64))
+                    .with_column(2, Value::Int64(1_700_000_000_000_000_000 + i as i64))
+                    .with_column(3, Value::Bytes(format!("row-{i}-payload").into_bytes()))
+                    .with_column(4, emb),
+            );
+        }
+        let path = dir.path().join("emb_sparse.sr");
+        RunWriter::new(&sc, 77, Epoch(1), 0)
+            .write(&path, &rows)
+            .unwrap();
+        let mut reader = RunReader::open(&path, sc.clone(), None).unwrap();
+        assert!(reader.is_clean());
+        let sample = vec![0usize, 5, 19, 42, 79];
+        // Direct zero-copy mmap embedding gather + TimestampNanos native cached gather.
+        let emb_vals = reader.gather_page_positions(4, 0, &sample).unwrap();
+        let ts_vals = reader.gather_page_positions(2, 0, &sample).unwrap();
+        for (k, &idx) in sample.iter().enumerate() {
+            assert_eq!(emb_vals[k].as_ref(), rows[idx].columns.get(&4));
+            assert_eq!(ts_vals[k].as_ref(), rows[idx].columns.get(&2));
+        }
+        // Sparse materialize_batch_columns matches ground truth on projection subset AND full schema.
+        let sparse_proj = reader
+            .materialize_batch_columns(&sample, Some(&[1, 2, 3]))
+            .unwrap();
+        let sparse_full = reader.materialize_batch_columns(&sample, None).unwrap();
+        for (k, &idx) in sample.iter().enumerate() {
+            assert_eq!(sparse_proj[k].row_id, rows[idx].row_id);
+            assert_eq!(sparse_proj[k].columns.get(&1), rows[idx].columns.get(&1));
+            assert_eq!(sparse_proj[k].columns.get(&2), rows[idx].columns.get(&2));
+            assert_eq!(sparse_proj[k].columns.get(&3), rows[idx].columns.get(&3));
+            assert!(!sparse_proj[k].columns.contains_key(&4));
+            assert_eq!(sparse_full[k].columns.get(&4), rows[idx].columns.get(&4));
+        }
+
+        // Uniform-epoch override (spilled transaction run) MUST produce identical
+        // `committed_epoch` in BOTH sparse and dense materialize_batch_columns.
+        let mut uniform_rows = Vec::with_capacity(n);
+        for i in 0..n {
+            uniform_rows.push(
+                Row::new(RowId((i + 1) as u64), Epoch(0))
+                    .with_column(1, Value::Int64(i as i64))
+                    .with_column(2, Value::Int64(1_700_000_000_000_000_000 + i as i64))
+                    .with_column(3, Value::Bytes(format!("u-{i}").into_bytes())),
+            );
+        }
+        let u_path = dir.path().join("uniform_epoch.sr");
+        let mut uw = RunWriter::new(&sc, 78, Epoch(0), 0);
+        uw.uniform_epoch = true;
+        uw.write(&u_path, &uniform_rows).unwrap();
+        let mut u_reader = RunReader::open(&u_path, sc, None).unwrap();
+        u_reader.epoch_override = Some(Epoch(42));
+        let all_idx: Vec<usize> = (0..n).collect();
+        let dense_u = u_reader
+            .materialize_batch_columns(&all_idx, Some(&[1, 3]))
+            .unwrap();
+        let sparse_u = u_reader
+            .materialize_batch_columns(&sample, Some(&[1, 3]))
+            .unwrap();
+        for (k, &idx) in sample.iter().enumerate() {
+            assert_eq!(dense_u[idx].committed_epoch, Epoch(42));
+            assert_eq!(sparse_u[k].committed_epoch, Epoch(42));
+            assert_eq!(sparse_u[k].columns.get(&1), dense_u[idx].columns.get(&1));
+        }
     }
 }

@@ -37,6 +37,57 @@ impl Default for Bm25Options {
     }
 }
 
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+struct PersistedBm25Doc {
+    serial: usize,
+    row_id: u64,
+    epoch: u64,
+    commit_ts: Option<HlcTimestamp>,
+    len: u32,
+}
+
+impl From<Document> for PersistedBm25Doc {
+    fn from(doc: Document) -> Self {
+        Self {
+            serial: doc.serial,
+            row_id: doc.row_id.0,
+            epoch: doc.stamp.epoch.0,
+            commit_ts: doc.stamp.commit_ts,
+            len: doc.len,
+        }
+    }
+}
+
+impl From<PersistedBm25Doc> for Document {
+    fn from(doc: PersistedBm25Doc) -> Self {
+        Self {
+            serial: doc.serial,
+            row_id: RowId(doc.row_id),
+            stamp: VersionStamp {
+                epoch: Epoch(doc.epoch),
+                commit_ts: doc.commit_ts,
+            },
+            len: doc.len,
+        }
+    }
+}
+
+type PersistedBm25Posting = (String, i64, Vec<(u32, u32)>);
+
+/// Serializable checkpoint snapshot of a [`Bm25Index`] preserving exact corpus
+/// totals, posting lists, and versioned history across restarts.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Bm25Snapshot {
+    options: Bm25Options,
+    documents: Vec<PersistedBm25Doc>,
+    postings: Vec<PersistedBm25Posting>,
+    latest: Vec<(u64, PersistedBm25Doc, Vec<u32>)>,
+    revisions: Vec<(u64, PersistedBm25Doc, Vec<PersistedBm25Doc>)>,
+    totals: Vec<(u64, Option<HlcTimestamp>, usize, u64)>,
+    live: (usize, u64),
+    next_serial: usize,
+}
+
 #[derive(Clone, Copy)]
 struct Document {
     serial: usize,
@@ -102,6 +153,348 @@ impl Bm25Index {
 
     pub fn options(&self) -> &Bm25Options {
         &self.options
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.next_serial == 0
+    }
+
+    /// Capture a compact, self-contained checkpoint snapshot of this BM25 index.
+    pub fn snapshot(&self) -> Bm25Snapshot {
+        let mut documents: Vec<PersistedBm25Doc> = Vec::new();
+        let mut latest_map: HashMap<RowId, (Document, Vec<Arc<str>>)> = HashMap::new();
+        let mut postings_map: HashMap<Arc<str>, Postings> = HashMap::new();
+        for layer in self.layers() {
+            let base = documents.len();
+            documents.extend(layer.documents.iter().copied().map(PersistedBm25Doc::from));
+            for (&rid, entry) in &layer.latest {
+                latest_map.insert(rid, entry.clone());
+            }
+            for (term, list) in &layer.postings {
+                let dest = postings_map.entry(term.clone()).or_default();
+                dest.df_delta += list.df_delta;
+                dest.entries
+                    .extend(list.entries.iter().map(|&(slot, tf)| (base + slot, tf)));
+            }
+        }
+        let mut term_list: Vec<(Arc<str>, Postings)> = postings_map.into_iter().collect();
+        term_list.sort_unstable_by(|a, b| a.0.as_ref().cmp(b.0.as_ref()));
+        let mut term_to_id: HashMap<Arc<str>, u32> = HashMap::with_capacity(term_list.len());
+        let mut postings = Vec::with_capacity(term_list.len());
+        for (idx, (term, list)) in term_list.into_iter().enumerate() {
+            term_to_id.insert(term.clone(), idx as u32);
+            let entries: Vec<(u32, u32)> = list
+                .entries
+                .into_iter()
+                .map(|(slot, tf)| (slot as u32, tf))
+                .collect();
+            postings.push((term.to_string(), list.df_delta, entries));
+        }
+        let mut latest = Vec::with_capacity(latest_map.len());
+        for (rid, (doc, keys)) in latest_map {
+            let key_ids: Vec<u32> = keys
+                .iter()
+                .filter_map(|k| term_to_id.get(k).copied())
+                .collect();
+            latest.push((rid.0, PersistedBm25Doc::from(doc), key_ids));
+        }
+        let revisions: Vec<(u64, PersistedBm25Doc, Vec<PersistedBm25Doc>)> = self
+            .revisions
+            .iter()
+            .map(|(rid, hist)| {
+                (
+                    rid.0,
+                    PersistedBm25Doc::from(hist.head),
+                    hist.versions
+                        .iter()
+                        .copied()
+                        .map(PersistedBm25Doc::from)
+                        .collect(),
+                )
+            })
+            .collect();
+        let totals: Vec<(u64, Option<HlcTimestamp>, usize, u64)> = self
+            .totals
+            .iter()
+            .map(|(&(epoch, ts), &(count, len))| (epoch.0, ts, count, len))
+            .collect();
+        Bm25Snapshot {
+            options: self.options.clone(),
+            documents,
+            postings,
+            latest,
+            revisions,
+            totals,
+            live: self.live,
+            next_serial: self.next_serial,
+        }
+    }
+
+    /// Reconstruct a [`Bm25Index`] from a persisted [`Bm25Snapshot`], validating
+    /// options compatibility and all internal document, posting, revision,
+    /// live-counter, and corpus-total invariants fail-closed.
+    pub fn try_from_snapshot(
+        snap: Bm25Snapshot,
+        expected: Option<&Bm25Options>,
+    ) -> crate::Result<Self> {
+        use std::collections::HashSet;
+        if let Some(exp) = expected {
+            if &snap.options != exp {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint options mismatch".into(),
+                ));
+            }
+        }
+        let doc_len = snap.documents.len();
+        let documents: Vec<Document> = snap.documents.into_iter().map(Document::from).collect();
+
+        // 1. Validate document serials, compute canonical per-RowId winner/history
+        //    and expected corpus totals from the canonical `documents` list.
+        let mut seen_serials: HashSet<usize> = HashSet::with_capacity(doc_len);
+        let mut max_serial = 0usize;
+        let mut docs_by_rid: HashMap<RowId, Vec<(usize, Document)>> = HashMap::new();
+        let mut expected_totals: HashMap<Bm25SnapshotKey, Bm25CorpusStats> = HashMap::new();
+        for (slot, &doc) in documents.iter().enumerate() {
+            if doc.serial == 0 || doc.serial > snap.next_serial || !seen_serials.insert(doc.serial)
+            {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint document serial invalid or duplicate".into(),
+                ));
+            }
+            max_serial = max_serial.max(doc.serial);
+            docs_by_rid.entry(doc.row_id).or_default().push((slot, doc));
+            if doc.len != 0 {
+                let entry = expected_totals
+                    .entry((doc.stamp.epoch, doc.stamp.commit_ts))
+                    .or_default();
+                entry.0 += 1;
+                entry.1 += u64::from(doc.len);
+            }
+        }
+        if doc_len == 0 && snap.next_serial != 0 {
+            return Err(crate::MongrelError::InvalidArgument(
+                "bm25 checkpoint empty documents with non-zero next_serial".into(),
+            ));
+        }
+        if max_serial > snap.next_serial {
+            return Err(crate::MongrelError::InvalidArgument(
+                "bm25 checkpoint next_serial smaller than max document serial".into(),
+            ));
+        }
+
+        // Determine canonical winning (slot, Document) per RowId following `insert_version`.
+        let mut expected_head_by_rid: HashMap<RowId, (usize, Document)> =
+            HashMap::with_capacity(docs_by_rid.len());
+        let mut head_slots: HashSet<usize> = HashSet::with_capacity(docs_by_rid.len());
+        for (&rid, list) in &docs_by_rid {
+            let mut ordered: Vec<(usize, Document)> = list.clone();
+            ordered.sort_unstable_by_key(|(_, d)| d.serial);
+            let mut winner = ordered[0];
+            for &(slot, doc) in &ordered[1..] {
+                if !winner.1.stamp.is_newer_than(doc.stamp) {
+                    winner = (slot, doc);
+                }
+            }
+            head_slots.insert(winner.0);
+            expected_head_by_rid.insert(rid, winner);
+        }
+
+        // 2. Validate postings: unique terms, positive tf, unique in-bounds slots,
+        //    exact live df_delta, and per-slot term-id membership.
+        let term_count = snap.postings.len();
+        let mut id_to_term: Vec<Arc<str>> = Vec::with_capacity(term_count);
+        let mut postings: HashMap<Arc<str>, Postings> = HashMap::with_capacity(term_count);
+        let mut slot_term_ids: Vec<Vec<u32>> = vec![Vec::new(); doc_len];
+        for (tid_idx, (term_s, df_delta, raw_entries)) in snap.postings.into_iter().enumerate() {
+            let tid = u32::try_from(tid_idx).map_err(|_| {
+                crate::MongrelError::InvalidArgument("bm25 checkpoint term count overflow".into())
+            })?;
+            let term: Arc<str> = Arc::from(term_s);
+            if postings.contains_key(&term) {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint contains duplicate posting term".into(),
+                ));
+            }
+            let mut entries = Vec::with_capacity(raw_entries.len());
+            let mut seen_slots: HashSet<usize> = HashSet::with_capacity(raw_entries.len());
+            let mut expected_df = 0i64;
+            for (slot, tf) in raw_entries {
+                let slot_usize = slot as usize;
+                if slot_usize >= doc_len || tf == 0 || !seen_slots.insert(slot_usize) {
+                    return Err(crate::MongrelError::InvalidArgument(
+                        "bm25 checkpoint posting slot or tf invalid".into(),
+                    ));
+                }
+                if head_slots.contains(&slot_usize) {
+                    expected_df += 1;
+                }
+                slot_term_ids[slot_usize].push(tid);
+                entries.push((slot_usize, tf));
+            }
+            if df_delta != expected_df {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint posting df_delta mismatch".into(),
+                ));
+            }
+            id_to_term.push(term.clone());
+            postings.insert(term, Postings { df_delta, entries });
+        }
+
+        // 3. Validate `latest` against canonical winners, live totals, and posted terms.
+        if snap.latest.len() != expected_head_by_rid.len() {
+            return Err(crate::MongrelError::InvalidArgument(
+                "bm25 checkpoint latest map cardinality mismatch".into(),
+            ));
+        }
+        let mut latest: HashMap<RowId, (Document, Vec<Arc<str>>)> =
+            HashMap::with_capacity(snap.latest.len());
+        let mut expected_live = (0usize, 0u64);
+        for (rid_u64, pdoc, key_ids) in snap.latest {
+            let rid = RowId(rid_u64);
+            let doc = Document::from(pdoc);
+            let Some(&(head_slot, expected_head)) = expected_head_by_rid.get(&rid) else {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint latest references unknown RowId".into(),
+                ));
+            };
+            if doc.row_id != rid
+                || doc.serial != expected_head.serial
+                || doc.stamp != expected_head.stamp
+                || doc.len != expected_head.len
+            {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint latest document disagrees with canonical winner".into(),
+                ));
+            }
+            let mut sorted_keys = key_ids.clone();
+            sorted_keys.sort_unstable();
+            let orig_len = sorted_keys.len();
+            sorted_keys.dedup();
+            if sorted_keys.len() != orig_len {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint latest contains duplicate term ids".into(),
+                ));
+            }
+            let mut expected_keys = slot_term_ids[head_slot].clone();
+            expected_keys.sort_unstable();
+            if sorted_keys != expected_keys {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint latest term ids disagree with postings".into(),
+                ));
+            }
+            let mut keys = Vec::with_capacity(key_ids.len());
+            for tid in key_ids {
+                let Some(term) = id_to_term.get(tid as usize) else {
+                    return Err(crate::MongrelError::InvalidArgument(
+                        "bm25 checkpoint latest term id out of bounds".into(),
+                    ));
+                };
+                keys.push(term.clone());
+            }
+            if latest.insert(rid, (doc, keys)).is_some() {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint contains duplicate latest RowId".into(),
+                ));
+            }
+            expected_live.0 += usize::from(doc.len != 0);
+            expected_live.1 += u64::from(doc.len);
+        }
+        if snap.live != expected_live {
+            return Err(crate::MongrelError::InvalidArgument(
+                "bm25 checkpoint live document totals mismatch".into(),
+            ));
+        }
+
+        // 4. Validate `revisions` against multi-version documents.
+        let mut revisions: HashMap<RowId, History> = HashMap::with_capacity(snap.revisions.len());
+        for (rid_u64, phead, pversions) in snap.revisions {
+            let rid = RowId(rid_u64);
+            let head = Document::from(phead);
+            let versions: Vec<Document> = pversions.into_iter().map(Document::from).collect();
+            let Some(&(_, expected_head)) = expected_head_by_rid.get(&rid) else {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint revision references unknown RowId".into(),
+                ));
+            };
+            if head.row_id != rid
+                || head.serial != expected_head.serial
+                || head.stamp != expected_head.stamp
+                || head.len != expected_head.len
+            {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint revision head disagrees with canonical winner".into(),
+                ));
+            }
+            let expected_docs = &docs_by_rid[&rid];
+            if versions.len() != expected_docs.len() {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint revision version count mismatch".into(),
+                ));
+            }
+            let mut got_serials: Vec<(usize, RowId, VersionStamp, u32)> = versions
+                .iter()
+                .map(|d| (d.serial, d.row_id, d.stamp, d.len))
+                .collect();
+            got_serials.sort_unstable_by_key(|x| x.0);
+            let mut exp_serials: Vec<(usize, RowId, VersionStamp, u32)> = expected_docs
+                .iter()
+                .map(|(_, d)| (d.serial, d.row_id, d.stamp, d.len))
+                .collect();
+            exp_serials.sort_unstable_by_key(|x| x.0);
+            if got_serials != exp_serials {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint revision versions disagree with documents".into(),
+                ));
+            }
+            if revisions.insert(rid, History { head, versions }).is_some() {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint contains duplicate revision RowId".into(),
+                ));
+            }
+        }
+        for (&rid, list) in &docs_by_rid {
+            if list.len() > 1 && !revisions.contains_key(&rid) {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint missing revision history for multi-version RowId".into(),
+                ));
+            }
+        }
+
+        // 5. Validate `totals` against canonical document totals.
+        let mut totals: HashMap<Bm25SnapshotKey, Bm25CorpusStats> =
+            HashMap::with_capacity(snap.totals.len());
+        for (epoch, ts, count, len) in snap.totals {
+            if totals.insert((Epoch(epoch), ts), (count, len)).is_some() {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "bm25 checkpoint contains duplicate totals key".into(),
+                ));
+            }
+        }
+        if totals != expected_totals {
+            return Err(crate::MongrelError::InvalidArgument(
+                "bm25 checkpoint corpus totals disagree with documents".into(),
+            ));
+        }
+
+        let layer = Bm25Layer {
+            postings,
+            documents,
+            latest,
+        };
+        let frozen = if layer.documents.is_empty() {
+            Vec::new()
+        } else {
+            vec![Arc::new(layer)]
+        };
+        Ok(Self {
+            options: snap.options,
+            frozen,
+            active: Bm25Layer::default(),
+            revisions: Arc::new(revisions),
+            totals: Arc::new(totals),
+            live: snap.live,
+            next_serial: snap.next_serial,
+        })
     }
 
     pub fn insert_text(&mut self, text: &str, row_id: RowId) {
