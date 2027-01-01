@@ -12329,6 +12329,140 @@ impl Table {
             .collect()
     }
 
+    /// Budgeted, short-circuiting eligibility check for ordinary (`!needs_visible`)
+    /// ANN queries when `cap == 0 && *k > 0`: returns `true` iff at least one
+    /// live, non-TTL-expired, RLS-authorized, ANN-indexed candidate exists
+    /// within `(hard_filter ∩ allowed)`, stopping on the very first eligible
+    /// hit so `candidate_cap_hit` and `underfill_reason` are never misreported
+    /// for NULL-vector, partial-predicate-excluded, TTL-expired, or RLS-denied
+    /// rows.
+    #[allow(clippy::too_many_arguments)]
+    fn ordinary_ann_has_eligible_candidate_cap0(
+        &self,
+        index: &AnnIndex,
+        snapshot: Snapshot,
+        hard_filter: Option<&crate::row_id_set::RowIdSet>,
+        allowed: Option<&std::collections::HashSet<RowId>>,
+        candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
+        context: Option<&crate::query::AiExecutionContext>,
+        read_ctx: &mut SearchReadContext<'_>,
+    ) -> Result<bool> {
+        if let Some(ctx) = context {
+            ctx.checkpoint()?;
+            ctx.consume(1)?;
+        }
+        if index.is_empty() || self.live_count == 0 {
+            return Ok(false);
+        }
+        let rls_active = candidate_authorization
+            .is_some_and(|auth| auth.security.rls_enabled(auth.table) && !auth.principal.is_admin);
+        let check_one = |row_id: RowId, read_ctx: &mut SearchReadContext<'_>| -> Result<bool> {
+            if !index.contains_row(row_id) {
+                return Ok(false);
+            }
+            if !read_ctx.resolve_live(row_id)? {
+                read_ctx.evict_candidate(row_id);
+                return Ok(false);
+            }
+            let ok = if rls_active {
+                let auth = candidate_authorization.expect("rls_active implies Some");
+                !self
+                    .policy_allowed_candidate_ids_with_ctx(
+                        &[row_id],
+                        snapshot,
+                        auth,
+                        context,
+                        read_ctx,
+                    )?
+                    .is_empty()
+            } else {
+                true
+            };
+            read_ctx.evict_candidate(row_id);
+            Ok(ok)
+        };
+
+        match (hard_filter, allowed) {
+            (Some(filter), Some(allowed)) => {
+                if allowed.len() <= filter.len() {
+                    for (i, &row_id) in allowed.iter().enumerate() {
+                        if i & 255 == 0 {
+                            if let Some(ctx) = context {
+                                ctx.checkpoint()?;
+                            }
+                        }
+                        if let Some(ctx) = context {
+                            ctx.consume(1)?;
+                        }
+                        if filter.contains(row_id.0) && check_one(row_id, read_ctx)? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                } else {
+                    filter.try_any(|i, raw_id| {
+                        if i & 255 == 0 {
+                            if let Some(ctx) = context {
+                                ctx.checkpoint()?;
+                            }
+                        }
+                        if let Some(ctx) = context {
+                            ctx.consume(1)?;
+                        }
+                        let row_id = RowId(raw_id);
+                        if allowed.contains(&row_id) {
+                            check_one(row_id, read_ctx)
+                        } else {
+                            Ok(false)
+                        }
+                    })
+                }
+            }
+            (Some(filter), None) => filter.try_any(|i, raw_id| {
+                if i & 255 == 0 {
+                    if let Some(ctx) = context {
+                        ctx.checkpoint()?;
+                    }
+                }
+                if let Some(ctx) = context {
+                    ctx.consume(1)?;
+                }
+                check_one(RowId(raw_id), read_ctx)
+            }),
+            (None, Some(allowed)) => {
+                for (i, &row_id) in allowed.iter().enumerate() {
+                    if i & 255 == 0 {
+                        if let Some(ctx) = context {
+                            ctx.checkpoint()?;
+                        }
+                    }
+                    if let Some(ctx) = context {
+                        ctx.consume(1)?;
+                    }
+                    if check_one(row_id, read_ctx)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            (None, None) => {
+                if !self.had_deletes && self.ttl.is_none() && !rls_active {
+                    return Ok(true);
+                }
+                let default_control = crate::ExecutionControl::new(None);
+                let control = context.map_or(&default_control, |ctx| ctx.control());
+                let mut stream = StreamingVisibleRowIds::new(self, snapshot, control, context)?;
+                let mut batch = Vec::with_capacity(1);
+                while stream.next_batch(&mut batch, 1, control, context)? {
+                    if check_one(batch[0], read_ctx)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn widen_filtered_ann(
         &self,
@@ -12582,38 +12716,15 @@ impl Table {
                         break 'ann Vec::new();
                     }
                     if cap == 0 {
-                        // Compute exact non-emptiness of `hard_filter ∩ allowed`
-                        // before reporting `candidate_cap_hit`, so disjoint
-                        // filters report `eligible_candidates_exhausted` while
-                        // non-disjoint filters short-circuit on the first match.
-                        let has_overlap = match (hard_filter, allowed) {
-                            (Some(filter), Some(allowed)) => {
-                                let mut found = false;
-                                if allowed.len() <= filter.len() {
-                                    for (i, row_id) in allowed.iter().enumerate() {
-                                        if i & 255 == 0 {
-                                            if let Some(context) = context {
-                                                context.checkpoint()?;
-                                            }
-                                        }
-                                        if let Some(context) = context {
-                                            context.consume(1)?;
-                                        }
-                                        if filter.contains(row_id.0) {
-                                            found = true;
-                                            break;
-                                        }
-                                    }
-                                } else {
-                                    found = filter.any_in_with_context(allowed, context)?;
-                                }
-                                found
-                            }
-                            (Some(filter), None) => !filter.is_empty(),
-                            (None, Some(allowed)) => !allowed.is_empty(),
-                            (None, None) => false,
-                        };
-                        if has_overlap && cap_base > 0 {
+                        if self.ordinary_ann_has_eligible_candidate_cap0(
+                            index,
+                            snapshot,
+                            hard_filter,
+                            allowed,
+                            candidate_authorization,
+                            context,
+                            read_ctx,
+                        )? {
                             crate::trace::QueryTrace::record(|trace| {
                                 trace.candidate_cap_hit = true;
                                 trace.ann_candidate_cap_hit = true;
@@ -12671,7 +12782,9 @@ impl Table {
                                 || !self.memtable.is_empty()
                                 || !self.mutable_run.is_empty();
                             let provably_empty = !has_storage_rows
-                                || (is_historical && snapshot.epoch.0 == 0)
+                                || (is_historical
+                                    && snapshot.epoch.0 == 0
+                                    && !snapshot.uses_hlc_authority())
                                 || (!is_historical
                                     && self.live_count == 0
                                     && !self.has_pending_mutations());
@@ -12929,7 +13042,7 @@ impl Table {
                         Ok(cap_limited)
                     };
 
-                    let batch_size = if cap == 0 { 1 } else { HIST_ANN_BATCH };
+                    let batch_size = HIST_ANN_BATCH.min(cap.saturating_add(1)).max(1);
                     if let Some(candidates) = filtered_candidates {
                         for chunk in candidates.chunks(batch_size) {
                             if process_chunk(chunk, read_ctx)? {
@@ -13012,7 +13125,17 @@ impl Table {
                         None => *k,
                     };
                     if cap == 0 {
-                        if effective_k > 0 && !index.is_empty() {
+                        if effective_k > 0
+                            && self.ordinary_ann_has_eligible_candidate_cap0(
+                                index,
+                                snapshot,
+                                hard_filter,
+                                allowed,
+                                candidate_authorization,
+                                context,
+                                read_ctx,
+                            )?
+                        {
                             crate::trace::QueryTrace::record(|trace| {
                                 trace.candidate_cap_hit = true;
                                 trace.ann_candidate_cap_hit = true;

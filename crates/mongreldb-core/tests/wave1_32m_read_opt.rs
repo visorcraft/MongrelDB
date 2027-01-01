@@ -4960,11 +4960,11 @@ fn unfiltered_needs_visible_ann_streams_bounded_respects_cap_and_cancellation() 
         trace.ann_visible_vectors_gathered
     );
     assert!(
-        trace.raw_candidates <= 256,
-        "streaming unfiltered needs_visible ANN must stop after chunk 0 (<= 256), got {}",
+        trace.raw_candidates <= 11,
+        "streaming unfiltered needs_visible ANN must bound batch size to cap+1 (<= 11), got {}",
         trace.raw_candidates
     );
-    assert!(trace.peak_overlay_candidates_retained <= 256 + 10);
+    assert!(trace.peak_overlay_candidates_retained <= 11 + 10);
 
     // 2. Tight work budget MUST fail BEFORE reading run pages or gathering vectors.
     let tight_ctx = AiExecutionContext::with_limits(std::time::Duration::from_secs(30), 5, 100);
@@ -5533,6 +5533,241 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
             matches!(budget_res, Err(MongrelError::WorkBudgetExceeded)),
             "cap == 0 streaming visibility probe must honor AiExecutionContext work budget, got {budget_res:?}"
         );
+
+        // Ordinary (`!needs_visible`) filtered `cap == 0` where every row
+        // matching the hard filter has a NULL embedding MUST report
+        // `eligible_candidates_exhausted` (NOT `candidate_cap`), while another
+        // category has indexed vectors (`index.len() > 0`).
+        let odir = tempdir().unwrap();
+        let mut otbl = Table::create(
+            odir.path(),
+            dense_hybrid_schema(2, false, AnnQuantization::Dense, None),
+            1,
+        )
+        .unwrap();
+        otbl.put(vec![
+            (1, Value::Int64(1)),
+            (2, Value::Int64(1)),
+            (3, Value::Null),
+            (4, Value::Embedding(vec![1.0, 0.0])),
+            (5, Value::Null),
+            (6, Value::Bytes(b"vec".to_vec())),
+            (7, Value::Bytes(b"alice".to_vec())),
+        ])
+        .unwrap();
+        otbl.put(vec![
+            (1, Value::Int64(2)),
+            (2, Value::Int64(99)),
+            (3, Value::Null),
+            (4, Value::Null), // NULL embedding in cat=99!
+            (5, Value::Null),
+            (6, Value::Bytes(b"null".to_vec())),
+            (7, Value::Bytes(b"alice".to_vec())),
+        ])
+        .unwrap();
+        otbl.commit().unwrap();
+        let osnap = otbl.snapshot();
+        let mut null_cat_req = unfiltered_req.clone();
+        null_cat_req.must = vec![Condition::BitmapEq {
+            column_id: 2,
+            value: Value::Int64(99).encode_key(),
+        }];
+        let (o_hits, o_trace) = QueryTrace::capture(|| {
+            otbl.search_at_with_candidate_authorization_and_context(
+                &null_cat_req,
+                osnap,
+                None,
+                Some(&cap0),
+            )
+            .unwrap()
+        });
+        assert!(o_hits.is_empty());
+        assert!(!o_trace.candidate_cap_hit);
+        assert!(!o_trace.ann_candidate_cap_hit);
+        assert_eq!(
+            o_trace.underfill_reason,
+            Some("eligible_candidates_exhausted"),
+            "ordinary filtered NULL-vector cap=0 must report eligible_candidates_exhausted"
+        );
+
+        // Ordinary unfiltered `cap == 0` with non-admin RLS denying ALL rows
+        // MUST report `eligible_candidates_exhausted` (NOT `candidate_cap`).
+        let rls_dir = tempdir().unwrap();
+        let rls_db = Database::create(rls_dir.path()).unwrap();
+        rls_db
+            .create_table(
+                "docs",
+                dense_hybrid_schema(2, false, AnnQuantization::Dense, None),
+            )
+            .unwrap();
+        rls_db
+            .bulk_load(
+                "docs",
+                vec![vec![
+                    (1, Value::Int64(1)),
+                    (2, Value::Int64(1)),
+                    (3, Value::Null),
+                    (4, Value::Embedding(vec![1.0, 0.0])),
+                    (5, Value::Null),
+                    (6, Value::Bytes(b"secret".to_vec())),
+                    (7, Value::Bytes(b"alice".to_vec())),
+                ]],
+            )
+            .unwrap();
+        rls_db.create_user("bob", "StrongPass!123").unwrap();
+        rls_db.create_role("reader").unwrap();
+        rls_db
+            .grant_permission(
+                "reader",
+                Permission::Select {
+                    table: "docs".into(),
+                },
+            )
+            .unwrap();
+        rls_db.grant_role("bob", "reader").unwrap();
+        rls_db
+            .set_security_catalog(SecurityCatalog {
+                rls_tables: vec!["docs".into()],
+                policies: vec![RowPolicy {
+                    name: "owner_only".into(),
+                    table: "docs".into(),
+                    command: PolicyCommand::Select,
+                    subjects: vec!["public".into()],
+                    permissive: true,
+                    using: Some(SecurityExpr::ColumnEqCurrentUser { column: 7 }),
+                    with_check: None,
+                }],
+                masks: Vec::new(),
+            })
+            .unwrap();
+        let bob = rls_db
+            .authenticate_principal("bob", "StrongPass!123")
+            .unwrap();
+        let (rls_hits, rls_trace) = QueryTrace::capture(|| {
+            rls_db
+                .search_for_principal_with_context(
+                    "docs",
+                    &unfiltered_req,
+                    bob.as_ref(),
+                    Some(&cap0),
+                )
+                .unwrap()
+        });
+        assert!(rls_hits.is_empty());
+        assert!(!rls_trace.candidate_cap_hit);
+        assert!(!rls_trace.ann_candidate_cap_hit);
+        assert_eq!(
+            rls_trace.underfill_reason,
+            Some("eligible_candidates_exhausted"),
+            "ordinary unfiltered RLS-denied cap=0 must report eligible_candidates_exhausted"
+        );
+
+        // Ordinary unfiltered `cap == 0` when ALL rows are TTL-expired MUST
+        // report `eligible_candidates_exhausted` (NOT `candidate_cap`).
+        let ttl_dir = tempdir().unwrap();
+        let mut ttl_schema = dense_hybrid_schema(2, false, AnnQuantization::Dense, None);
+        ttl_schema.columns[2].ty = TypeId::TimestampNanos;
+        let mut ttl_tbl = Table::create(ttl_dir.path(), ttl_schema, 1).unwrap();
+        ttl_tbl
+            .put(vec![
+                (1, Value::Int64(1)),
+                (2, Value::Int64(1)),
+                (3, Value::Int64(1)), // epoch 1970 + 1ns: immediately expired!
+                (4, Value::Embedding(vec![1.0, 0.0])),
+                (5, Value::Null),
+                (6, Value::Bytes(b"expired".to_vec())),
+                (7, Value::Bytes(b"u".to_vec())),
+            ])
+            .unwrap();
+        ttl_tbl.commit().unwrap();
+        ttl_tbl.set_ttl("deleted_at", 1).unwrap();
+        let ttl_snap = ttl_tbl.snapshot();
+        let (ttl_hits, ttl_trace) = QueryTrace::capture(|| {
+            ttl_tbl
+                .search_at_with_candidate_authorization_and_context(
+                    &unfiltered_req,
+                    ttl_snap,
+                    None,
+                    Some(&cap0),
+                )
+                .unwrap()
+        });
+        assert!(ttl_hits.is_empty());
+        assert!(!ttl_trace.candidate_cap_hit);
+        assert!(!ttl_trace.ann_candidate_cap_hit);
+        assert_eq!(
+            ttl_trace.underfill_reason,
+            Some("eligible_candidates_exhausted"),
+            "ordinary unfiltered TTL-expired cap=0 must report eligible_candidates_exhausted"
+        );
+
+        // HLC-pinned historical snapshot at `Epoch(0)` (`Snapshot::at_hlc(Epoch(0), T)`)
+        // observes HLC-stamped rows with `commit_ts <= T`, so `cap == 0` MUST
+        // report `candidate_cap` (NOT wrongly short-circuited by `provably_empty`)!
+        let hlc_dir = tempdir().unwrap();
+        let hlc_db = Database::create(hlc_dir.path()).unwrap();
+        hlc_db
+            .create_table(
+                "docs",
+                dense_hybrid_schema(2, false, AnnQuantization::Dense, None),
+            )
+            .unwrap();
+        let hlc_tid = hlc_db.table("docs").unwrap().lock().table_id();
+        let ts1 = mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 1_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+        let ts2 = mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 2_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+        let mk = |rid: u64, id: i64| Row {
+            row_id: RowId(rid),
+            committed_epoch: Epoch(1),
+            columns: HashMap::from([
+                (1, Value::Int64(id)),
+                (2, Value::Int64(1)),
+                (3, Value::Null),
+                (4, Value::Embedding(vec![1.0, 0.0])),
+                (5, Value::Null),
+                (6, Value::Bytes(b"hlc".to_vec())),
+                (7, Value::Bytes(b"u".to_vec())),
+            ]),
+            deleted: false,
+            commit_ts: None,
+        };
+        for (tag, rid, ts) in [(1u64, 1u64, ts1), (2, 2, ts2)] {
+            let p = StagedTxnWrite::Put {
+                table_id: hlc_tid,
+                rows: bincode::serialize(&vec![mk(rid, rid as i64)]).unwrap(),
+            }
+            .encode()
+            .unwrap();
+            hlc_db.apply_staged_txn_writes(tag, &[p], ts).unwrap();
+        }
+        let hlc_epoch0_snap = Snapshot::at_hlc(Epoch(0), ts1);
+        let (hlc_hits, hlc_trace) = QueryTrace::capture(|| {
+            hlc_db
+                .table("docs")
+                .unwrap()
+                .lock()
+                .search_at_with_candidate_authorization_and_context(
+                    &unfiltered_req,
+                    hlc_epoch0_snap,
+                    None,
+                    Some(&cap0),
+                )
+                .unwrap()
+        });
+        assert!(hlc_hits.is_empty());
+        assert!(
+            hlc_trace.candidate_cap_hit,
+            "Snapshot::at_hlc(Epoch(0), ts1) sees HLC-stamped RowId(1) so cap=0 must set candidate_cap_hit"
+        );
+        assert!(hlc_trace.ann_candidate_cap_hit);
+        assert_eq!(hlc_trace.underfill_reason, Some("candidate_cap"));
     }
 
     // Empty table (both non-clustered ordinary AND clustered `needs_visible`)
