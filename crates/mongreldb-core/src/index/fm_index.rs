@@ -812,7 +812,7 @@ impl Built {
         }
         if self.doc_start[0] != 0
             || !self.doc_start.windows(2).all(|w| w[0] < w[1])
-            || (*self.doc_start.last().unwrap() as usize) + 1 >= n
+            || (*self.doc_start.last().unwrap() as usize) >= n - 1
         {
             return Err(FmValidateError::Corrupt);
         }

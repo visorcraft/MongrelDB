@@ -93,10 +93,13 @@ pub(crate) fn encode_section_payload(raw: &[u8]) -> Result<(u8, Vec<u8>)> {
     Ok((CODEC_RAW, raw.to_vec()))
 }
 
-/// Bounded decompression for a verified section payload.
+/// Bounded decompression for a verified section payload. Takes ownership of
+/// `payload` so `CODEC_RAW` transfers the fallibly-allocated buffer with zero
+/// copy, and `CODEC_ZSTD` grows its output fallibly via `try_reserve`
+/// (Wave 2 v5 P0-04).
 pub(crate) fn decode_section_payload(
     codec: u8,
-    payload: &[u8],
+    payload: Vec<u8>,
     expected_decoded_len: u64,
 ) -> Result<Vec<u8>> {
     if expected_decoded_len > HARD_ZSTD_CAP_BYTES {
@@ -112,7 +115,7 @@ pub(crate) fn decode_section_payload(
                     payload.len()
                 )));
             }
-            Ok(payload.to_vec())
+            Ok(payload)
         }
         CODEC_ZSTD => {
             let max_allowed = zstd_max_allowed(payload.len());
@@ -125,9 +128,10 @@ pub(crate) fn decode_section_payload(
                 MongrelError::InvalidArgument("global index section length overflow".into())
             })?;
             let t_zstd = crate::trace::OpenProfile::capturing().then(std::time::Instant::now);
-            let mut decoder = zstd::stream::read::Decoder::new(payload).map_err(|e| {
-                MongrelError::InvalidArgument(format!("global index zstd init: {e}"))
-            })?;
+            let mut decoder =
+                zstd::stream::read::Decoder::new(payload.as_slice()).map_err(|e| {
+                    MongrelError::InvalidArgument(format!("global index zstd init: {e}"))
+                })?;
             decoder.window_log_max(MAX_ZSTD_WINDOW_LOG).map_err(|e| {
                 MongrelError::InvalidArgument(format!("global index zstd window limit: {e}"))
             })?;
@@ -139,12 +143,28 @@ pub(crate) fn decode_section_payload(
                     requested: prealloc,
                     limit: MAX_PAYLOAD_PREALLOC_BYTES,
                 })?;
-            decoder
-                .take(expected_decoded_len.saturating_add(1))
-                .read_to_end(&mut out)
-                .map_err(|e| {
+            let mut limited = decoder.take(expected_decoded_len.saturating_add(1));
+            let mut chunk = [0u8; 64 * 1024];
+            loop {
+                let n = limited.read(&mut chunk).map_err(|e| {
                     MongrelError::InvalidArgument(format!("global index zstd decode: {e}"))
                 })?;
+                if n == 0 {
+                    break;
+                }
+                if out.len().saturating_add(n) as u64 > expected_decoded_len {
+                    return Err(MongrelError::InvalidArgument(format!(
+                        "global index zstd decoded length > expected {expected_decoded_len}"
+                    )));
+                }
+                out.try_reserve(n)
+                    .map_err(|_| MongrelError::ResourceLimitExceeded {
+                        resource: "global index section decode buffer",
+                        requested: out.len().saturating_add(n),
+                        limit: HARD_ZSTD_CAP_BYTES as usize,
+                    })?;
+                out.extend_from_slice(&chunk[..n]);
+            }
             if let Some(t) = t_zstd {
                 crate::trace::OpenProfile::record(|p| {
                     p.global_idx_decompress_ns = p
@@ -453,7 +473,7 @@ impl SectionFile {
             });
         }
 
-        let payload = if let Some(crypto) = &self.crypto {
+        if let Some(crypto) = &self.crypto {
             let t_dec = profiling.then(std::time::Instant::now);
             let nonce = section_nonce(desc);
             let aad = section_aad(
@@ -463,10 +483,12 @@ impl SectionFile {
                 &self.checkpoint_id,
                 desc,
             );
-            let plain = crate::encryption::decrypt_section_with_aad(
+            // Wave 2 v5 P0-04: decrypt in-place inside the fallibly-allocated
+            // `stored` buffer with zero second payload-sized allocation.
+            crate::encryption::decrypt_section_in_place_with_aad(
                 &crypto.aead_key,
                 &nonce,
-                &stored,
+                &mut stored,
                 &aad,
             )?;
             if let Some(t) = t_dec {
@@ -476,7 +498,6 @@ impl SectionFile {
                         .saturating_add(t.elapsed().as_nanos() as u64);
                 });
             }
-            plain
         } else {
             let t_sha = profiling.then(std::time::Instant::now);
             let computed: [u8; 32] = Sha256::digest(&stored).into();
@@ -497,9 +518,8 @@ impl SectionFile {
                     ),
                 });
             }
-            stored
-        };
+        }
 
-        decode_section_payload(desc.codec, &payload, desc.decoded_length)
+        decode_section_payload(desc.codec, stored, desc.decoded_length)
     }
 }

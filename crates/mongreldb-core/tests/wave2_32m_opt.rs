@@ -789,24 +789,30 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
         "retained TableHandle checkout after gc must remain NotFound"
     );
 
-    // 11. Wave 2 v4 P0-01: concurrent mounted `handle.lock().commit()` +
-    //     `flush()` racing `drop_table` MUST complete with ZERO AB-BA deadlock.
+    // 11. Wave 2 v5 P0-02 / P0-03 / P2-02: deterministic contention between
+    //     mounted `handle.lock().put()/commit()/flush()`, `has_ttl_tables()`,
+    //     `rename_table()`, and `drop_table()` MUST complete with ZERO AB-BA
+    //     deadlock, AND detached handles MUST fail closed with `NotFound` on
+    //     both `put()` and `commit()` (including already-staged mutations!).
     let race_dir = tempdir().unwrap();
     let race_db = Arc::new(Database::create(race_dir.path()).unwrap());
     race_db
         .create_table("racer", wave2_hybrid_schema(4))
         .unwrap();
     let racer_handle = race_db.table("racer").unwrap();
-    let race_barrier = Arc::new(Barrier::new(2));
-    let (writer_tx, writer_rx) = std::sync::mpsc::channel();
-    let writer_thread = {
+    let staged_handle = race_db.table("racer").unwrap();
+    let rename_barrier = Arc::new(Barrier::new(3));
+    let commits_ok = Arc::new(AtomicUsize::new(0));
+    let (w1_tx, w1_rx) = std::sync::mpsc::channel();
+    let t_writer = {
         let h = racer_handle.clone();
-        let b = Arc::clone(&race_barrier);
+        let b = Arc::clone(&rename_barrier);
+        let ok = Arc::clone(&commits_ok);
         std::thread::spawn(move || {
             b.wait();
-            for i in 1..=32i64 {
+            for i in 1..=24i64 {
                 let mut g = h.lock();
-                if g.put(make_row(
+                g.put(make_row(
                     i,
                     1,
                     None,
@@ -815,24 +821,105 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
                     b"race".to_vec(),
                     b"u",
                 ))
-                .is_err()
-                {
-                    break;
-                }
-                if g.commit().is_err() {
-                    break;
-                }
-                if i % 8 == 0 && g.flush().is_err() {
-                    break;
+                .unwrap();
+                g.commit().unwrap();
+                ok.fetch_add(1, Ordering::Relaxed);
+                if i % 8 == 0 {
+                    g.flush().unwrap();
                 }
             }
-            let _ = writer_tx.send(());
+            let _ = w1_tx.send(());
+        })
+    };
+    let (ttl_tx, ttl_rx) = std::sync::mpsc::channel();
+    let t_ttl = {
+        let db_ref = Arc::clone(&race_db);
+        let b = Arc::clone(&rename_barrier);
+        std::thread::spawn(move || {
+            b.wait();
+            for _ in 0..32 {
+                let _ = db_ref.has_ttl_tables();
+            }
+            let _ = ttl_tx.send(());
+        })
+    };
+    let (ren_tx, ren_rx) = std::sync::mpsc::channel();
+    let t_rename = {
+        let db_ref = Arc::clone(&race_db);
+        let b = Arc::clone(&rename_barrier);
+        std::thread::spawn(move || {
+            b.wait();
+            db_ref.rename_table("racer", "racer_v2").unwrap();
+            db_ref.rename_table("racer_v2", "racer").unwrap();
+            let _ = ren_tx.send(());
+        })
+    };
+    w1_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("mounted commit/flush deadlocked against concurrent rename_table/has_ttl_tables");
+    ttl_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("has_ttl_tables deadlocked against mounted commit/rename");
+    ren_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("rename_table deadlocked against mounted commit/has_ttl_tables");
+    t_writer.join().unwrap();
+    t_ttl.join().unwrap();
+    t_rename.join().unwrap();
+    assert_eq!(commits_ok.load(Ordering::Relaxed), 24);
+
+    // Stage an uncommitted mutation on `staged_handle`, then race mounted
+    // commits against `drop_table` and assert fail-closed `Err(NotFound)` on
+    // `put()`, `commit()` (including already-staged ops), `flush()`, and
+    // `read_generation_with_context()`.
+    {
+        let mut g = staged_handle.lock();
+        g.put(make_row(
+            100,
+            1,
+            None,
+            unit_vec(4, 0),
+            &[(1, 1.0)],
+            b"staged_pre_drop".to_vec(),
+            b"u",
+        ))
+        .unwrap();
+    }
+    let drop_barrier = Arc::new(Barrier::new(2));
+    let (w2_tx, w2_rx) = std::sync::mpsc::channel();
+    let t_drop_writer = {
+        let h = racer_handle.clone();
+        let b = Arc::clone(&drop_barrier);
+        std::thread::spawn(move || {
+            b.wait();
+            for i in 200..=264i64 {
+                let mut g = h.lock();
+                match g.put(make_row(
+                    i,
+                    1,
+                    None,
+                    unit_vec(4, i as usize),
+                    &[(1, 1.0)],
+                    b"race_drop".to_vec(),
+                    b"u",
+                )) {
+                    Err(MongrelError::NotFound(_)) => break,
+                    Err(other) => panic!("unexpected put error during drop race: {other:?}"),
+                    Ok(_) => {}
+                }
+                match g.commit() {
+                    Err(MongrelError::NotFound(_)) => break,
+                    Err(other) => panic!("unexpected commit error during drop race: {other:?}"),
+                    Ok(_) => {}
+                }
+            }
+            let _ = w2_tx.send(());
         })
     };
     let (dropper_tx, dropper_rx) = std::sync::mpsc::channel();
     let dropper_thread = {
         let db_ref = Arc::clone(&race_db);
-        let b = Arc::clone(&race_barrier);
+        let b = Arc::clone(&drop_barrier);
         std::thread::spawn(move || {
             b.wait();
             let res = db_ref.drop_table("racer");
@@ -843,24 +930,54 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("drop_table deadlocked against concurrent mounted commit/flush")
         .unwrap();
-    writer_rx
+    w2_rx
         .recv_timeout(std::time::Duration::from_secs(10))
         .expect("mounted commit/flush deadlocked against concurrent drop_table");
-    writer_thread.join().unwrap();
+    t_drop_writer.join().unwrap();
     dropper_thread.join().unwrap();
     assert!(matches!(
         racer_handle.read_generation_with_context(None),
         Err(MongrelError::NotFound(_))
     ));
+    {
+        let mut g = staged_handle.lock();
+        assert!(
+            matches!(g.commit(), Err(MongrelError::NotFound(_))),
+            "already-staged mutations on detached handle must fail closed with NotFound on commit"
+        );
+        assert!(
+            matches!(g.flush(), Err(MongrelError::NotFound(_))),
+            "detached handle must fail closed with NotFound on flush"
+        );
+        assert!(
+            matches!(
+                g.put(make_row(
+                    999,
+                    1,
+                    None,
+                    unit_vec(4, 0),
+                    &[(1, 1.0)],
+                    b"post_drop".to_vec(),
+                    b"u",
+                )),
+                Err(MongrelError::NotFound(_))
+            ),
+            "detached handle must fail closed with NotFound on put"
+        );
+    }
 
-    // 12. Wave 2 v4 P1-01: replicated `DropTable` carrying
-    //     `at_epoch == current_visible_epoch` MUST NOT let `gc()` delete the
-    //     table directory while a live `TableReadGeneration` is held, and MUST
-    //     detach retained handles!
+    // 12. Wave 2 v5 P1-01 / P2-03: replicated `DropTable` carrying
+    //     `at_epoch < gen_snap.epoch` MUST NOT let `gc()` OR `checkpoint()`
+    //     delete the table directory while a live `TableReadGeneration` is
+    //     held (verifying `active_table_gens` independently of `at_epoch < min_pin`),
+    //     and MUST detach retained handles!
     let rep_dir = tempdir().unwrap();
     let rep_db = Database::create(rep_dir.path()).unwrap();
     rep_db
         .create_table("rep_drop", wave2_hybrid_schema(4))
+        .unwrap();
+    rep_db
+        .create_table("bump_tbl", wave2_hybrid_schema(4))
         .unwrap();
     rep_db
         .bulk_load(
@@ -879,32 +996,57 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
     rep_db
         .checkpoint_with_options(CheckpointOptions::default())
         .unwrap();
+    let older_drop_epoch = rep_db.visible_epoch().0;
+    rep_db
+        .transaction(|txn| {
+            txn.put(
+                "bump_tbl",
+                make_row(
+                    1,
+                    1,
+                    None,
+                    unit_vec(4, 0),
+                    &[(1, 1.0)],
+                    b"bump".to_vec(),
+                    b"u",
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
     let rep_handle = rep_db.table("rep_drop").unwrap();
     let rep_tid = rep_handle.read().table_id();
     let rep_tdir = rep_dir.path().join("tables").join(rep_tid.to_string());
     assert!(rep_tdir.exists());
     let (rep_gen, rep_snap) = rep_handle.read_generation_with_context(None).unwrap();
-    let cur_epoch = rep_db.visible_epoch().0;
+    assert!(
+        rep_snap.epoch.0 > older_drop_epoch,
+        "test requires at_epoch < gen_snap.epoch to exercise active_table_gens independently"
+    );
     let cat_snap = rep_db.catalog_snapshot();
     let drop_rec = mongreldb_core::catalog_cmds::CatalogCommandRecord::next(
         &cat_snap,
         mongreldb_core::catalog_cmds::CatalogCommand::DropTable {
             name: "rep_drop".into(),
-            at_epoch: cur_epoch,
+            at_epoch: older_drop_epoch,
         },
     );
     rep_db.apply_replicated_catalog_command(&drop_rec).unwrap();
-    // Retained handle is immediately detached!
     assert!(matches!(
         rep_handle.read_generation_with_context(None),
         Err(MongrelError::NotFound(_))
     ));
-    // GC MUST NOT reclaim `rep_tdir` while `rep_gen` is alive, even though
-    // `at_epoch == cur_epoch == rep_snap.epoch`!
     let _ = rep_db.gc().unwrap();
     assert!(
         rep_tdir.exists(),
-        "replicated DropTable with at_epoch == current_visible_epoch must not reclaim dir under live TableReadGeneration"
+        "gc() must not reclaim dir under live TableReadGeneration even when at_epoch < gen_snap.epoch"
+    );
+    rep_db
+        .checkpoint_with_options(CheckpointOptions::default())
+        .unwrap();
+    assert!(
+        rep_tdir.exists(),
+        "checkpoint() must not reclaim dir under live TableReadGeneration even when at_epoch < gen_snap.epoch"
     );
     assert_eq!(rep_gen.visible_rows(rep_snap).unwrap().len(), 1);
     drop(rep_gen);
@@ -914,8 +1056,9 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
         "replicated dropped table dir must be reclaimed once live generation drops"
     );
 
-    // 13. Wave 2 v4 P1-02: DOCTOR quarantine MUST detach retained handles so
-    //     post-quarantine `read_generation_with_context` fails closed with `NotFound`.
+    // 13. Wave 2 v5 P1-01 / P1-02: DOCTOR quarantine MUST detach retained
+    //     handles AND defer directory rename while a pre-DOCTOR
+    //     `TableReadGeneration` is live (leaving cleanup to `gc()` after drop).
     let doc_dir = tempdir().unwrap();
     let doc_db = Database::create(doc_dir.path()).unwrap();
     doc_db
@@ -940,9 +1083,7 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
         .unwrap();
     let doc_handle = doc_db.table("corrupt_me").unwrap();
     let doc_tid = doc_handle.read().table_id();
-    // Prime cached generation before corrupting a `.sr` file on disk.
-    let (primed, _) = doc_handle.read_generation_with_context(None).unwrap();
-    drop(primed);
+    let (live_doc_gen, _) = doc_handle.read_generation_with_context(None).unwrap();
     let doc_tdir = doc_dir.path().join("tables").join(doc_tid.to_string());
     let mut sr_paths = Vec::new();
     fn collect_sr(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
@@ -972,11 +1113,21 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
         "doctor must quarantine corrupted table {doc_tid}, got {quarantined:?}"
     );
     assert!(
+        doc_tdir.exists(),
+        "doctor must defer directory rename while pre-DOCTOR TableReadGeneration is live"
+    );
+    assert!(
         matches!(
             doc_handle.read_generation_with_context(None),
             Err(MongrelError::NotFound(_))
         ),
         "retained TableHandle after DOCTOR quarantine must fail closed with NotFound"
+    );
+    drop(live_doc_gen);
+    let _ = doc_db.gc().unwrap();
+    assert!(
+        !doc_tdir.exists(),
+        "deferred quarantined table dir must be reclaimed by gc() once generation drops"
     );
 }
 

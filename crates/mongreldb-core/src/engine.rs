@@ -3719,6 +3719,11 @@ pub(crate) struct SharedWalCtx {
     pub lifecycle: Arc<crate::core::LifecycleController>,
     /// Database HLC clock used to stamp single-table commit row versions (P0.5).
     pub hlc: Arc<mongreldb_types::hlc::HlcClock>,
+    /// Shared with `DatabaseMountPins::detached`: flipped to `true` (`SeqCst`)
+    /// when this table is dropped, replaced, or quarantined so retained
+    /// `TableHandle`s reject new `put()` / `commit()` / `flush()` writes with
+    /// `Err(MongrelError::NotFound)` (Wave 2 v5 P0-03).
+    pub detached: Arc<AtomicBool>,
 }
 
 /// Where a table's WAL records go. A standalone table owns a `Private` WAL; a
@@ -5378,6 +5383,15 @@ impl Table {
         &mut self,
         control: Option<&crate::ExecutionControl>,
     ) -> Result<()> {
+        let staged = self.stage_indexes_from_runs(control)?;
+        self.publish_staged_indexes(staged);
+        Ok(())
+    }
+
+    fn stage_indexes_from_runs(
+        &mut self,
+        control: Option<&crate::ExecutionControl>,
+    ) -> Result<StagedIndexRebuild> {
         crate::trace::QueryTrace::record(|trace| {
             trace.index_rebuild = crate::trace::IndexRebuild::Rebuilt;
             trace.index_rebuild_from_runs = trace.index_rebuild_from_runs.saturating_add(1);
@@ -5628,8 +5642,13 @@ impl Table {
             // ANN graphs stay deterministic.
             let mut historical: Vec<(HistoricalKey, Row)> = historical.into_iter().collect();
             historical.sort_by_key(|(key, _)| *key);
-            for (_, row) in historical {
-                self.index_non_bitmap_secondary_into(
+            for (row_idx, (_, row)) in historical.into_iter().enumerate() {
+                if row_idx % 64 == 0 {
+                    if let Some(control) = control {
+                        control.checkpoint()?;
+                    }
+                }
+                self.index_non_bitmap_secondary_into_controlled(
                     &row,
                     &mut next_hot,
                     &mut next_bitmap,
@@ -5637,7 +5656,8 @@ impl Table {
                     &mut next_fm,
                     &mut next_sparse,
                     &mut next_minhash,
-                );
+                    control,
+                )?;
             }
         }
         let name_to_id: HashMap<&str, u16> = self
@@ -5670,7 +5690,12 @@ impl Table {
                 }
             }
         }
-        for (_rid, (_stamp, row)) in winners {
+        for (row_idx, (_rid, (_stamp, row))) in winners.into_iter().enumerate() {
+            if row_idx % 64 == 0 {
+                if let Some(control) = control {
+                    control.checkpoint()?;
+                }
+            }
             if row.deleted {
                 continue;
             }
@@ -5678,7 +5703,7 @@ impl Table {
             // on purpose; expiry is applied at query time.
             let tok_row = self.tokenized_for_indexes(&row);
             if !any_predicate {
-                index_into(
+                index_into_controlled(
                     &self.schema,
                     &tok_row,
                     &mut next_hot,
@@ -5687,7 +5712,8 @@ impl Table {
                     &mut next_fm,
                     &mut next_sparse,
                     &mut next_minhash,
-                );
+                    control,
+                )?;
                 continue;
             }
             if let Some(pk_col) = self.schema.primary_key() {
@@ -5708,7 +5734,7 @@ impl Table {
                         continue;
                     }
                 }
-                index_into_single(
+                index_into_single_controlled(
                     idef,
                     &self.schema,
                     &tok_row,
@@ -5718,13 +5744,19 @@ impl Table {
                     &mut next_fm,
                     &mut next_sparse,
                     &mut next_minhash,
-                );
+                    control,
+                )?;
             }
         }
         let mut next_pending_bitmap_preimages: HashMap<u16, BitmapIndex> = HashMap::new();
         if self.pending_private_mutations && !next_bitmap.is_empty() {
             let current_snap = self.snapshot();
-            for rid in pending_rids {
+            for (idx, rid) in pending_rids.into_iter().enumerate() {
+                if idx % 64 == 0 {
+                    if let Some(control) = control {
+                        control.checkpoint()?;
+                    }
+                }
                 if let Some(committed) = self
                     .inspect_row_at(rid, current_snap)
                     .filter(|row| !row.deleted)
@@ -5743,12 +5775,24 @@ impl Table {
         crate::catalog::inject_hook("index.rebuild.read")?;
         let next_bm25 = self.build_all_bm25_indexes(control)?;
 
-        // All fallible reads and builds succeeded — atomically publish the
-        // replacement indexes onto `self`.
-        self.hot = next_hot;
+        Ok(StagedIndexRebuild {
+            hot: next_hot,
+            bitmap: next_bitmap,
+            ann: next_ann,
+            fm: next_fm,
+            sparse: next_sparse,
+            minhash: next_minhash,
+            bm25: next_bm25,
+            pending_bitmap_preimages: next_pending_bitmap_preimages,
+            clear_reused_nonclustered_row_ids: pin_epochs.is_empty(),
+        })
+    }
+
+    fn publish_staged_indexes(&mut self, staged: StagedIndexRebuild) {
+        self.hot = staged.hot;
         self.pk_by_row.clear();
-        self.bitmap = next_bitmap;
-        self.ann = next_ann;
+        self.bitmap = staged.bitmap;
+        self.ann = staged.ann;
         for (&cid, ann) in &self.ann {
             if let Some(id) = ann.semantic_identity() {
                 self.ann_semantic_identities
@@ -5756,17 +5800,16 @@ impl Table {
                     .or_insert_with(|| id.clone());
             }
         }
-        self.fm = next_fm;
-        self.sparse = next_sparse;
-        self.minhash = next_minhash;
-        self.bm25 = next_bm25;
-        self.pending_bitmap_preimages = next_pending_bitmap_preimages;
+        self.fm = staged.fm;
+        self.sparse = staged.sparse;
+        self.minhash = staged.minhash;
+        self.bm25 = staged.bm25;
+        self.pending_bitmap_preimages = staged.pending_bitmap_preimages;
         self.recent_delete_preimages.clear();
         self.refresh_pk_by_row_from_hot();
-        if pin_epochs.is_empty() {
+        if staged.clear_reused_nonclustered_row_ids {
             self.reused_nonclustered_row_ids = false;
         }
-        Ok(())
     }
 
     /// Pick the earliest committed live `Ready` generated-embedding semantic
@@ -5835,9 +5878,10 @@ impl Table {
     }
 
     /// Index non-Bitmap secondaries for `row` into caller-supplied maps without
-    /// touching HOT or Bitmap.
+    /// touching HOT or Bitmap, honoring cooperative cancellation inside ANN
+    /// graph work when `control` is supplied (Wave 2 v5 P1-02).
     #[allow(clippy::too_many_arguments)]
-    fn index_non_bitmap_secondary_into(
+    fn index_non_bitmap_secondary_into_controlled(
         &self,
         row: &Row,
         hot: &mut HotIndex,
@@ -5846,9 +5890,10 @@ impl Table {
         fm: &mut HashMap<u16, FmIndex>,
         sparse: &mut HashMap<u16, SparseIndex>,
         minhash: &mut HashMap<u16, MinHashIndex>,
-    ) {
+        control: Option<&crate::ExecutionControl>,
+    ) -> Result<()> {
         if row.deleted {
-            return;
+            return Ok(());
         }
         let effective = if self.column_keys.is_empty() {
             None
@@ -5877,7 +5922,7 @@ impl Table {
                     continue;
                 }
             }
-            index_into_single(
+            index_into_single_controlled(
                 idef,
                 &self.schema,
                 source,
@@ -5887,8 +5932,10 @@ impl Table {
                 fm,
                 sparse,
                 minhash,
-            );
+                control,
+            )?;
         }
+        Ok(())
     }
 
     /// Index non-Bitmap secondaries for `row` without touching HOT or Bitmap.
@@ -5976,9 +6023,21 @@ impl Table {
         &mut self,
         control: Option<&crate::ExecutionControl>,
     ) -> Result<()> {
-        self.learned_range = Arc::new(HashMap::new());
+        let next = self.stage_learned_ranges(control)?;
+        self.learned_range = Arc::new(next);
+        Ok(())
+    }
+
+    /// Stage replacement learned (PGM) range indexes into a local map without
+    /// mutating `self.learned_range`, honoring cooperative cancellation before
+    /// any read and on every column (Wave 2 v5 P1-02).
+    fn stage_learned_ranges(
+        &self,
+        control: Option<&crate::ExecutionControl>,
+    ) -> Result<HashMap<u16, ColumnLearnedRange>> {
+        let mut next_learned: HashMap<u16, ColumnLearnedRange> = HashMap::new();
         if self.run_refs.len() != 1 {
-            return Ok(());
+            return Ok(next_learned);
         }
         let cols: Vec<(u16, usize)> = self
             .schema
@@ -5997,7 +6056,10 @@ impl Table {
             })
             .collect();
         if cols.is_empty() {
-            return Ok(());
+            return Ok(next_learned);
+        }
+        if let Some(control) = control {
+            control.checkpoint()?;
         }
         // Build the PGM from the newest *visible* (non-tombstoned, snapshot-
         // eligible) row per RowId. The run's raw column pages also hold prior
@@ -6013,11 +6075,9 @@ impl Table {
         let mut reader = self.open_reader(self.run_refs[0].run_id)?;
         let (visible_positions, visible_rids) = reader.visible_positions_with_rids_at(snapshot)?;
         let row_ids: Vec<u64> = visible_rids.iter().map(|r| *r as u64).collect();
-        for (column_index, (cid, epsilon)) in cols.into_iter().enumerate() {
-            if column_index % 256 == 0 {
-                if let Some(control) = control {
-                    control.checkpoint()?;
-                }
+        for (cid, epsilon) in cols {
+            if let Some(control) = control {
+                control.checkpoint()?;
             }
             let ty = self
                 .schema
@@ -6038,7 +6098,7 @@ impl Table {
                                 columnar::validity_bit(&validity, p).then_some((data[p], r))
                             })
                             .collect();
-                        Arc::make_mut(&mut self.learned_range).insert(
+                        next_learned.insert(
                             cid,
                             ColumnLearnedRange::build_i64_with_epsilon(&pairs, epsilon),
                         );
@@ -6055,7 +6115,7 @@ impl Table {
                                 columnar::validity_bit(&validity, p).then_some((data[p], r))
                             })
                             .collect();
-                        Arc::make_mut(&mut self.learned_range).insert(
+                        next_learned.insert(
                             cid,
                             ColumnLearnedRange::build_f64_with_epsilon(&pairs, epsilon),
                         );
@@ -6064,7 +6124,7 @@ impl Table {
                 _ => {}
             }
         }
-        Ok(())
+        Ok(next_learned)
     }
 
     /// Phase 14.7: if the live indexes are known incomplete (after a bulk
@@ -6145,12 +6205,17 @@ impl Table {
         });
         control.checkpoint()?;
         let maintenance_epoch = self.current_epoch();
-        self.rebuild_indexes_from_runs_inner(Some(control))?;
-        self.build_learned_ranges_inner(Some(control))?;
+        // Wave 2 v5 P1-02: stage BOTH main derived indexes and `learned_range`
+        // locally so cancellation or `before_publish() == false` leaves every
+        // existing index family on `self` completely untouched.
+        let staged_indexes = self.stage_indexes_from_runs(Some(control))?;
+        let staged_learned = self.stage_learned_ranges(Some(control))?;
         control.checkpoint()?;
         if !before_publish() {
             return Err(MongrelError::Cancelled);
         }
+        self.publish_staged_indexes(staged_indexes);
+        self.learned_range = Arc::new(staged_learned);
         self.indexes_complete = true;
         self.checkpoint_indexes(maintenance_epoch);
         Ok((
@@ -6212,6 +6277,14 @@ impl Table {
     fn ensure_writable(&self) -> Result<()> {
         if self.read_only || matches!(self.wal, WalSink::ReadOnly) {
             return Err(MongrelError::ReadOnlyReplica);
+        }
+        if let WalSink::Shared(s) = &self.wal {
+            if s.detached.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(MongrelError::NotFound(format!(
+                    "table {} was dropped or replaced",
+                    self.table_id
+                )));
+            }
         }
         if self.durable_commit_failed {
             return Err(MongrelError::Other(
@@ -9369,6 +9442,15 @@ impl Table {
         // held commit with concurrent cross-table `transaction()` committers.
         let commit_lock = Arc::clone(&self.commit_lock);
         let _g = commit_lock.lock();
+        // Wave 2 v5 P0-03: re-check detachment under `commit_lock` before
+        // assigning an epoch or appending to the shared WAL so a dropped,
+        // replaced, or quarantined table handle can never acknowledge a commit.
+        if s.detached.load(Ordering::SeqCst) {
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                self.table_id
+            )));
+        }
         if self
             .pending_ops
             .iter()
@@ -9509,6 +9591,7 @@ impl Table {
         compression: crate::columnar::Compress,
         defer_index_checkpoint: bool,
     ) -> Result<(Epoch, bool)> {
+        self.ensure_writable()?;
         match controlled.as_ref() {
             Some((control, _)) => {
                 self.ensure_indexes_complete_controlled(control, || true)?;
@@ -22161,8 +22244,20 @@ fn index_bm25_version(index: &mut Bm25Index, definition: &IndexDef, schema: &Sch
     );
 }
 
+struct StagedIndexRebuild {
+    hot: HotIndex,
+    bitmap: HashMap<u16, BitmapIndex>,
+    ann: HashMap<u16, AnnIndex>,
+    fm: HashMap<u16, FmIndex>,
+    sparse: HashMap<u16, SparseIndex>,
+    minhash: HashMap<u16, MinHashIndex>,
+    bm25: HashMap<u16, Bm25Index>,
+    pending_bitmap_preimages: HashMap<u16, BitmapIndex>,
+    clear_reused_nonclustered_row_ids: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
-fn index_into(
+fn index_into_controlled(
     schema: &Schema,
     row: &Row,
     hot: &mut HotIndex,
@@ -22171,7 +22266,8 @@ fn index_into(
     fm: &mut HashMap<u16, FmIndex>,
     sparse: &mut HashMap<u16, SparseIndex>,
     minhash: &mut HashMap<u16, MinHashIndex>,
-) {
+    control: Option<&crate::ExecutionControl>,
+) -> Result<()> {
     for idef in &schema.indexes {
         let Some(val) = row.columns.get(&idef.column_id) else {
             if idef.kind == IndexKind::Ann {
@@ -22202,7 +22298,13 @@ fn index_into(
                             }
                         }
                         if eligible {
-                            a.insert_validated(v, row.row_id);
+                            if let Some(control) = control {
+                                a.insert_validated_with_checkpoint(v, row.row_id, || {
+                                    control.checkpoint()
+                                })?;
+                            } else {
+                                a.insert_validated(v, row.row_id);
+                            }
                             inserted = true;
                         }
                     }
@@ -22241,12 +22343,28 @@ fn index_into(
             hot.insert(pk_val.encode_key(), row.row_id);
         }
     }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn index_into(
+    schema: &Schema,
+    row: &Row,
+    hot: &mut HotIndex,
+    bitmap: &mut HashMap<u16, BitmapIndex>,
+    ann: &mut HashMap<u16, AnnIndex>,
+    fm: &mut HashMap<u16, FmIndex>,
+    sparse: &mut HashMap<u16, SparseIndex>,
+    minhash: &mut HashMap<u16, MinHashIndex>,
+) {
+    let _ = index_into_controlled(schema, row, hot, bitmap, ann, fm, sparse, minhash, None);
 }
 
 /// Index a row into a single specific index (used for partial indexes where
-/// only matching indexes should receive the row).
+/// only matching indexes should receive the row), honoring cooperative
+/// cancellation in ANN graph work when `control` is supplied.
 #[allow(clippy::too_many_arguments)]
-fn index_into_single(
+fn index_into_single_controlled(
     idef: &IndexDef,
     _schema: &Schema,
     row: &Row,
@@ -22256,14 +22374,15 @@ fn index_into_single(
     fm: &mut HashMap<u16, FmIndex>,
     sparse: &mut HashMap<u16, SparseIndex>,
     minhash: &mut HashMap<u16, MinHashIndex>,
-) {
+    control: Option<&crate::ExecutionControl>,
+) -> Result<()> {
     let Some(val) = row.columns.get(&idef.column_id) else {
         if idef.kind == IndexKind::Ann {
             if let Some(a) = ann.get_mut(&idef.column_id) {
                 a.invalidate_row(row.row_id);
             }
         }
-        return;
+        return Ok(());
     };
     match idef.kind {
         IndexKind::Bitmap => {
@@ -22286,7 +22405,13 @@ fn index_into_single(
                         }
                     }
                     if eligible {
-                        a.insert_validated(v, row.row_id);
+                        if let Some(control) = control {
+                            a.insert_validated_with_checkpoint(v, row.row_id, || {
+                                control.checkpoint()
+                            })?;
+                        } else {
+                            a.insert_validated(v, row.row_id);
+                        }
                         inserted = true;
                     }
                 }
@@ -22315,6 +22440,26 @@ fn index_into_single(
         }
         _ => {}
     }
+    Ok(())
+}
+
+/// Index a row into a single specific index (used for partial indexes where
+/// only matching indexes should receive the row).
+#[allow(clippy::too_many_arguments)]
+fn index_into_single(
+    idef: &IndexDef,
+    schema: &Schema,
+    row: &Row,
+    hot: &mut HotIndex,
+    bitmap: &mut HashMap<u16, BitmapIndex>,
+    ann: &mut HashMap<u16, AnnIndex>,
+    fm: &mut HashMap<u16, FmIndex>,
+    sparse: &mut HashMap<u16, SparseIndex>,
+    minhash: &mut HashMap<u16, MinHashIndex>,
+) {
+    let _ = index_into_single_controlled(
+        idef, schema, row, hot, bitmap, ann, fm, sparse, minhash, None,
+    );
 }
 
 /// Evaluate a partial-index predicate against a row. Supports the most common

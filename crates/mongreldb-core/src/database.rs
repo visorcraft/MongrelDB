@@ -1481,12 +1481,13 @@ impl DatabaseMountPins {
         snapshots: Arc<SnapshotRegistry>,
         backup_pins: Arc<Mutex<HashMap<(u64, u128), usize>>>,
         active_table_gens: Arc<Mutex<HashMap<u64, usize>>>,
+        detached: Arc<AtomicBool>,
     ) -> Self {
         Self {
             snapshots,
             backup_pins,
             active_table_gens,
-            detached: Arc::new(AtomicBool::new(false)),
+            detached,
         }
     }
 
@@ -1900,10 +1901,20 @@ impl TableHandle {
                 ));
             }
         }
+        // Wave 2 v5 P0-01: acquire `TableGenerationPin` + `fence(SeqCst)` +
+        // `is_detached()` BEFORE running `clone_read_generation_template_with_context`
+        // (which may rebuild indexes / open `.sr` files) so concurrent
+        // `drop_table` + `gc()`/`checkpoint()` cannot delete `tables/<id>/`
+        // under slow-path disk work.
+        let table_id = table.table_id();
+        let table_gen_pin = self
+            .mount_pins
+            .as_ref()
+            .map(|m| m.pin_table_generation(table_id));
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.is_detached() {
             return Err(MongrelError::NotFound(format!(
-                "table {} was dropped or replaced",
-                table.table_id()
+                "table {table_id} was dropped or replaced"
             )));
         }
         self.generation_metrics
@@ -1911,15 +1922,10 @@ impl TableHandle {
             .fetch_add(1, Ordering::Relaxed);
         let template = Arc::new(table.clone_read_generation_template_with_context(context)?);
         let snapshot = table.snapshot();
-        let table_id = table.table_id();
         let snapshot_guard = self
             .mount_pins
             .as_ref()
             .map(|m| m.snapshots.register_owned(snapshot.epoch));
-        let table_gen_pin = self
-            .mount_pins
-            .as_ref()
-            .map(|m| m.pin_table_generation(table_id));
         std::sync::atomic::fence(Ordering::SeqCst);
         if self.is_detached() {
             return Err(MongrelError::NotFound(format!(
@@ -4624,6 +4630,7 @@ impl Database {
                 ),
             };
             let tdir = table_root.io_path()?;
+            let detached = Arc::new(AtomicBool::new(false));
             let ctx = SharedCtx {
                 root_guard: Some(table_root),
                 epoch: Arc::clone(&epoch),
@@ -4643,6 +4650,7 @@ impl Database {
                     change_wake: change_wake.clone(),
                     lifecycle: Arc::clone(&lifecycle),
                     hlc: Arc::clone(&hlc),
+                    detached: Arc::clone(&detached),
                 }),
                 table_name: Some(entry.name.clone()),
                 auth: auth_checker.clone(),
@@ -4659,6 +4667,7 @@ impl Database {
                         Arc::clone(&snapshots),
                         Arc::clone(&backup_pins),
                         Arc::clone(&active_table_gens),
+                        detached,
                     ),
                 ),
             );
@@ -5969,6 +5978,7 @@ impl Database {
                 .create_directory_all_pinned(&table_relative)?,
         );
         let tdir = table_root.io_path()?;
+        let detached = Arc::new(AtomicBool::new(false));
         let ctx = SharedCtx {
             root_guard: Some(table_root),
             epoch: Arc::clone(&self.epoch),
@@ -5988,6 +5998,7 @@ impl Database {
                 change_wake: self.change_wake.clone(),
                 lifecycle: Arc::clone(&self.lifecycle),
                 hlc: Arc::clone(&self.hlc),
+                detached: Arc::clone(&detached),
             }),
             table_name: Some(entry.name.clone()),
             auth: self.table_auth_checker(),
@@ -6004,6 +6015,7 @@ impl Database {
                     Arc::clone(&self.snapshots),
                     Arc::clone(&self.backup_pins),
                     Arc::clone(&self.active_table_gens),
+                    detached,
                 ),
             ),
         );
@@ -7440,10 +7452,15 @@ impl Database {
             }
         }
 
+        // Wave 2 v5 P0-01: pin the table generation BEFORE running slow-path
+        // template/index build disk work so concurrent drop + gc/checkpoint
+        // cannot delete the table directory mid-rebuild.
+        let table_id = table.table_id();
+        let table_gen_pin = self.pin_table_generation(table_id);
+        std::sync::atomic::fence(Ordering::SeqCst);
         if handle.is_detached() {
             return Err(MongrelError::NotFound(format!(
-                "table {} was dropped or replaced",
-                table.table_id()
+                "table {table_id} was dropped or replaced"
             )));
         }
         handle
@@ -7468,8 +7485,6 @@ impl Database {
                 (snapshot, guard, snapshot.epoch)
             }
         };
-        let table_id = table.table_id();
-        let table_gen_pin = self.pin_table_generation(table_id);
         std::sync::atomic::fence(Ordering::SeqCst);
         if handle.is_detached() {
             return Err(MongrelError::NotFound(format!(
@@ -15521,10 +15536,12 @@ impl Database {
     /// Whether any mounted table has wall-clock TTL retention. SQL sessions
     /// use this to avoid epoch-keyed result caches that can outlive a cutoff.
     pub fn has_ttl_tables(&self) -> bool {
-        self.tables
-            .read()
-            .values()
-            .any(|table| table.lock().ttl().is_some())
+        // Wave 2 v5 P0-02: drop `self.tables.read()` before locking individual
+        // handles (and use shared `.read()`) so we never nest `tables -> table`.
+        let handles: Vec<_> = self.tables.read().values().cloned().collect();
+        handles
+            .into_iter()
+            .any(|table| table.read().ttl().is_some())
     }
 
     /// Resolve a live table id → mounted handle (used by the constraint
@@ -15793,6 +15810,7 @@ impl Database {
         );
         let tdir = table_root.io_path()?;
         let mut pending_table_dir = PendingTableDir::new(canonical_tdir);
+        let detached = Arc::new(AtomicBool::new(false));
         let ctx = SharedCtx {
             root_guard: Some(table_root),
             epoch: Arc::clone(&self.epoch),
@@ -15812,6 +15830,7 @@ impl Database {
                 change_wake: self.change_wake.clone(),
                 lifecycle: Arc::clone(&self.lifecycle),
                 hlc: Arc::clone(&self.hlc),
+                detached: Arc::clone(&detached),
             }),
             table_name: Some(name.to_string()),
             auth: self.table_auth_checker(),
@@ -15882,6 +15901,7 @@ impl Database {
                     Arc::clone(&self.snapshots),
                     Arc::clone(&self.backup_pins),
                     Arc::clone(&self.active_table_gens),
+                    detached,
                 ),
             ),
         );
@@ -16260,6 +16280,11 @@ impl Database {
             (build.table_id, replaced_table_id)
         };
 
+        // Wave 2 v5 P0-02: lock the published table BEFORE `commit_lock` (and
+        // never while holding `self.tables.read()`) to match mounted
+        // `table.lock() -> commit_lock` order and prevent AB-BA deadlocks.
+        let target_handle = self.tables.read().get(&table_id).cloned();
+        let mut target_guard = target_handle.as_ref().map(|h| h.lock());
         let _commit = self.commit_lock.lock();
         let epoch = self.epoch.assigned().next();
         let txn_id = self.alloc_txn_id()?;
@@ -16334,8 +16359,8 @@ impl Database {
         if let Some(replaced) = replaced {
             replaced.detach();
         }
-        if let Some(table) = self.tables.read().get(&table_id) {
-            table.lock().set_catalog_name(new_name.to_string());
+        if let Some(table) = target_guard.as_mut() {
+            table.set_catalog_name(new_name.to_string());
         }
         self.finish_durable_publish(epoch, &mut epoch_guard, &receipt, checkpoint)?;
         Ok(epoch)
@@ -16404,6 +16429,12 @@ impl Database {
             src.table_id
         };
 
+        // Wave 2 v5 P0-02: acquire target table lock BEFORE `commit_lock`
+        // (and after dropping `self.tables.read()`) so rename obeys canonical
+        // `table.lock() -> commit_lock` order and cannot AB-BA deadlock with
+        // concurrent mounted `handle.lock().commit()`.
+        let target_handle = self.tables.read().get(&table_id).cloned();
+        let mut target_guard = target_handle.as_ref().map(|h| h.lock());
         let commit_lock = Arc::clone(&self.commit_lock);
         let _c = commit_lock.lock();
         let epoch = self.epoch.bump_assigned();
@@ -16516,8 +16547,8 @@ impl Database {
         let checkpoint = self.checkpoint_catalog_after_durable(next_catalog);
         // The in-memory table object is keyed by table_id, not name, so it does
         // not move and live TableHandles remain valid.
-        if let Some(table) = self.tables.read().get(&table_id) {
-            table.lock().set_catalog_name(new_name.to_string());
+        if let Some(table) = target_guard.as_mut() {
+            table.set_catalog_name(new_name.to_string());
         }
         self.finish_durable_publish(epoch, &mut _epoch_guard, &receipt, checkpoint)?;
         Ok(epoch)
@@ -17993,22 +18024,13 @@ impl Database {
         if bad_tables.is_empty() {
             return Ok((Vec::new(), None));
         }
-        let _commit = self.commit_lock.lock();
-        control.checkpoint()?;
-        if !before_publish() {
-            return Err(MongrelError::Cancelled);
-        }
-        let maintenance_epoch = self.epoch.bump_assigned();
-        let mut epoch_guard = EpochGuard::new(self.epoch.as_ref(), maintenance_epoch);
-
-        let qdir = self.root.join("_quarantine");
-        crate::durable_file::create_directory(&qdir)?;
         let mut bad_tables = bad_tables.into_iter().collect::<Vec<_>>();
         bad_tables.sort_unstable();
 
-        // Quiesce every mounted target before catalog publication. Existing
-        // handle clones are marked unavailable in the publication callback so
-        // they cannot append to the shared WAL after their catalog entry drops.
+        // Wave 2 v5 P0-02: collect target handles (dropping `self.tables.read()`
+        // immediately) and acquire `table_guards` BEFORE `commit_lock`, matching
+        // canonical `table.lock() -> commit_lock` order to prevent AB-BA deadlocks
+        // against mounted `handle.lock().commit()`.
         let mut handles = self
             .tables
             .read()
@@ -18021,6 +18043,17 @@ impl Database {
             .iter()
             .map(|(table_id, handle)| (*table_id, handle.lock()))
             .collect::<Vec<_>>();
+
+        let _commit = self.commit_lock.lock();
+        control.checkpoint()?;
+        if !before_publish() {
+            return Err(MongrelError::Cancelled);
+        }
+        let maintenance_epoch = self.epoch.bump_assigned();
+        let mut epoch_guard = EpochGuard::new(self.epoch.as_ref(), maintenance_epoch);
+
+        let qdir = self.root.join("_quarantine");
+        crate::durable_file::create_directory(&qdir)?;
 
         let mut next_catalog = self.catalog.read().clone();
         for table_id in &bad_tables {
@@ -18076,13 +18109,20 @@ impl Database {
         // Release DOCTOR's own table guards and handle clones before moving
         // the directory. Windows refuses to rename files held open by the
         // final mounted Table instance.
+        drop(_commit);
         drop(table_guards);
         drop(handles);
 
         // The catalog drop is durable. Directory placement is secondary but
-        // still uses a write-through rename. A failure reports the known
-        // catalog outcome and leaves a harmless orphan under `tables/`.
+        // still uses a write-through rename. Wave 2 v5 P1-01: if any pre-DOCTOR
+        // `TableReadGeneration` is still live for `table_id`, defer directory
+        // cleanup to `gc()` / `checkpoint()` instead of renaming open run files
+        // underneath a live reader.
+        std::sync::atomic::fence(Ordering::SeqCst);
         for table_id in &bad_tables {
+            if self.has_active_table_generation(*table_id) {
+                continue;
+            }
             let source = self.root.join(TABLES_DIR).join(table_id.to_string());
             if source.exists() {
                 let destination = qdir.join(table_id.to_string());

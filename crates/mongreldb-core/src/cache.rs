@@ -1046,15 +1046,18 @@ impl<V: Clone> SingleFlight<V> {
                 };
                 if let Some(val) = peek_cache() {
                     guard.finish(FlightState::Completed(val.clone()));
+                    check_control()?;
                     return Ok((Some(val), false));
                 }
                 match compute() {
                     Ok(Some(val)) => {
                         guard.finish(FlightState::Completed(val.clone()));
+                        check_control()?;
                         Ok((Some(val), false))
                     }
                     Ok(None) => {
                         guard.finish(FlightState::Skipped);
+                        check_control()?;
                         Ok((None, false))
                     }
                     Err(err) => {
@@ -1096,9 +1099,12 @@ impl<V: Clone> SingleFlight<V> {
                     FlightState::Failed => {
                         check_control()?;
                         if let Some(val) = peek_cache() {
+                            check_control()?;
                             return Ok((Some(val), false));
                         }
-                        Ok((compute()?, false))
+                        let val = compute()?;
+                        check_control()?;
+                        Ok((val, false))
                     }
                     FlightState::InProgress => unreachable!("condvar exited while InProgress"),
                 }
@@ -2386,6 +2392,71 @@ mod tests {
                 Err(crate::MongrelError::Cancelled)
             ));
             let _ = leader.join().unwrap().unwrap();
+        }
+
+        // Wave 2 v5 P2-01: leader cancelled mid-compute STILL publishes
+        // `Completed` for healthy coalesced waiters, then returns `Err(Cancelled)`
+        // to the cancelled leader itself.
+        {
+            let sf_lcancel = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
+            let lkey = [0x66u8; 32];
+            let l_ctrl = crate::ExecutionControl::new(None);
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let rel = Arc::new((Mutex::new(false), Condvar::new()));
+            let rel_guard = SignalOnDrop::new(Arc::clone(&rel));
+            let leader = {
+                let sf = Arc::clone(&sf_lcancel);
+                let ctrl = l_ctrl.clone();
+                let entered = Arc::clone(&entered);
+                let rel = Arc::clone(&rel);
+                std::thread::spawn(move || {
+                    let _exit = SignalOnDrop::new(Arc::clone(&entered));
+                    sf.get_or_try_init::<crate::MongrelError>(
+                        lkey,
+                        Some(&ctrl),
+                        || None,
+                        || None,
+                        || {
+                            {
+                                let (l, cv) = &*entered;
+                                *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                                cv.notify_all();
+                            }
+                            let (l, cv) = &*rel;
+                            let guard = l.lock().unwrap_or_else(|e| e.into_inner());
+                            let (guard, timeout) = cv
+                                .wait_timeout_while(guard, Duration::from_secs(10), |go| !*go)
+                                .unwrap_or_else(|e| e.into_inner());
+                            assert!(*guard && !timeout.timed_out());
+                            Ok(Some(Arc::new(vec![0xABu8; 16])))
+                        },
+                    )
+                })
+            };
+            wait_flag(&entered, "p2-01 leader cancel mid-compute");
+            let healthy = {
+                let sf = Arc::clone(&sf_lcancel);
+                std::thread::spawn(move || {
+                    sf.get_or_try_init::<crate::MongrelError>(
+                        lkey,
+                        None,
+                        || None,
+                        || None,
+                        || unreachable!("healthy waiter should coalesce"),
+                    )
+                })
+            };
+            wait_until_waiters(&sf_lcancel, 1);
+            l_ctrl.cancel(crate::CancellationReason::ClientRequest);
+            drop(rel_guard);
+            assert!(matches!(
+                leader.join().unwrap(),
+                Err(crate::MongrelError::Cancelled)
+            ));
+            let (h_val, h_coalesced) = healthy.join().unwrap().unwrap();
+            assert!(h_coalesced);
+            assert_eq!(h_val.unwrap().as_slice(), &[0xABu8; 16]);
+            assert_eq!(sf_lcancel.inflight_len(), 0);
         }
     }
 }

@@ -76,7 +76,7 @@ impl Cipher for PlaintextCipher {
 
 mod aes {
     use super::{Cipher, MongrelError, Result};
-    use aes_gcm::aead::{Aead, Payload};
+    use aes_gcm::aead::{Aead, AeadInOut, Payload};
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 
     fn nonce_of(bytes: &[u8; 12]) -> &Nonce<aes_gcm::aead::consts::U12> {
@@ -102,6 +102,20 @@ mod aes {
                 cipher: Aes256Gcm::new_from_slice(key)
                     .map_err(|e| MongrelError::Encryption(format!("aes key init: {e}")))?,
             })
+        }
+
+        /// Decrypt and authenticate `buffer` (ciphertext || 16-byte tag)
+        /// in-place with `aad`, truncating the tag without any heap allocation
+        /// (Wave 2 v5 P0-04).
+        pub fn decrypt_page_in_place_with_aad(
+            &self,
+            nonce: &[u8; 12],
+            buffer: &mut Vec<u8>,
+            aad: &[u8],
+        ) -> Result<()> {
+            self.cipher
+                .decrypt_in_place(nonce_of(nonce), aad, buffer)
+                .map_err(|e| MongrelError::Decryption(format!("aes decrypt: {e}")))
         }
     }
 
@@ -516,6 +530,24 @@ mod key {
     }
 
     /// Decrypt and authenticate one v8 global-index section or directory with
+    /// AES-256-GCM + AAD in-place inside a fallibly allocated buffer (zero
+    /// extra payload-sized allocation, Wave 2 v5 P0-04).
+    pub fn decrypt_section_in_place_with_aad(
+        key: &[u8; DEK_LEN],
+        nonce: &[u8; 12],
+        buffer: &mut Vec<u8>,
+        aad: &[u8],
+    ) -> Result<()> {
+        if buffer.len() < 16 {
+            return Err(MongrelError::Decryption(
+                "section ciphertext too short".into(),
+            ));
+        }
+        let cipher = crate::encryption::AesCipher::new(&key[..])?;
+        cipher.decrypt_page_in_place_with_aad(nonce, buffer, aad)
+    }
+
+    /// Decrypt and authenticate one v8 global-index section or directory with
     /// AES-256-GCM + AAD.
     pub fn decrypt_section_with_aad(
         key: &[u8; DEK_LEN],
@@ -723,11 +755,11 @@ mod key {
 }
 
 pub use key::{
-    build_page_nonce, build_run_cipher, decrypt_blob, decrypt_section_with_aad, derive_v8_idx_keys,
-    encrypt_blob, encrypt_section_with_aad, generate_dek, hmac_token, ope_token_f64, ope_token_i64,
-    random_nonce_prefix, random_salt, run_metadata_mac, setup_run_encryption, v8_directory_mac,
-    ColumnKeyDescriptor, EncryptionDescriptor, Kek, ALGO_AES_GCM, SALT_LEN, SCHEME_HMAC_EQ,
-    SCHEME_OPE_RANGE,
+    build_page_nonce, build_run_cipher, decrypt_blob, decrypt_section_in_place_with_aad,
+    decrypt_section_with_aad, derive_v8_idx_keys, encrypt_blob, encrypt_section_with_aad,
+    generate_dek, hmac_token, ope_token_f64, ope_token_i64, random_nonce_prefix, random_salt,
+    run_metadata_mac, setup_run_encryption, v8_directory_mac, ColumnKeyDescriptor,
+    EncryptionDescriptor, Kek, ALGO_AES_GCM, SALT_LEN, SCHEME_HMAC_EQ, SCHEME_OPE_RANGE,
 };
 
 /// Per-run encryption material assembled at write/read time: the page cipher
