@@ -40,12 +40,26 @@ where
             formatter.write_str("a byte buffer")
         }
 
-        fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E> {
-            Ok(v.to_vec())
+        fn visit_borrowed_bytes<E>(self, v: &'de [u8]) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let mut out = Vec::new();
+            out.try_reserve_exact(v.len())
+                .map_err(|_| E::custom("FM byte buffer allocation limit exceeded"))?;
+            out.extend_from_slice(v);
+            Ok(out)
         }
 
-        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E> {
-            Ok(v.to_vec())
+        fn visit_bytes<E>(self, v: &[u8]) -> Result<Self::Value, E>
+        where
+            E: serde::de::Error,
+        {
+            let mut out = Vec::new();
+            out.try_reserve_exact(v.len())
+                .map_err(|_| E::custom("FM byte buffer allocation limit exceeded"))?;
+            out.extend_from_slice(v);
+            Ok(out)
         }
 
         fn visit_byte_buf<E>(self, v: Vec<u8>) -> Result<Self::Value, E> {
@@ -57,8 +71,13 @@ where
             A: serde::de::SeqAccess<'de>,
         {
             let cap = seq.size_hint().unwrap_or(0).min(MAX_BWT_PREALLOC_BYTES);
-            let mut out = Vec::with_capacity(cap);
+            let mut out = Vec::new();
+            out.try_reserve_exact(cap)
+                .map_err(|_| serde::de::Error::custom("FM byte seq allocation limit exceeded"))?;
             while let Some(b) = seq.next_element()? {
+                out.try_reserve(1).map_err(|_| {
+                    serde::de::Error::custom("FM byte seq growth allocation limit exceeded")
+                })?;
                 out.push(b);
             }
             Ok(out)
@@ -432,16 +451,26 @@ impl WaveletTree {
         if self.nodes.is_empty() {
             return expected_len == 0;
         }
-        let mut visited = vec![false; self.nodes.len()];
-        if !validate_flat_wt_node(&self.nodes, &mut visited, 0, expected_len, 0, 256, 0) {
+        // Wave 2 v4 P0-02: zero-allocation stack-fixed `visited` array.
+        let mut visited = [false; MAX_WT_NODES];
+        if !validate_flat_wt_node(
+            &self.nodes,
+            &mut visited[..self.nodes.len()],
+            0,
+            expected_len,
+            0,
+            256,
+            0,
+        ) {
             return false;
         }
-        visited.into_iter().all(|v| v)
+        visited[..self.nodes.len()].iter().all(|&v| v)
     }
 
     /// Sequentially verify that every bit of every wavelet node matches `bwt`
     /// (in addition to `self.validate(bwt.len())` verifying node bounds,
-    /// trailing zero bits, and every `rank_prefix` popcount table).
+    /// trailing zero bits, and every `rank_prefix` popcount table) with zero
+    /// heap allocations (Wave 2 v4 P0-02).
     fn validate_against_bwt(&self, bwt: &[u8]) -> bool {
         if !self.validate(bwt.len()) {
             return false;
@@ -449,7 +478,7 @@ impl WaveletTree {
         if self.nodes.is_empty() {
             return bwt.is_empty();
         }
-        let mut cursors = vec![0usize; self.nodes.len()];
+        let mut cursors = [0usize; MAX_WT_NODES];
         for &ch in bwt {
             let sym = u16::from(ch);
             let mut idx = 0usize;
@@ -473,7 +502,7 @@ impl WaveletTree {
                 idx = next as usize;
             }
         }
-        cursors
+        cursors[..self.nodes.len()]
             .iter()
             .zip(self.nodes.iter())
             .all(|(&c, node)| c == node.len as usize)
@@ -511,11 +540,28 @@ fn validate_flat_wt_node(
             return false;
         }
     }
-    let expected_prefix = build_rank_prefix(&node.bits, expected_len);
-    if node.rank_prefix != expected_prefix {
+    // Wave 2 v4 P0-02: verify `rank_prefix` streaming in O(1) stack space with
+    // zero heap allocation (eliminating panicking `build_rank_prefix`).
+    let total_blocks = expected_len.div_ceil(RANK_BLOCK_BITS);
+    if node.rank_prefix.len() != total_blocks + 1 || node.rank_prefix[0] != 0 {
         return false;
     }
-    let total_ones = *node.rank_prefix.last().unwrap() as usize;
+    let mut acc = 0u32;
+    let n_words = node.bits.len();
+    for b in 0..total_blocks {
+        let w_start = b * RANK_BLOCK_WORDS;
+        let w_end = (w_start + RANK_BLOCK_WORDS).min(n_words);
+        for w in &node.bits[w_start..w_end] {
+            acc = match acc.checked_add(w.count_ones()) {
+                Some(next) => next,
+                None => return false,
+            };
+        }
+        if node.rank_prefix[b + 1] != acc {
+            return false;
+        }
+    }
+    let total_ones = acc as usize;
     if total_ones > expected_len {
         return false;
     }
@@ -627,10 +673,6 @@ fn try_build_rank_prefix(bits: &[u64], len: usize) -> crate::Result<Vec<u32>> {
         prefix.push(acc);
     }
     Ok(prefix)
-}
-
-fn build_rank_prefix(bits: &[u64], len: usize) -> Vec<u32> {
-    try_build_rank_prefix(bits, len).expect("rank_prefix allocation failed")
 }
 
 /// `rank1` in `O(1)`: block prefix + popcount of the ≤`RANK_BLOCK_WORDS` words
@@ -1161,6 +1203,179 @@ pub(crate) struct PersistedFmSegment {
     init_invocations: std::sync::atomic::AtomicUsize,
 }
 
+/// Fallible wire-compatible decoder for persisted `FmSegmentSnapshot` payloads
+/// encoded by `bincode::serialize` (little-endian fixint, trailing bytes
+/// rejected). Every vector allocation checks remaining input bounds FIRST and
+/// uses `try_reserve_exact` (`ResourceLimitExceeded`) so persisted FM recovery
+/// and checkpoint collapse never abort on OOM (Wave 2 v4 P0-03).
+fn decode_fm_segment_snapshot_fallible(bytes: &[u8]) -> crate::Result<FmSegmentSnapshot> {
+    struct Cursor<'a> {
+        buf: &'a [u8],
+    }
+
+    impl<'a> Cursor<'a> {
+        fn corrupt() -> crate::MongrelError {
+            crate::MongrelError::InvalidArgument(
+                "persisted FM segment payload failed bounded decode".into(),
+            )
+        }
+
+        fn take(&mut self, n: usize) -> crate::Result<&'a [u8]> {
+            if self.buf.len() < n {
+                return Err(Self::corrupt());
+            }
+            let (head, tail) = self.buf.split_at(n);
+            self.buf = tail;
+            Ok(head)
+        }
+
+        fn read_u8(&mut self) -> crate::Result<u8> {
+            Ok(self.take(1)?[0])
+        }
+
+        fn read_bool(&mut self) -> crate::Result<bool> {
+            match self.read_u8()? {
+                0 => Ok(false),
+                1 => Ok(true),
+                _ => Err(Self::corrupt()),
+            }
+        }
+
+        fn read_u16(&mut self) -> crate::Result<u16> {
+            let b = self.take(2)?;
+            Ok(u16::from_le_bytes([b[0], b[1]]))
+        }
+
+        fn read_u32(&mut self) -> crate::Result<u32> {
+            let b = self.take(4)?;
+            Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        }
+
+        fn read_u64(&mut self) -> crate::Result<u64> {
+            let b = self.take(8)?;
+            Ok(u64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]))
+        }
+
+        fn read_checked_len(&mut self, min_elem_bytes: usize) -> crate::Result<usize> {
+            let raw = self.read_u64()?;
+            let len = usize::try_from(raw).map_err(|_| Self::corrupt())?;
+            let min_total = len.checked_mul(min_elem_bytes).ok_or_else(Self::corrupt)?;
+            if min_total > self.buf.len() {
+                return Err(Self::corrupt());
+            }
+            Ok(len)
+        }
+
+        fn read_bytes(&mut self, resource: &'static str) -> crate::Result<Vec<u8>> {
+            let len = self.read_checked_len(1)?;
+            let slice = self.take(len)?;
+            try_clone_slice(slice, resource)
+        }
+
+        fn read_u32_vec(&mut self, resource: &'static str) -> crate::Result<Vec<u32>> {
+            let len = self.read_checked_len(4)?;
+            let slice = self.take(len * 4)?;
+            let mut out = try_alloc_vec(len, resource)?;
+            for &chunk in slice.as_chunks::<4>().0 {
+                out.push(u32::from_le_bytes(chunk));
+            }
+            Ok(out)
+        }
+
+        fn read_u64_vec(&mut self, resource: &'static str) -> crate::Result<Vec<u64>> {
+            let len = self.read_checked_len(8)?;
+            let slice = self.take(len * 8)?;
+            let mut out = try_alloc_vec(len, resource)?;
+            for &chunk in slice.as_chunks::<8>().0 {
+                out.push(u64::from_le_bytes(chunk));
+            }
+            Ok(out)
+        }
+
+        fn read_row_id_vec(&mut self, resource: &'static str) -> crate::Result<Vec<RowId>> {
+            let len = self.read_checked_len(8)?;
+            let slice = self.take(len * 8)?;
+            let mut out = try_alloc_vec(len, resource)?;
+            for &chunk in slice.as_chunks::<8>().0 {
+                out.push(RowId(u64::from_le_bytes(chunk)));
+            }
+            Ok(out)
+        }
+    }
+
+    let mut c = Cursor { buf: bytes };
+    let variant = c.read_u32()?;
+    let snap = match variant {
+        0 => {
+            let doc_start = c.read_u32_vec("FM persisted doc_start")?;
+            let doc_rids = c.read_row_id_vec("FM persisted doc_rids")?;
+            let bwt = c.read_bytes("FM persisted bwt")?;
+            let c_table = c.read_u32_vec("FM persisted C table")?;
+            // WaveletTree { nodes: Vec<WtNode> }
+            let node_count = c.read_checked_len(28)?;
+            if node_count > MAX_WT_NODES {
+                return Err(Cursor::corrupt());
+            }
+            let mut nodes = try_alloc_vec(node_count, "FM persisted wavelet nodes")?;
+            for _ in 0..node_count {
+                let lo = c.read_u16()?;
+                let hi = c.read_u16()?;
+                let len = c.read_u32()?;
+                let bits = c.read_u64_vec("FM persisted wavelet bits")?;
+                let rank_prefix = c.read_u32_vec("FM persisted wavelet rank_prefix")?;
+                let left = c.read_u16()?;
+                let right = c.read_u16()?;
+                nodes.push(WtNode {
+                    lo,
+                    hi,
+                    len,
+                    bits,
+                    rank_prefix,
+                    left,
+                    right,
+                });
+            }
+            let sa_sample = c.read_u32_vec("FM persisted sa_sample")?;
+            let n = c.read_u32()?;
+            let primary_row = c.read_u32()?;
+            let term = c.read_u8()?;
+            let sep = c.read_u8()?;
+            let sentinels_unique = c.read_bool()?;
+            FmSegmentSnapshot::Built(Built {
+                doc_start,
+                doc_rids,
+                bwt,
+                c: c_table,
+                wave: WaveletTree { nodes },
+                sa_sample,
+                n,
+                primary_row,
+                term,
+                sep,
+                sentinels_unique,
+            })
+        }
+        1 => {
+            // Each `(Vec<u8>, RowId)` occupies at least 8 (len) + 8 (RowId) = 16 bytes.
+            let doc_count = c.read_checked_len(16)?;
+            let mut docs = try_alloc_vec(doc_count, "FM persisted DocsOnly table")?;
+            for _ in 0..doc_count {
+                let text = c.read_bytes("FM persisted DocsOnly payload")?;
+                let rid = RowId(c.read_u64()?);
+                docs.push((text, rid));
+            }
+            FmSegmentSnapshot::DocsOnly { docs }
+        }
+        _ => return Err(Cursor::corrupt()),
+    };
+    if !c.buf.is_empty() {
+        return Err(Cursor::corrupt());
+    }
+    Ok(snap)
+}
+
 impl PersistedFmSegment {
     pub(crate) fn new(
         section_file: Arc<crate::global_idx::section::SectionFile>,
@@ -1207,14 +1422,11 @@ impl PersistedFmSegment {
     }
 
     /// Decode and verify a persisted segment into its snapshot without cloning
-    /// or publishing into `loaded` (used for checkpoint rewrites).
+    /// or publishing into `loaded` (used for checkpoint rewrites). Uses the
+    /// fallible wire decoder (`try_reserve_exact` everywhere, Wave 2 v4 P0-03).
     fn decode_verified_snapshot(&self) -> crate::Result<FmSegmentSnapshot> {
         let raw = self.section_file.read_section(&self.section_desc)?;
-        let snap: FmSegmentSnapshot = crate::global_idx::decode_bounded(&raw).ok_or_else(|| {
-            crate::MongrelError::InvalidArgument(
-                "persisted FM segment payload failed bounded decode".into(),
-            )
-        })?;
+        let snap = decode_fm_segment_snapshot_fallible(&raw)?;
         let actual_meta = snap.meta(self.meta.segment_ordinal);
         if actual_meta != self.meta {
             return Err(crate::MongrelError::InvalidArgument(
@@ -1267,14 +1479,11 @@ impl PersistedFmSegment {
     /// Read, verify on-disk section integrity, and recover raw documents in a
     /// single linear inverse-LF pass (Wave 2 P1.6) without caching raw docs or
     /// warming `loaded`. Always reads and validates the persisted section from
-    /// disk even if `loaded` was previously warmed by `locate()` (Wave 2 P1-05).
+    /// disk even if `loaded` was previously warmed by `locate()` (Wave 2 P1-05),
+    /// using fallible `try_reserve_exact` decoding throughout (Wave 2 v4 P0-03).
     fn decode_and_recover_docs(&self) -> crate::Result<Vec<(Vec<u8>, RowId)>> {
         let raw = self.section_file.read_section(&self.section_desc)?;
-        let snap: FmSegmentSnapshot = crate::global_idx::decode_bounded(&raw).ok_or_else(|| {
-            crate::MongrelError::InvalidArgument(
-                "persisted FM segment payload failed bounded decode".into(),
-            )
-        })?;
+        let snap = decode_fm_segment_snapshot_fallible(&raw)?;
         let actual_meta = snap.meta(self.meta.segment_ordinal);
         if actual_meta != self.meta {
             return Err(crate::MongrelError::InvalidArgument(
@@ -3464,5 +3673,65 @@ mod tests {
             fm.try_docs().is_err(),
             "warm loaded segment must NOT bypass on-disk section integrity check on recovery"
         );
+    }
+
+    #[test]
+    fn fallible_fm_snapshot_decoder_matches_bincode_and_rejects_malformed_inputs() {
+        // Wave 2 v4 P0-03: verify wire-exact parity between `bincode::serialize`
+        // and `decode_fm_segment_snapshot_fallible` on both `Built` and
+        // `DocsOnly` variants, plus fail-closed rejection on corruption.
+        let mut built_idx = FmIndex::new();
+        built_idx.insert(b"alpha beta gamma".to_vec(), RowId(11));
+        built_idx.insert(b"delta epsilon zeta".to_vec(), RowId(22));
+        let built_snaps = built_idx.try_segment_snapshots().unwrap();
+        assert_eq!(built_snaps.len(), 1);
+        let built_bytes = bincode::serialize(&built_snaps[0]).unwrap();
+        let decoded_built = decode_fm_segment_snapshot_fallible(&built_bytes).unwrap();
+        assert_eq!(
+            bincode::serialize(&decoded_built).unwrap(),
+            built_bytes,
+            "Built fallible decode must round-trip byte-for-byte"
+        );
+        let FmSegmentSnapshot::Built(ref b) = decoded_built else {
+            panic!("expected Built variant");
+        };
+        assert!(b.validate());
+
+        // DocsOnly (uses all 256 distinct bytes).
+        let all_bytes: Vec<u8> = (0u8..=255).collect();
+        let docs_only_snap = FmSegmentSnapshot::DocsOnly {
+            docs: vec![(all_bytes.clone(), RowId(99))],
+        };
+        let docs_only_bytes = bincode::serialize(&docs_only_snap).unwrap();
+        let decoded_docs = decode_fm_segment_snapshot_fallible(&docs_only_bytes).unwrap();
+        assert_eq!(
+            bincode::serialize(&decoded_docs).unwrap(),
+            docs_only_bytes,
+            "DocsOnly fallible decode must round-trip byte-for-byte"
+        );
+
+        // Trailing byte rejected.
+        let mut with_trailing = built_bytes.clone();
+        with_trailing.push(0xAA);
+        assert!(decode_fm_segment_snapshot_fallible(&with_trailing).is_err());
+
+        // Truncated payload rejected.
+        assert!(
+            decode_fm_segment_snapshot_fallible(&built_bytes[..built_bytes.len() - 1]).is_err()
+        );
+
+        // Bogus variant discriminant rejected.
+        assert!(decode_fm_segment_snapshot_fallible(&99u32.to_le_bytes()).is_err());
+
+        // Bogus huge length prefix (`u64::MAX`) rejected without attempting allocation!
+        let mut bogus_len = Vec::new();
+        bogus_len.extend_from_slice(&1u32.to_le_bytes()); // DocsOnly
+        bogus_len.extend_from_slice(&u64::MAX.to_le_bytes());
+        assert!(decode_fm_segment_snapshot_fallible(&bogus_len).is_err());
+
+        // Invalid bool byte (`2u8`) at end of `Built` rejected.
+        let mut bad_bool = built_bytes;
+        *bad_bool.last_mut().unwrap() = 2u8;
+        assert!(decode_fm_segment_snapshot_fallible(&bad_bool).is_err());
     }
 }

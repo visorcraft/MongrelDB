@@ -1004,11 +1004,14 @@ impl<V: Clone> SingleFlight<V> {
         mut peek_cache: impl FnMut() -> Option<V>,
         mut compute: impl FnMut() -> Result<Option<V>, E>,
     ) -> Result<(Option<V>, bool), E> {
+        // Wave 2 v4 P1-04: honor BOTH an explicit `control` AND any active
+        // thread-local `ExecutionControl` scope (so an explicit control can
+        // never mask a cancelled or earlier-deadline TLS scope).
         let check_control = || -> Result<(), E> {
-            match control {
-                Some(c) => c.checkpoint().map_err(E::from),
-                None => crate::ExecutionControl::current_checkpoint().map_err(E::from),
+            if let Some(c) = control {
+                c.checkpoint().map_err(E::from)?;
             }
+            crate::ExecutionControl::current_checkpoint().map_err(E::from)
         };
         check_control()?;
         if let Some(val) = try_cache_get() {
@@ -1065,11 +1068,15 @@ impl<V: Clone> SingleFlight<V> {
                     let mut state = slot.state.lock();
                     while matches!(*state, FlightState::InProgress) {
                         check_control()?;
-                        let wait = control
-                            .and_then(crate::ExecutionControl::remaining_duration)
-                            .or_else(crate::ExecutionControl::current_remaining_duration)
-                            .unwrap_or(std::time::Duration::from_millis(5))
-                            .min(std::time::Duration::from_millis(5));
+                        let wait = [
+                            control.and_then(crate::ExecutionControl::remaining_duration),
+                            crate::ExecutionControl::current_remaining_duration(),
+                        ]
+                        .into_iter()
+                        .flatten()
+                        .min()
+                        .unwrap_or(std::time::Duration::from_millis(5))
+                        .min(std::time::Duration::from_millis(5));
                         if wait.is_zero() {
                             check_control()?;
                         }
@@ -1986,33 +1993,58 @@ mod tests {
             leader_in_compute.load(Ordering::SeqCst),
             "leader exited before entering single-flight compute"
         );
+        let (explicit_tx, explicit_rx) = std::sync::mpsc::channel();
         let explicit_ctrl = crate::ExecutionControl::new(None);
         let explicit_waiter = {
             let sf = Arc::clone(&sf_cancel);
             let ctrl = explicit_ctrl.clone();
             std::thread::spawn(move || {
-                sf.get_or_try_init::<crate::MongrelError>(
+                let res = sf.get_or_try_init::<crate::MongrelError>(
                     cancel_key,
                     Some(&ctrl),
                     || None,
                     || None,
                     || unreachable!("waiter should not become leader"),
-                )
+                );
+                let _ = explicit_tx.send(res);
             })
         };
+        let (tls_tx, tls_rx) = std::sync::mpsc::channel();
         let tls_ctrl = crate::ExecutionControl::new(None);
         let tls_waiter = {
             let sf = Arc::clone(&sf_cancel);
             let ctrl = tls_ctrl.clone();
             std::thread::spawn(move || {
                 let _scope = crate::ExecutionControl::enter_opt(Some(&ctrl));
-                sf.get_or_try_init::<crate::MongrelError>(
+                let res = sf.get_or_try_init::<crate::MongrelError>(
                     cancel_key,
                     None,
                     || None,
                     || None,
                     || unreachable!("waiter should not become leader"),
-                )
+                );
+                let _ = tls_tx.send(res);
+            })
+        };
+        // Wave 2 v4 P1-04: explicit non-cancelled control MUST NOT mask an
+        // active cancelled TLS scope OR an earlier TLS deadline!
+        let (both_cancel_tx, both_cancel_rx) = std::sync::mpsc::channel();
+        let both_explicit_ctrl = crate::ExecutionControl::with_timeout(Duration::from_secs(60));
+        let both_tls_ctrl = crate::ExecutionControl::new(None);
+        let both_cancel_waiter = {
+            let sf = Arc::clone(&sf_cancel);
+            let e_ctrl = both_explicit_ctrl.clone();
+            let t_ctrl = both_tls_ctrl.clone();
+            std::thread::spawn(move || {
+                let _scope = crate::ExecutionControl::enter_opt(Some(&t_ctrl));
+                let res = sf.get_or_try_init::<crate::MongrelError>(
+                    cancel_key,
+                    Some(&e_ctrl),
+                    || None,
+                    || None,
+                    || unreachable!("combined waiter should not become leader"),
+                );
+                let _ = both_cancel_tx.send(res);
             })
         };
         let healthy_waiter = {
@@ -2027,41 +2059,82 @@ mod tests {
                 )
             })
         };
-        // Wave 2 v3 P2-02: register the 3 non-deadline waiters deterministically
-        // first, then create `deadline_ctrl` INSIDE the deadline worker thread
-        // so thread-scheduling latency can never expire the timer pre-entry.
-        wait_until_waiters(&sf_cancel, 3);
+        // Wave 2 v4 P2-02: register all 4 non-deadline waiters deterministically
+        // first, then test deadline waiters using bounded channel waits without
+        // racing a short timeout against `wait_until_waiters` (and always
+        // release `leader_release_guard` before calling `.join()`!).
+        wait_until_waiters(&sf_cancel, 4);
+        let (dl_tx, dl_rx) = std::sync::mpsc::channel();
         let deadline_waiter = {
             let sf = Arc::clone(&sf_cancel);
             std::thread::spawn(move || {
                 let deadline_ctrl =
-                    crate::ExecutionControl::with_timeout(Duration::from_millis(80));
-                sf.get_or_try_init::<crate::MongrelError>(
+                    crate::ExecutionControl::with_timeout(Duration::from_millis(30));
+                let res = sf.get_or_try_init::<crate::MongrelError>(
                     cancel_key,
                     Some(&deadline_ctrl),
                     || None,
                     || None,
                     || unreachable!("waiter should not become leader"),
-                )
+                );
+                let _ = dl_tx.send(res);
             })
         };
-        wait_until_waiters(&sf_cancel, 4);
+        let (both_dl_tx, both_dl_rx) = std::sync::mpsc::channel();
+        let both_deadline_waiter = {
+            let sf = Arc::clone(&sf_cancel);
+            std::thread::spawn(move || {
+                let long_explicit = crate::ExecutionControl::with_timeout(Duration::from_secs(60));
+                let short_tls = crate::ExecutionControl::with_timeout(Duration::from_millis(30));
+                let _scope = crate::ExecutionControl::enter_opt(Some(&short_tls));
+                let res = sf.get_or_try_init::<crate::MongrelError>(
+                    cancel_key,
+                    Some(&long_explicit),
+                    || None,
+                    || None,
+                    || unreachable!("combined deadline waiter should not become leader"),
+                );
+                let _ = both_dl_tx.send(res);
+            })
+        };
         explicit_ctrl.cancel(crate::CancellationReason::ClientRequest);
         tls_ctrl.cancel(crate::CancellationReason::ClientRequest);
+        both_tls_ctrl.cancel(crate::CancellationReason::ClientRequest);
+
+        let explicit_res = explicit_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("explicit waiter timed out while leader held");
+        let tls_res = tls_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("tls waiter timed out while leader held");
+        let both_cancel_res = both_cancel_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("explicit+tls waiter timed out while leader held");
+        let dl_res = dl_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("deadline waiter timed out while leader held");
+        let both_dl_res = both_dl_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("explicit(60s)+tls(30ms) waiter timed out while leader held");
+
+        // Release the leader BEFORE joining any threads so no thread can hang.
+        drop(leader_release_guard);
+        explicit_waiter.join().unwrap();
+        tls_waiter.join().unwrap();
+        both_cancel_waiter.join().unwrap();
+        deadline_waiter.join().unwrap();
+        both_deadline_waiter.join().unwrap();
+        assert!(matches!(explicit_res, Err(crate::MongrelError::Cancelled)));
+        assert!(matches!(tls_res, Err(crate::MongrelError::Cancelled)));
         assert!(matches!(
-            explicit_waiter.join().unwrap(),
+            both_cancel_res,
             Err(crate::MongrelError::Cancelled)
         ));
+        assert!(matches!(dl_res, Err(crate::MongrelError::DeadlineExceeded)));
         assert!(matches!(
-            tls_waiter.join().unwrap(),
-            Err(crate::MongrelError::Cancelled)
-        ));
-        assert!(matches!(
-            deadline_waiter.join().unwrap(),
+            both_dl_res,
             Err(crate::MongrelError::DeadlineExceeded)
         ));
-        // Leader and healthy waiter STILL succeed cleanly!
-        drop(leader_release_guard);
         assert_eq!(
             leader_handle.join().unwrap().unwrap().0.unwrap().as_slice(),
             &[5u8; 32]
@@ -2241,6 +2314,16 @@ mod tests {
                 || unreachable!("pre-cancelled TLS hit must not compute"),
             );
             assert!(matches!(warm_hit_tls, Err(crate::MongrelError::Cancelled)));
+            // Explicit non-cancelled control MUST NOT mask cancelled TLS on cache hit either.
+            let active_explicit = crate::ExecutionControl::new(None);
+            let warm_hit_both = sf_cancelled.get_or_try_init::<crate::MongrelError>(
+                [0x65u8; 32],
+                Some(&active_explicit),
+                || Some(Arc::new(vec![3u8; 8])),
+                || None,
+                || unreachable!("explicit+cancelled TLS hit must not compute"),
+            );
+            assert!(matches!(warm_hit_both, Err(crate::MongrelError::Cancelled)));
         }
         // Cancel waiter right before leader finishes with `Completed` and `Skipped`.
         for (tag, return_some) in [(0x63u8, true), (0x64u8, false)] {

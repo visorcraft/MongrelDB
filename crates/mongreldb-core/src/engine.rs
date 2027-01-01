@@ -6091,6 +6091,23 @@ impl Table {
         Ok(())
     }
 
+    /// Complete derived indexes cooperatively when an [`AiExecutionContext`]
+    /// is supplied, entering its [`ExecutionControl`] scope and checkpointing
+    /// before any rebuild work so direct `Table` entry points never ignore
+    /// caller cancellation or deadlines (Wave 2 v4 P1-03).
+    pub(crate) fn ensure_indexes_complete_for_context(
+        &mut self,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<()> {
+        let Some(context) = context else {
+            return self.ensure_indexes_complete();
+        };
+        let _exec_scope = crate::ExecutionControl::enter_opt(Some(context.control()));
+        context.checkpoint()?;
+        self.ensure_indexes_complete_controlled(context.control(), || true)?;
+        Ok(())
+    }
+
     /// Rebuild derived indexes cooperatively, publishing their checkpoint only
     /// after `before_publish` succeeds.
     #[doc(hidden)]
@@ -11441,8 +11458,11 @@ impl Table {
         allowed: Option<&std::collections::HashSet<RowId>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::RetrieverHit>> {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         self.require_select()?;
-        self.ensure_indexes_complete()?;
+        self.ensure_indexes_complete_for_context(context)?;
         self.validate_retriever(retriever)?;
         self.retrieve_filtered(retriever, snapshot, None, allowed, None, context)
     }
@@ -11454,8 +11474,11 @@ impl Table {
         authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::RetrieverHit>> {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         self.require_select()?;
-        self.ensure_indexes_complete()?;
+        self.ensure_indexes_complete_for_context(context)?;
         self.retrieve_at_with_candidate_authorization_on_generation(
             retriever,
             snapshot,
@@ -14126,7 +14149,10 @@ impl Table {
         authorized: Option<&std::collections::HashSet<RowId>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::SearchHit>> {
-        self.ensure_indexes_complete()?;
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
+        self.ensure_indexes_complete_for_context(context)?;
         self.search_at_with_filters_and_context(request, snapshot, authorized, None, context, None)
     }
 
@@ -14137,7 +14163,10 @@ impl Table {
         authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::SearchHit>> {
-        self.ensure_indexes_complete()?;
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
+        self.ensure_indexes_complete_for_context(context)?;
         self.search_at_with_filters_and_context(
             request,
             snapshot,
@@ -15085,7 +15114,10 @@ impl Table {
         allowed: Option<&std::collections::HashSet<RowId>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::AnnRerankHit>> {
-        self.ensure_indexes_complete()?;
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
+        self.ensure_indexes_complete_for_context(context)?;
         self.ann_rerank_at_with_filters_and_context(request, snapshot, allowed, None, context)
     }
 
@@ -15096,7 +15128,10 @@ impl Table {
         authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::AnnRerankHit>> {
-        self.ensure_indexes_complete()?;
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
+        self.ensure_indexes_complete_for_context(context)?;
         self.ann_rerank_at_with_filters_and_context(request, snapshot, None, authorization, context)
     }
 
@@ -15323,7 +15358,10 @@ impl Table {
         allowed: Option<&std::collections::HashSet<RowId>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::SetSimilarityHit>> {
-        self.ensure_indexes_complete()?;
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
+        self.ensure_indexes_complete_for_context(context)?;
         self.set_similarity_explained_at_with_context(request, snapshot, allowed, None, context)
             .map(|(hits, _)| hits)
     }
@@ -15335,7 +15373,10 @@ impl Table {
         authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::SetSimilarityHit>> {
-        self.ensure_indexes_complete()?;
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
+        self.ensure_indexes_complete_for_context(context)?;
         self.set_similarity_explained_at_with_context(
             request,
             snapshot,
@@ -17654,7 +17695,14 @@ impl Table {
     /// `ArcSwap` store: readers that pinned the previous `Arc` keep their
     /// stable view, new readers see this one. Returns the published view.
     pub fn publish_read_generation(&mut self) -> Result<Arc<ReadGeneration>> {
-        self.ensure_indexes_complete()?;
+        self.publish_read_generation_with_context(None)
+    }
+
+    pub(crate) fn publish_read_generation_with_context(
+        &mut self,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Arc<ReadGeneration>> {
+        self.ensure_indexes_complete_for_context(context)?;
         self.seal_generations();
         let view = Arc::new(self.capture_read_generation());
         self.published.store(Arc::clone(&view));
@@ -17762,7 +17810,14 @@ impl Table {
     /// WITHOUT attaching a live `PinGuard` (the caller attaches one per active
     /// `TableReadGeneration` checkout so idle cached templates never pin GC).
     pub(crate) fn clone_read_generation_template(&mut self) -> Result<Self> {
-        self.publish_read_generation()?;
+        self.clone_read_generation_template_with_context(None)
+    }
+
+    pub(crate) fn clone_read_generation_template_with_context(
+        &mut self,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Self> {
+        self.publish_read_generation_with_context(context)?;
         let mut generation = self.clone();
         generation.read_only = true;
         generation.wal = WalSink::ReadOnly;
@@ -23944,5 +23999,140 @@ mod rebuild_indexes_determinism_tests {
             .values_for_rids_batch_at(&[7, 8], 2, snap, now)
             .unwrap();
         assert_eq!(vals_batch, vec![(RowId(8), Value::Int64(8888))]);
+    }
+
+    #[test]
+    fn context_aware_table_entry_points_cancel_before_uncontrolled_index_rebuild() {
+        // Wave 2 v4 P1-03: direct Table context-aware entry points must honor
+        // cancellation before running `ensure_indexes_complete` when indexes
+        // are incomplete.
+        let dir = tempdir().unwrap();
+        let schema = Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "vec".into(),
+                    ty: TypeId::Embedding { dim: 4 },
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 3,
+                    name: "tags".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![
+                IndexDef {
+                    name: "idx_ann".into(),
+                    column_id: 2,
+                    kind: IndexKind::Ann,
+                    options: IndexOptions {
+                        ann: Some(AnnOptions {
+                            quantization: crate::schema::AnnQuantization::Dense,
+                            ..AnnOptions::default()
+                        }),
+                        ..IndexOptions::default()
+                    },
+                    predicate: None,
+                },
+                IndexDef {
+                    name: "idx_mh".into(),
+                    column_id: 3,
+                    kind: IndexKind::MinHash,
+                    options: IndexOptions::default(),
+                    predicate: None,
+                },
+            ],
+            ..Schema::default()
+        };
+        let mut table = Table::create(dir.path(), schema, 1).unwrap();
+        table
+            .put(vec![
+                (1, Value::Int64(1)),
+                (2, Value::Embedding(vec![1.0, 0.0, 0.0, 0.0])),
+                (3, Value::Bytes(br#"["alpha","beta"]"#.to_vec())),
+            ])
+            .unwrap();
+        table.commit().unwrap();
+        table.flush().unwrap();
+        // Force indexes incomplete so `ensure_indexes_complete_for_context` would rebuild.
+        table.indexes_complete = false;
+
+        let ctrl = crate::ExecutionControl::new(None);
+        ctrl.cancel(crate::CancellationReason::ClientRequest);
+        let ctx = crate::query::AiExecutionContext::with_control(ctrl, 100_000, 1024);
+        let snap = table.snapshot();
+
+        let retriever = crate::query::Retriever::Ann {
+            column_id: 2,
+            query: vec![1.0, 0.0, 0.0, 0.0],
+            k: 4,
+        };
+        assert!(matches!(
+            table.retrieve_at_with_allowed_and_context(&retriever, snap, None, Some(&ctx)),
+            Err(MongrelError::Cancelled)
+        ));
+        assert!(
+            !table.indexes_complete,
+            "cancelled retrieve must not complete uncontrolled index rebuild"
+        );
+
+        let search_req = crate::query::SearchRequest {
+            must: Vec::new(),
+            retrievers: vec![crate::query::NamedRetriever {
+                name: "ann".into(),
+                weight: 1.0,
+                retriever: retriever.clone(),
+            }],
+            fusion: crate::query::Fusion::ReciprocalRank { constant: 60 },
+            rerank: None,
+            projection: Some(vec![1]),
+            limit: 4,
+        };
+        assert!(matches!(
+            table.search_at_with_allowed_and_context(&search_req, snap, None, Some(&ctx)),
+            Err(MongrelError::Cancelled)
+        ));
+        assert!(!table.indexes_complete);
+
+        let rerank_req = crate::query::AnnRerankRequest {
+            column_id: 2,
+            query: vec![1.0, 0.0, 0.0, 0.0],
+            metric: crate::query::VectorMetric::Cosine,
+            candidate_k: 4,
+            limit: 4,
+        };
+        assert!(matches!(
+            table.ann_rerank_at_with_context(&rerank_req, snap, None, Some(&ctx)),
+            Err(MongrelError::Cancelled)
+        ));
+        assert!(!table.indexes_complete);
+
+        let set_req = crate::query::SetSimilarityRequest {
+            column_id: 3,
+            members: vec![crate::query::SetMember::String("alpha".into())],
+            candidate_k: 4,
+            limit: 4,
+            min_jaccard: 0.0,
+        };
+        assert!(matches!(
+            table.set_similarity_at_with_context(&set_req, snap, None, Some(&ctx)),
+            Err(MongrelError::Cancelled)
+        ));
+        assert!(!table.indexes_complete);
     }
 }

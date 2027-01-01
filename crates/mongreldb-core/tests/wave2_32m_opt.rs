@@ -788,6 +788,196 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
         matches!(post_gc_checkout, Err(MongrelError::NotFound(_))),
         "retained TableHandle checkout after gc must remain NotFound"
     );
+
+    // 11. Wave 2 v4 P0-01: concurrent mounted `handle.lock().commit()` +
+    //     `flush()` racing `drop_table` MUST complete with ZERO AB-BA deadlock.
+    let race_dir = tempdir().unwrap();
+    let race_db = Arc::new(Database::create(race_dir.path()).unwrap());
+    race_db
+        .create_table("racer", wave2_hybrid_schema(4))
+        .unwrap();
+    let racer_handle = race_db.table("racer").unwrap();
+    let race_barrier = Arc::new(Barrier::new(2));
+    let (writer_tx, writer_rx) = std::sync::mpsc::channel();
+    let writer_thread = {
+        let h = racer_handle.clone();
+        let b = Arc::clone(&race_barrier);
+        std::thread::spawn(move || {
+            b.wait();
+            for i in 1..=32i64 {
+                let mut g = h.lock();
+                if g.put(make_row(
+                    i,
+                    1,
+                    None,
+                    unit_vec(4, i as usize),
+                    &[(1, 1.0)],
+                    b"race".to_vec(),
+                    b"u",
+                ))
+                .is_err()
+                {
+                    break;
+                }
+                if g.commit().is_err() {
+                    break;
+                }
+                if i % 8 == 0 && g.flush().is_err() {
+                    break;
+                }
+            }
+            let _ = writer_tx.send(());
+        })
+    };
+    let (dropper_tx, dropper_rx) = std::sync::mpsc::channel();
+    let dropper_thread = {
+        let db_ref = Arc::clone(&race_db);
+        let b = Arc::clone(&race_barrier);
+        std::thread::spawn(move || {
+            b.wait();
+            let res = db_ref.drop_table("racer");
+            let _ = dropper_tx.send(res);
+        })
+    };
+    dropper_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("drop_table deadlocked against concurrent mounted commit/flush")
+        .unwrap();
+    writer_rx
+        .recv_timeout(std::time::Duration::from_secs(10))
+        .expect("mounted commit/flush deadlocked against concurrent drop_table");
+    writer_thread.join().unwrap();
+    dropper_thread.join().unwrap();
+    assert!(matches!(
+        racer_handle.read_generation_with_context(None),
+        Err(MongrelError::NotFound(_))
+    ));
+
+    // 12. Wave 2 v4 P1-01: replicated `DropTable` carrying
+    //     `at_epoch == current_visible_epoch` MUST NOT let `gc()` delete the
+    //     table directory while a live `TableReadGeneration` is held, and MUST
+    //     detach retained handles!
+    let rep_dir = tempdir().unwrap();
+    let rep_db = Database::create(rep_dir.path()).unwrap();
+    rep_db
+        .create_table("rep_drop", wave2_hybrid_schema(4))
+        .unwrap();
+    rep_db
+        .bulk_load(
+            "rep_drop",
+            vec![make_row(
+                1,
+                1,
+                None,
+                unit_vec(4, 0),
+                &[(1, 1.0)],
+                b"rep_live".to_vec(),
+                b"u",
+            )],
+        )
+        .unwrap();
+    rep_db
+        .checkpoint_with_options(CheckpointOptions::default())
+        .unwrap();
+    let rep_handle = rep_db.table("rep_drop").unwrap();
+    let rep_tid = rep_handle.read().table_id();
+    let rep_tdir = rep_dir.path().join("tables").join(rep_tid.to_string());
+    assert!(rep_tdir.exists());
+    let (rep_gen, rep_snap) = rep_handle.read_generation_with_context(None).unwrap();
+    let cur_epoch = rep_db.visible_epoch().0;
+    let cat_snap = rep_db.catalog_snapshot();
+    let drop_rec = mongreldb_core::catalog_cmds::CatalogCommandRecord::next(
+        &cat_snap,
+        mongreldb_core::catalog_cmds::CatalogCommand::DropTable {
+            name: "rep_drop".into(),
+            at_epoch: cur_epoch,
+        },
+    );
+    rep_db.apply_replicated_catalog_command(&drop_rec).unwrap();
+    // Retained handle is immediately detached!
+    assert!(matches!(
+        rep_handle.read_generation_with_context(None),
+        Err(MongrelError::NotFound(_))
+    ));
+    // GC MUST NOT reclaim `rep_tdir` while `rep_gen` is alive, even though
+    // `at_epoch == cur_epoch == rep_snap.epoch`!
+    let _ = rep_db.gc().unwrap();
+    assert!(
+        rep_tdir.exists(),
+        "replicated DropTable with at_epoch == current_visible_epoch must not reclaim dir under live TableReadGeneration"
+    );
+    assert_eq!(rep_gen.visible_rows(rep_snap).unwrap().len(), 1);
+    drop(rep_gen);
+    let _ = rep_db.gc().unwrap();
+    assert!(
+        !rep_tdir.exists(),
+        "replicated dropped table dir must be reclaimed once live generation drops"
+    );
+
+    // 13. Wave 2 v4 P1-02: DOCTOR quarantine MUST detach retained handles so
+    //     post-quarantine `read_generation_with_context` fails closed with `NotFound`.
+    let doc_dir = tempdir().unwrap();
+    let doc_db = Database::create(doc_dir.path()).unwrap();
+    doc_db
+        .create_table("corrupt_me", wave2_hybrid_schema(4))
+        .unwrap();
+    doc_db
+        .bulk_load(
+            "corrupt_me",
+            vec![make_row(
+                1,
+                1,
+                None,
+                unit_vec(4, 0),
+                &[(1, 1.0)],
+                b"corrupt_payload".to_vec(),
+                b"u",
+            )],
+        )
+        .unwrap();
+    doc_db
+        .checkpoint_with_options(CheckpointOptions::default())
+        .unwrap();
+    let doc_handle = doc_db.table("corrupt_me").unwrap();
+    let doc_tid = doc_handle.read().table_id();
+    // Prime cached generation before corrupting a `.sr` file on disk.
+    let (primed, _) = doc_handle.read_generation_with_context(None).unwrap();
+    drop(primed);
+    let doc_tdir = doc_dir.path().join("tables").join(doc_tid.to_string());
+    let mut sr_paths = Vec::new();
+    fn collect_sr(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                collect_sr(&p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("sr") {
+                out.push(p);
+            }
+        }
+    }
+    collect_sr(&doc_tdir, &mut sr_paths);
+    assert!(
+        !sr_paths.is_empty(),
+        "must find and corrupt at least one .sr run under {doc_tdir:?}"
+    );
+    for p in &sr_paths {
+        let mut bytes = std::fs::read(p).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(p, bytes).unwrap();
+    }
+    let quarantined = doc_db.doctor().unwrap();
+    assert!(
+        quarantined.contains(&doc_tid),
+        "doctor must quarantine corrupted table {doc_tid}, got {quarantined:?}"
+    );
+    assert!(
+        matches!(
+            doc_handle.read_generation_with_context(None),
+            Err(MongrelError::NotFound(_))
+        ),
+        "retained TableHandle after DOCTOR quarantine must fail closed with NotFound"
+    );
 }
 
 #[test]
@@ -926,15 +1116,16 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
             );
         }
 
-        // Launch 15 healthy concurrent waiters + 1 search deadline waiter +
-        // 1 direct `retrieve_for_principal_with_context` deadline waiter (P1-03)
-        // while the leader is deterministically parked inside single-flight!
+        // Wave 2 v4 P2-01: launch the 15 healthy waiters FIRST and wait until
+        // ALL 15 are confirmed registered in `SingleFlight` before spawning
+        // the 2 deadline waiters so deadline-waiter joins can never count
+        // toward the 15 healthy-waiter gate!
         let waiters_before = db.decoded_inflight_waiters_joined();
-        let waiter_barrier = Arc::new(Barrier::new(17));
+        let healthy_barrier = Arc::new(Barrier::new(15));
         let mut waiter_handles = Vec::with_capacity(15);
         for _ in 0..15 {
             let db_ref = Arc::clone(&db);
-            let b = Arc::clone(&waiter_barrier);
+            let b = Arc::clone(&healthy_barrier);
             let req_c = req.clone();
             waiter_handles.push(std::thread::spawn(move || {
                 b.wait();
@@ -944,10 +1135,24 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
                 (hits, trace.singleflight_coalesced_decodes)
             }));
         }
+        let join_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while db.decoded_inflight_waiters_joined() < waiters_before + 15 {
+            assert!(
+                std::time::Instant::now() < join_deadline,
+                "encrypted={encrypted}: timed out waiting for all 15 healthy waiters to join single-flight (got {})",
+                db.decoded_inflight_waiters_joined() - waiters_before
+            );
+            std::thread::yield_now();
+        }
+
+        // Now launch 1 search deadline waiter + 1 direct
+        // `retrieve_for_principal_with_context` deadline waiter (P1-03) while
+        // the leader is still parked and all 15 healthy waiters are coalescing.
+        let dl_barrier = Arc::new(Barrier::new(2));
         let (dl_search_tx, dl_search_rx) = std::sync::mpsc::channel();
         let deadline_search_waiter = {
             let db_ref = Arc::clone(&db);
-            let b = Arc::clone(&waiter_barrier);
+            let b = Arc::clone(&dl_barrier);
             let req_c = req.clone();
             std::thread::spawn(move || {
                 b.wait();
@@ -965,7 +1170,7 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
         let (dl_retrieve_tx, dl_retrieve_rx) = std::sync::mpsc::channel();
         let deadline_retrieve_waiter = {
             let db_ref = Arc::clone(&db);
-            let b = Arc::clone(&waiter_barrier);
+            let b = Arc::clone(&dl_barrier);
             let retriever = Retriever::Sparse {
                 column_id: 5,
                 query: vec![(1, 1.0)],
@@ -986,24 +1191,13 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
         };
 
         // Wait bounded (5s) for BOTH deadline-limited waiters to abort with
-        // `DeadlineExceeded` AND confirm all 15 healthy waiters joined the
-        // held single-flight slot BEFORE releasing the leader (P0-03, P1-03,
-        // P2-01). `leader_release_guard` guarantees leader release on any error.
+        // `DeadlineExceeded` BEFORE releasing the leader (P0-03, P1-03).
         let dl_search_res = dl_search_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("search deadline waiter timed out while leader held single-flight");
         let dl_retrieve_res = dl_retrieve_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("retrieve_for_principal_with_context deadline waiter timed out while leader held single-flight");
-        let join_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while db.decoded_inflight_waiters_joined() < waiters_before + 15 {
-            assert!(
-                std::time::Instant::now() < join_deadline,
-                "encrypted={encrypted}: timed out waiting for 15 healthy waiters to join single-flight (got {})",
-                db.decoded_inflight_waiters_joined() - waiters_before
-            );
-            std::thread::yield_now();
-        }
 
         // Release the leader BEFORE joining threads so no thread can ever hang.
         drop(leader_release_guard);

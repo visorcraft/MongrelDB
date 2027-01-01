@@ -1447,22 +1447,56 @@ impl ScoredGenCache {
 struct DatabaseMountPins {
     snapshots: Arc<SnapshotRegistry>,
     backup_pins: Arc<Mutex<HashMap<(u64, u128), usize>>>,
-    /// Set to `true` (while holding the exclusive table lock, BEFORE the
-    /// dropping/replacing epoch is published to `Database::epoch`) so retained
-    /// `TableHandle` clones can never check out a new `TableReadGeneration`
-    /// with a snapshot `>= drop_epoch` that `Database::gc` would race to delete.
+    /// Active checked-out `TableReadGeneration` counts per `table_id`.
+    /// Prevents `Database::gc` and `Database::checkpoint` from deleting a
+    /// dropped table's directory while ANY live generation still references it
+    /// (even if a replicated `DropTable` arrived with `at_epoch <= current_epoch`).
+    active_table_gens: Arc<Mutex<HashMap<u64, usize>>>,
+    /// Set to `true` lock-free (`SeqCst`) BEFORE the dropping/replacing/quarantine
+    /// epoch is published so retained `TableHandle` clones can never check out a
+    /// post-drop `TableReadGeneration` racing `Database::gc` (Dekker total order
+    /// with `register_owned` + `active_table_gens` pin + `fence(SeqCst)`).
     detached: Arc<AtomicBool>,
+}
+
+struct TableGenerationPin {
+    pins: Arc<Mutex<HashMap<u64, usize>>>,
+    table_id: u64,
+}
+
+impl Drop for TableGenerationPin {
+    fn drop(&mut self) {
+        let mut pins = self.pins.lock();
+        if let Some(count) = pins.get_mut(&self.table_id) {
+            *count -= 1;
+            if *count == 0 {
+                pins.remove(&self.table_id);
+            }
+        }
+    }
 }
 
 impl DatabaseMountPins {
     fn new(
         snapshots: Arc<SnapshotRegistry>,
         backup_pins: Arc<Mutex<HashMap<(u64, u128), usize>>>,
+        active_table_gens: Arc<Mutex<HashMap<u64, usize>>>,
     ) -> Self {
         Self {
             snapshots,
             backup_pins,
+            active_table_gens,
             detached: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    fn pin_table_generation(&self, table_id: u64) -> TableGenerationPin {
+        let mut pins = self.active_table_gens.lock();
+        *pins.entry(table_id).or_insert(0) += 1;
+        drop(pins);
+        TableGenerationPin {
+            pins: Arc::clone(&self.active_table_gens),
+            table_id,
         }
     }
 
@@ -1517,6 +1551,7 @@ impl TableGenerationMetrics {
         pin: crate::retention::PinGuard,
         snapshot_guard: Option<crate::retention::OwnedSnapshotGuard>,
         run_pins: Option<RunPins>,
+        table_gen_pin: Option<TableGenerationPin>,
     ) -> Arc<TableReadGeneration> {
         let active = self.active_read_generations.fetch_add(1, Ordering::Relaxed) + 1;
         self.max_live_read_generations
@@ -1526,6 +1561,7 @@ impl TableGenerationMetrics {
             _pin: pin,
             _snapshot_guard: snapshot_guard,
             _run_pins: run_pins,
+            _table_gen_pin: table_gen_pin,
             metrics: Arc::clone(self),
         })
     }
@@ -1548,6 +1584,7 @@ pub struct TableReadGeneration {
     _pin: crate::retention::PinGuard,
     _snapshot_guard: Option<crate::retention::OwnedSnapshotGuard>,
     _run_pins: Option<RunPins>,
+    _table_gen_pin: Option<TableGenerationPin>,
     metrics: Arc<TableGenerationMetrics>,
 }
 
@@ -1722,21 +1759,22 @@ impl TableHandle {
         }
     }
 
-    /// Mark a database-mounted handle detached under its exclusive table lock
-    /// BEFORE publishing the drop/replace epoch so concurrent readers either
-    /// register a pre-drop snapshot guard before this lock or observe
-    /// `detached == true` and fail closed with `NotFound`.
+    /// Lock-free Dekker detachment: mark a database-mounted handle detached
+    /// (`SeqCst`) and clear `scored_gen_cache` BEFORE publishing the
+    /// drop/replace/quarantine epoch, NEVER acquiring the table lock (avoiding
+    /// any AB-BA lock inversion with `commit_lock` / `self.tables.write()` /
+    /// DOCTOR's held `table_guards`).
     fn detach(&self) {
-        let _write = self.lock();
         if let Some(pins) = &self.mount_pins {
-            pins.detached.store(true, Ordering::Release);
+            pins.detached.store(true, Ordering::SeqCst);
         }
+        self.scored_gen_cache.invalidate();
     }
 
     fn is_detached(&self) -> bool {
         self.mount_pins
             .as_ref()
-            .is_some_and(|m| m.detached.load(Ordering::Acquire))
+            .is_some_and(|m| m.detached.load(Ordering::SeqCst))
     }
 
     pub fn read_generation_with_context(
@@ -1745,11 +1783,10 @@ impl TableHandle {
     ) -> Result<(Arc<TableReadGeneration>, Snapshot)> {
         // Wave 2 P1.2 fast path: reuse a cached immutable scored generation
         // under a short shared read lock without sealing or cloning `Table`.
-        // Wave 2 P1-02 / v3 P1-02: for database-mounted handles, register BOTH
-        // the database `OwnedSnapshotGuard` and `RunPins` before releasing the
-        // table lock AND verify `detached == false` AFTER registering the
-        // snapshot guard so a retained handle can never check out a post-drop
-        // generation racing `Database::gc`.
+        // Wave 2 v4 P0-01 / P1-01: register `OwnedSnapshotGuard`,
+        // `TableGenerationPin`, and `RunPins` BEFORE `fence(SeqCst)` +
+        // `is_detached()` so Dekker total ordering guarantees every checked-out
+        // generation either pins the table before drop/GC or fails closed.
         let cacheable_handle = matches!(self.inner, TableHandleInner::CopyOnWrite(_));
         if cacheable_handle && self.scored_gen_cache.has_cached.load(Ordering::Acquire) {
             let table = if let Some(context) = context {
@@ -1770,14 +1807,19 @@ impl TableHandle {
                 let stamp = table.scored_generation_stamp();
                 if let Some((cached_table, run_keys)) = self.scored_gen_cache.get_matching(stamp) {
                     let snapshot = table.snapshot();
+                    let table_id = table.table_id();
                     let snapshot_guard = self
                         .mount_pins
                         .as_ref()
                         .map(|m| m.snapshots.register_owned(snapshot.epoch));
+                    let table_gen_pin = self
+                        .mount_pins
+                        .as_ref()
+                        .map(|m| m.pin_table_generation(table_id));
+                    std::sync::atomic::fence(Ordering::SeqCst);
                     if self.is_detached() {
                         return Err(MongrelError::NotFound(format!(
-                            "table {} was dropped or replaced",
-                            table.table_id()
+                            "table {table_id} was dropped or replaced"
                         )));
                     }
                     let run_pins = self.mount_pins.as_ref().map(|m| m.pin_runs(&run_keys));
@@ -1795,6 +1837,7 @@ impl TableHandle {
                             pin,
                             snapshot_guard,
                             run_pins,
+                            table_gen_pin,
                         ),
                         snapshot,
                     ));
@@ -1821,14 +1864,19 @@ impl TableHandle {
             let stamp = table.scored_generation_stamp();
             if let Some((cached_table, run_keys)) = self.scored_gen_cache.get_matching(stamp) {
                 let snapshot = table.snapshot();
+                let table_id = table.table_id();
                 let snapshot_guard = self
                     .mount_pins
                     .as_ref()
                     .map(|m| m.snapshots.register_owned(snapshot.epoch));
+                let table_gen_pin = self
+                    .mount_pins
+                    .as_ref()
+                    .map(|m| m.pin_table_generation(table_id));
+                std::sync::atomic::fence(Ordering::SeqCst);
                 if self.is_detached() {
                     return Err(MongrelError::NotFound(format!(
-                        "table {} was dropped or replaced",
-                        table.table_id()
+                        "table {table_id} was dropped or replaced"
                     )));
                 }
                 let run_pins = self.mount_pins.as_ref().map(|m| m.pin_runs(&run_keys));
@@ -1841,8 +1889,13 @@ impl TableHandle {
                     trace.scored_generation_cache_hit = true;
                 });
                 return Ok((
-                    self.generation_metrics
-                        .activate(cached_table, pin, snapshot_guard, run_pins),
+                    self.generation_metrics.activate(
+                        cached_table,
+                        pin,
+                        snapshot_guard,
+                        run_pins,
+                        table_gen_pin,
+                    ),
                     snapshot,
                 ));
             }
@@ -1856,19 +1909,23 @@ impl TableHandle {
         self.generation_metrics
             .cached_read_generation_misses
             .fetch_add(1, Ordering::Relaxed);
-        let template = Arc::new(table.clone_read_generation_template()?);
+        let template = Arc::new(table.clone_read_generation_template_with_context(context)?);
         let snapshot = table.snapshot();
+        let table_id = table.table_id();
         let snapshot_guard = self
             .mount_pins
             .as_ref()
             .map(|m| m.snapshots.register_owned(snapshot.epoch));
+        let table_gen_pin = self
+            .mount_pins
+            .as_ref()
+            .map(|m| m.pin_table_generation(table_id));
+        std::sync::atomic::fence(Ordering::SeqCst);
         if self.is_detached() {
             return Err(MongrelError::NotFound(format!(
-                "table {} was dropped or replaced",
-                table.table_id()
+                "table {table_id} was dropped or replaced"
             )));
         }
-        let table_id = table.table_id();
         let run_keys: Arc<[(u64, u128)]> = table
             .active_run_ids()
             .map(|run_id| (table_id, run_id))
@@ -1885,8 +1942,13 @@ impl TableHandle {
         let pin = Arc::clone(table.pin_registry())
             .pin(crate::retention::PinSource::ReadGeneration, snapshot.epoch);
         Ok((
-            self.generation_metrics
-                .activate(template, pin, snapshot_guard, run_pins),
+            self.generation_metrics.activate(
+                template,
+                pin,
+                snapshot_guard,
+                run_pins,
+                table_gen_pin,
+            ),
             snapshot,
         ))
     }
@@ -2410,6 +2472,8 @@ pub struct DatabaseCore {
     /// Live immutable run files used by online backups or scored read
     /// generations. GC cannot unlink them until every owning guard drops.
     backup_pins: Arc<Mutex<HashMap<(u64, u128), usize>>>,
+    /// Active checked-out `TableReadGeneration` counts per `table_id`.
+    active_table_gens: Arc<Mutex<HashMap<u64, usize>>>,
     /// Test-only barrier invoked after a transaction writes its spill runs but
     /// before the sequencer/publish, so tests can race `gc()` against an
     /// in-flight spill. `None` in production.
@@ -4448,6 +4512,7 @@ impl Database {
         let embedding_inflight =
             Arc::new(crate::cache::SingleFlight::new(crate::cache::CACHE_SHARDS));
         let backup_pins = Arc::new(Mutex::new(HashMap::new()));
+        let active_table_gens = Arc::new(Mutex::new(HashMap::new()));
         let commit_lock = Arc::new(Mutex::new(()));
         let shared_wal = Arc::new(Mutex::new(if existing {
             let (_, layout) =
@@ -4590,7 +4655,11 @@ impl Database {
                 entry.table_id,
                 TableHandle::new_mounted(
                     t,
-                    DatabaseMountPins::new(Arc::clone(&snapshots), Arc::clone(&backup_pins)),
+                    DatabaseMountPins::new(
+                        Arc::clone(&snapshots),
+                        Arc::clone(&backup_pins),
+                        Arc::clone(&active_table_gens),
+                    ),
                 ),
             );
         }
@@ -4712,6 +4781,7 @@ impl Database {
             replication_barrier: parking_lot::RwLock::new(()),
             replication_wal_retention_segments: AtomicUsize::new(0),
             backup_pins,
+            active_table_gens,
             spill_hook: Mutex::new(None),
             security_commit_hook: Mutex::new(None),
             catalog_commit_hook: Mutex::new(None),
@@ -5858,7 +5928,8 @@ impl Database {
             _ => None,
         };
         if let crate::catalog_cmds::CatalogDelta::TableDropped { table_id, .. } = &delta {
-            if let Some(dropped) = self.tables.write().remove(table_id) {
+            let dropped = self.tables.write().remove(table_id);
+            if let Some(dropped) = dropped {
                 dropped.detach();
             }
         }
@@ -5929,7 +6000,11 @@ impl Database {
             entry.table_id,
             TableHandle::new_mounted(
                 table,
-                DatabaseMountPins::new(Arc::clone(&self.snapshots), Arc::clone(&self.backup_pins)),
+                DatabaseMountPins::new(
+                    Arc::clone(&self.snapshots),
+                    Arc::clone(&self.backup_pins),
+                    Arc::clone(&self.active_table_gens),
+                ),
             ),
         );
         Ok(())
@@ -7270,19 +7345,24 @@ impl Database {
                             (snapshot, guard, snapshot.epoch)
                         }
                     };
+                    let table_id = table.table_id();
+                    let table_gen_pin = self.pin_table_generation(table_id);
+                    std::sync::atomic::fence(Ordering::SeqCst);
                     if handle.is_detached() {
                         return Err(MongrelError::NotFound(format!(
-                            "table {} was dropped or replaced",
-                            table.table_id()
+                            "table {table_id} was dropped or replaced"
                         )));
                     }
                     let pin = Arc::clone(table.pin_registry())
                         .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
                     let run_pins = self.pin_runs(&run_keys);
-                    let generation =
-                        handle
-                            .generation_metrics
-                            .activate(cached_table, pin, None, None);
+                    let generation = handle.generation_metrics.activate(
+                        cached_table,
+                        pin,
+                        None,
+                        None,
+                        Some(table_gen_pin),
+                    );
                     handle
                         .generation_metrics
                         .cached_read_generation_hits
@@ -7331,18 +7411,24 @@ impl Database {
                         (snapshot, guard, snapshot.epoch)
                     }
                 };
+                let table_id = table.table_id();
+                let table_gen_pin = self.pin_table_generation(table_id);
+                std::sync::atomic::fence(Ordering::SeqCst);
                 if handle.is_detached() {
                     return Err(MongrelError::NotFound(format!(
-                        "table {} was dropped or replaced",
-                        table.table_id()
+                        "table {table_id} was dropped or replaced"
                     )));
                 }
                 let pin = Arc::clone(table.pin_registry())
                     .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
                 let run_pins = self.pin_runs(&run_keys);
-                let generation = handle
-                    .generation_metrics
-                    .activate(cached_table, pin, None, None);
+                let generation = handle.generation_metrics.activate(
+                    cached_table,
+                    pin,
+                    None,
+                    None,
+                    Some(table_gen_pin),
+                );
                 handle
                     .generation_metrics
                     .cached_read_generation_hits
@@ -7364,7 +7450,7 @@ impl Database {
             .generation_metrics
             .cached_read_generation_misses
             .fetch_add(1, Ordering::Relaxed);
-        let template = Arc::new(table.clone_read_generation_template()?);
+        let template = Arc::new(table.clone_read_generation_template_with_context(context)?);
         let (snapshot, snapshot_guard, pin_epoch) = match snapshot_override {
             Some(snapshot) if snapshot == Snapshot::unbounded() => {
                 let current = table.snapshot();
@@ -7382,13 +7468,14 @@ impl Database {
                 (snapshot, guard, snapshot.epoch)
             }
         };
+        let table_id = table.table_id();
+        let table_gen_pin = self.pin_table_generation(table_id);
+        std::sync::atomic::fence(Ordering::SeqCst);
         if handle.is_detached() {
             return Err(MongrelError::NotFound(format!(
-                "table {} was dropped or replaced",
-                table.table_id()
+                "table {table_id} was dropped or replaced"
             )));
         }
-        let table_id = table.table_id();
         let run_keys: Arc<[(u64, u128)]> = table
             .active_run_ids()
             .map(|run_id| (table_id, run_id))
@@ -7403,11 +7490,42 @@ impl Database {
         }
         let pin = Arc::clone(table.pin_registry())
             .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
-        let generation = handle
-            .generation_metrics
-            .activate(template, pin, None, None);
+        let generation =
+            handle
+                .generation_metrics
+                .activate(template, pin, None, None, Some(table_gen_pin));
         let run_pins = self.pin_runs(&run_keys);
         Ok((generation, snapshot, snapshot_guard, run_pins))
+    }
+
+    fn pin_table_generation(&self, table_id: u64) -> TableGenerationPin {
+        let mut pins = self.active_table_gens.lock();
+        *pins.entry(table_id).or_insert(0) += 1;
+        drop(pins);
+        TableGenerationPin {
+            pins: Arc::clone(&self.active_table_gens),
+            table_id,
+        }
+    }
+
+    fn has_active_table_generation(&self, table_id: u64) -> bool {
+        self.active_table_gens.lock().contains_key(&table_id)
+    }
+
+    fn dropped_table_reclaimable(
+        &self,
+        table_id: u64,
+        at_epoch: u64,
+        maintenance_epoch: Epoch,
+        min_pinned: Option<Epoch>,
+    ) -> bool {
+        if self.has_active_table_generation(table_id) {
+            return false;
+        }
+        match min_pinned {
+            Some(min_pin) => at_epoch < min_pin.0,
+            None => at_epoch <= maintenance_epoch.0,
+        }
     }
 
     #[doc(hidden)]
@@ -15760,7 +15878,11 @@ impl Database {
             table_id,
             TableHandle::new_mounted(
                 table,
-                DatabaseMountPins::new(Arc::clone(&self.snapshots), Arc::clone(&self.backup_pins)),
+                DatabaseMountPins::new(
+                    Arc::clone(&self.snapshots),
+                    Arc::clone(&self.backup_pins),
+                    Arc::clone(&self.active_table_gens),
+                ),
             ),
         );
         let checkpoint = self.checkpoint_catalog_after_durable(next_catalog);
@@ -15903,7 +16025,8 @@ impl Database {
         let receipt = self.await_durable_commit(txn_id, commit_seq, epoch)?;
 
         let checkpoint = self.checkpoint_catalog_after_durable(next_catalog);
-        if let Some(dropped) = self.tables.write().remove(&table_id) {
+        let dropped = self.tables.write().remove(&table_id);
+        if let Some(dropped) = dropped {
             dropped.detach();
         }
         self.finish_durable_publish(epoch, &mut _epoch_guard, &receipt, checkpoint)?;
@@ -16207,7 +16330,8 @@ impl Database {
         let receipt = self.await_durable_commit(txn_id, commit_seq, epoch)?;
 
         let checkpoint = self.checkpoint_catalog_after_durable(next_catalog);
-        if let Some(replaced) = self.tables.write().remove(&replaced_table_id) {
+        let replaced = self.tables.write().remove(&replaced_table_id);
+        if let Some(replaced) = replaced {
             replaced.detach();
         }
         if let Some(table) = self.tables.read().get(&table_id) {
@@ -17028,18 +17152,26 @@ impl Database {
         let _ddl = self.ddl_lock.lock();
         self.require(&crate::auth::Permission::Ddl)?;
         control.checkpoint()?;
+        std::sync::atomic::fence(Ordering::SeqCst);
         let maintenance_epoch = self.epoch.visible();
         let min_active = self.snapshots.min_active(maintenance_epoch).0;
+        let min_pinned = self.snapshots.min_pinned();
         let mut candidates = Vec::new();
 
-        // Reclaim dropped-table dirs where no pinned snapshot still needs them.
+        // Reclaim dropped-table dirs where no live generation or pinned
+        // snapshot can still reference them (Wave 2 v4 P1-01).
         let cat = self.catalog.read();
         for (entry_index, entry) in cat.tables.iter().enumerate() {
             if entry_index % 256 == 0 {
                 control.checkpoint()?;
             }
             if let TableState::Dropped { at_epoch } = entry.state {
-                if at_epoch <= min_active {
+                if self.dropped_table_reclaimable(
+                    entry.table_id,
+                    at_epoch,
+                    maintenance_epoch,
+                    min_pinned,
+                ) {
                     let tdir = self.root.join(TABLES_DIR).join(entry.table_id.to_string());
                     if tdir.exists() {
                         candidates.push(Candidate::Directory(tdir));
@@ -17368,8 +17500,19 @@ impl Database {
         self.shared_wal.lock().reset_after_checkpoint()?;
 
         // Remove catalog-unreachable directories and stale transaction state.
+        std::sync::atomic::fence(Ordering::SeqCst);
+        let min_pinned = self.snapshots.min_pinned();
         for entry in &catalog_snapshot.tables {
-            if matches!(entry.state, TableState::Dropped { at_epoch } if at_epoch <= min_active.0) {
+            if matches!(
+                entry.state,
+                TableState::Dropped { at_epoch }
+                    if self.dropped_table_reclaimable(
+                        entry.table_id,
+                        at_epoch,
+                        maintenance_epoch,
+                        min_pinned,
+                    )
+            ) {
                 crate::durable_file::remove_directory_all(
                     &self.root.join(TABLES_DIR).join(entry.table_id.to_string()),
                 )?;
@@ -17914,6 +18057,12 @@ impl Database {
         let receipt = self.await_durable_commit(txn_id, commit_seq, maintenance_epoch)?;
         for (_, table) in &mut table_guards {
             table.mark_unavailable_after_quarantine();
+        }
+        // Wave 2 v4 P1-02: lock-free detach every quarantined handle before
+        // releasing `table_guards` and moving the table directory so retained
+        // `TableHandle` clones fail closed with `NotFound` on generation checkout.
+        for (_, handle) in &handles {
+            handle.detach();
         }
         {
             let mut live_tables = self.tables.write();
