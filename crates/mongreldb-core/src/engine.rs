@@ -3721,9 +3721,34 @@ pub(crate) struct SharedWalCtx {
     pub hlc: Arc<mongreldb_types::hlc::HlcClock>,
     /// Shared with `DatabaseMountPins::detached`: flipped to `true` (`SeqCst`)
     /// when this table is dropped, replaced, or quarantined so retained
-    /// `TableHandle`s reject new `put()` / `commit()` / `flush()` writes with
-    /// `Err(MongrelError::NotFound)` (Wave 2 v5 P0-03).
+    /// `TableHandle`s reject new `put()` / `commit()` / `flush()` / `compact()`
+    /// / `rebuild_indexes()` operations with `Err(MongrelError::NotFound)`
+    /// (Wave 2 v5 P0-03 / v6 P0-B).
     pub detached: Arc<AtomicBool>,
+    /// Shared with `DatabaseCore::active_table_gens`: pins `tables/<id>/`
+    /// against `gc()` / `checkpoint()` / `doctor()` while mounted flush,
+    /// compact, or index rebuild operations are in flight (Wave 2 v6 P0-B).
+    pub active_table_gens: Arc<parking_lot::Mutex<HashMap<u64, usize>>>,
+}
+
+/// RAII table-directory pin held by in-flight mounted maintenance (`flush`,
+/// `compact`, `rebuild_indexes`) so `gc()` / `checkpoint()` / `doctor()`
+/// never remove or rename `tables/<id>/` underneath live disk work.
+pub(crate) struct TableDirPin {
+    pins: Arc<parking_lot::Mutex<HashMap<u64, usize>>>,
+    table_id: u64,
+}
+
+impl Drop for TableDirPin {
+    fn drop(&mut self) {
+        let mut pins = self.pins.lock();
+        if let Some(count) = pins.get_mut(&self.table_id) {
+            *count -= 1;
+            if *count == 0 {
+                pins.remove(&self.table_id);
+            }
+        }
+    }
 }
 
 /// Where a table's WAL records go. A standalone table owns a `Private` WAL; a
@@ -5054,10 +5079,42 @@ impl Table {
         Ok(())
     }
 
+    /// Pin this table's directory in `active_table_gens` and check `detached`
+    /// via Dekker `SeqCst` ordering so mounted flush/compact/rebuild cannot
+    /// race `drop_table` + `gc()`/`checkpoint()`/`doctor()` (Wave 2 v6 P0-B).
+    pub(crate) fn pin_active_mounted_table(&self) -> Result<Option<TableDirPin>> {
+        let WalSink::Shared(s) = &self.wal else {
+            return Ok(None);
+        };
+        let mut pins = s.active_table_gens.lock();
+        *pins.entry(self.table_id).or_insert(0) += 1;
+        drop(pins);
+        let guard = TableDirPin {
+            pins: Arc::clone(&s.active_table_gens),
+            table_id: self.table_id,
+        };
+        std::sync::atomic::fence(std::sync::atomic::Ordering::SeqCst);
+        if s.detached.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                self.table_id
+            )));
+        }
+        Ok(Some(guard))
+    }
+
+    pub(crate) fn is_detached_mounted(&self) -> bool {
+        matches!(
+            &self.wal,
+            WalSink::Shared(s) if s.detached.load(std::sync::atomic::Ordering::SeqCst)
+        )
+    }
+
     /// Rebuild HOT + every secondary index from durable runs, the mutable run,
     /// and the memtable. Safe to call online; used by recovery tooling and the
     /// public [`crate::Database::rebuild_indexes`] path after index desync.
     pub fn rebuild_indexes(&mut self) -> Result<()> {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
         self.rebuild_indexes_from_runs_inner(None)
     }
 
@@ -6134,6 +6191,7 @@ impl Table {
     /// (SQL scans, joins, PK point lookups on a shared handle) can pay the
     /// one-time build before reading a `&self` index view.
     pub fn ensure_indexes_complete(&mut self) -> Result<()> {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
         if self.indexes_complete {
             crate::trace::QueryTrace::record(|t| {
                 t.index_rebuild = crate::trace::IndexRebuild::AlreadyComplete;
@@ -6194,6 +6252,7 @@ impl Table {
     where
         F: FnOnce() -> bool,
     {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
         if self.indexes_complete {
             crate::trace::QueryTrace::record(|trace| {
                 trace.index_rebuild = crate::trace::IndexRebuild::AlreadyComplete;
@@ -6267,7 +6326,17 @@ impl Table {
                 self.pending_private_mutations = true;
             }
             WalSink::Shared(s) => {
-                s.wal.lock().append(txn_id, table_id, op)?;
+                // Wave 2 v6 P0-B: re-check detachment UNDER `s.wal.lock()` so
+                // once a drop/replace/quarantine sets `detached` and passes
+                // its `shared_wal` barrier, zero post-drop ops can enter WAL.
+                let mut wal = s.wal.lock();
+                if s.detached.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(MongrelError::NotFound(format!(
+                        "table {} was dropped or replaced",
+                        table_id
+                    )));
+                }
+                wal.append(txn_id, table_id, op)?;
             }
             WalSink::ReadOnly => return Err(MongrelError::ReadOnlyReplica),
         }
@@ -9591,6 +9660,7 @@ impl Table {
         compression: crate::columnar::Compress,
         defer_index_checkpoint: bool,
     ) -> Result<(Epoch, bool)> {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
         self.ensure_writable()?;
         match controlled.as_ref() {
             Some((control, _)) => {
@@ -9601,25 +9671,46 @@ impl Table {
         let committed = self.has_pending_mutations();
         let epoch = self.commit_inner(controlled)?;
         let finish: Result<(Epoch, bool)> = (|| {
+            if self.is_detached_mounted() {
+                return Err(MongrelError::NotFound(format!(
+                    "table {} was dropped or replaced",
+                    self.table_id
+                )));
+            }
             let rows = self.memtable.drain_sorted();
             if !rows.is_empty() {
                 self.mutable_run.insert_many(rows);
             }
             if self.mutable_run.approx_bytes() >= self.mutable_run_spill_bytes {
+                if self.is_detached_mounted() {
+                    return Err(MongrelError::NotFound(format!(
+                        "table {} was dropped or replaced",
+                        self.table_id
+                    )));
+                }
                 self.spill_mutable_run(epoch, compression)?;
                 // The tier is now empty and its data is durably in a run → safe to
                 // mark the WAL flushed (and, for a private WAL, rotate to a fresh
                 // segment so the flushed records aren't replayed). If either
                 // publication step fails after the mutable run was cleared and
-                // replaced by a live `RunRef`, poison the table so a subsequent
-                // checkpoint cannot reset the WAL around an uncertain manifest.
+                // replaced by a live `RunRef`, poison the table — EXCEPT when
+                // the table was concurrently detached (`NotFound`), which must
+                // fail closed locally without poisoning the healthy database.
                 let publish_res: Result<()> = (|| {
                     self.mark_flushed(epoch)?;
+                    if self.is_detached_mounted() {
+                        return Err(MongrelError::NotFound(format!(
+                            "table {} was dropped or replaced",
+                            self.table_id
+                        )));
+                    }
                     self.persist_manifest(epoch)?;
                     Ok(())
                 })();
                 if let Err(err) = publish_res {
-                    self.poison_after_maintenance_publish_failure();
+                    if !matches!(err, MongrelError::NotFound(_)) {
+                        self.poison_after_maintenance_publish_failure();
+                    }
                     return Err(err);
                 }
                 if !defer_index_checkpoint {
@@ -9785,8 +9876,16 @@ impl Table {
                 // Informational in the shared log (recovery gates on the manifest
                 // `flushed_epoch`); not separately fsynced — the run + manifest
                 // are the durability point and the underlying rows were already
-                // fsynced at their commit.
-                s.wal.lock().append_system(op)?;
+                // fsynced at their commit. Wave 2 v6 P0-B: re-check detachment
+                // under `s.wal.lock()` so a dropped table never appends `Op::Flush`.
+                let mut wal = s.wal.lock();
+                if s.detached.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err(MongrelError::NotFound(format!(
+                        "table {} was dropped or replaced",
+                        self.table_id
+                    )));
+                }
+                wal.append_system(op)?;
             }
             WalSink::ReadOnly => return Err(MongrelError::ReadOnlyReplica),
         }

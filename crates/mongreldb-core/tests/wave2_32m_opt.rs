@@ -868,14 +868,27 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
     t_rename.join().unwrap();
     assert_eq!(commits_ok.load(Ordering::Relaxed), 24);
 
-    // Stage an uncommitted mutation on `staged_handle`, then race mounted
-    // commits against `drop_table` and assert fail-closed `Err(NotFound)` on
-    // `put()`, `commit()` (including already-staged ops), `flush()`, and
-    // `read_generation_with_context()`.
+    // Wave 2 v6 P2-A: lower spill threshold so `flush()` actually spills runs
+    // + appends `Op::Flush` + persists manifest while racing `drop_table`, and
+    // seed committed rows in memtable before staging a pre-drop uncommitted op.
     {
         let mut g = staged_handle.lock();
+        g.set_mutable_run_spill_bytes(1);
+        for i in 100..=104i64 {
+            g.put(make_row(
+                i,
+                1,
+                None,
+                unit_vec(4, i as usize),
+                &[(1, 1.0)],
+                b"committed_in_mem".to_vec(),
+                b"u",
+            ))
+            .unwrap();
+        }
+        g.commit().unwrap();
         g.put(make_row(
-            100,
+            105,
             1,
             None,
             unit_vec(4, 0),
@@ -912,6 +925,13 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
                     Err(other) => panic!("unexpected commit error during drop race: {other:?}"),
                     Ok(_) => {}
                 }
+                // Exercise mid-flush spill/mark_flushed/persist_manifest racing drop_table!
+                match g.flush() {
+                    Err(MongrelError::NotFound(_)) => break,
+                    Err(MongrelError::DurableCommit { .. }) => break,
+                    Err(other) => panic!("unexpected flush error during drop race: {other:?}"),
+                    Ok(_) => {}
+                }
             }
             let _ = w2_tx.send(());
         })
@@ -935,6 +955,27 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
         .expect("mounted commit/flush deadlocked against concurrent drop_table");
     t_drop_writer.join().unwrap();
     dropper_thread.join().unwrap();
+    // Database itself must remain completely healthy (not poisoned by detached flush!).
+    race_db
+        .create_table("after_race_healthy", wave2_hybrid_schema(4))
+        .unwrap();
+    race_db
+        .transaction(|txn| {
+            txn.put(
+                "after_race_healthy",
+                make_row(
+                    1,
+                    1,
+                    None,
+                    unit_vec(4, 0),
+                    &[(1, 1.0)],
+                    b"ok".to_vec(),
+                    b"u",
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
     assert!(matches!(
         racer_handle.read_generation_with_context(None),
         Err(MongrelError::NotFound(_))
@@ -948,6 +989,14 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
         assert!(
             matches!(g.flush(), Err(MongrelError::NotFound(_))),
             "detached handle must fail closed with NotFound on flush"
+        );
+        assert!(
+            matches!(g.rebuild_indexes(), Err(MongrelError::NotFound(_))),
+            "detached handle must fail closed with NotFound on rebuild_indexes"
+        );
+        assert!(
+            matches!(g.compact(), Err(MongrelError::NotFound(_))),
+            "detached handle must fail closed with NotFound on compact"
         );
         assert!(
             matches!(

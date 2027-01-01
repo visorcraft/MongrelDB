@@ -236,6 +236,7 @@ impl Table {
     where
         F: FnOnce() -> bool,
     {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
         let compression = options
             .compression
             .resolve_for_compaction(self.compaction_zstd_level())?;
@@ -450,8 +451,17 @@ impl Table {
             if !pending_uncommitted && !self.wal_is_read_only() {
                 self.mark_flushed(maintenance_epoch)?;
             }
+            if self.is_detached_mounted() {
+                return Err(MongrelError::NotFound(format!(
+                    "table {} was dropped or replaced",
+                    self.table_id()
+                )));
+            }
             self.persist_manifest(maintenance_epoch)
         })() {
+            if matches!(error, MongrelError::NotFound(_)) {
+                return Err(error);
+            }
             self.poison_after_maintenance_publish_failure();
             return Err(MongrelError::CommitOutcomeUnknown {
                 epoch: maintenance_epoch.0,

@@ -4651,6 +4651,7 @@ impl Database {
                     lifecycle: Arc::clone(&lifecycle),
                     hlc: Arc::clone(&hlc),
                     detached: Arc::clone(&detached),
+                    active_table_gens: Arc::clone(&active_table_gens),
                 }),
                 table_name: Some(entry.name.clone()),
                 auth: auth_checker.clone(),
@@ -5937,12 +5938,21 @@ impl Database {
             _ => None,
         };
         if let crate::catalog_cmds::CatalogDelta::TableDropped { table_id, .. } = &delta {
+            // Wave 2 v6 P0-A: hold `commit_lock` across replicated drop detach
+            // + `shared_wal` barrier + epoch advance so no in-flight mounted
+            // `commit_shared` / `wal_append_data` / `mark_flushed` can race
+            // past detachment.
+            let _commit = self.commit_lock.lock();
             let dropped = self.tables.write().remove(table_id);
             if let Some(dropped) = dropped {
                 dropped.detach();
             }
-        }
-        if let Some(referenced) = referenced_epoch {
+            drop(self.shared_wal.lock());
+            if let Some(referenced) = referenced_epoch {
+                self.epoch.advance_recovered(Epoch(referenced));
+                next_catalog.db_epoch = next_catalog.db_epoch.max(referenced);
+            }
+        } else if let Some(referenced) = referenced_epoch {
             self.epoch.advance_recovered(Epoch(referenced));
             next_catalog.db_epoch = next_catalog.db_epoch.max(referenced);
         }
@@ -5999,6 +6009,7 @@ impl Database {
                 lifecycle: Arc::clone(&self.lifecycle),
                 hlc: Arc::clone(&self.hlc),
                 detached: Arc::clone(&detached),
+                active_table_gens: Arc::clone(&self.active_table_gens),
             }),
             table_name: Some(entry.name.clone()),
             auth: self.table_auth_checker(),
@@ -15831,6 +15842,7 @@ impl Database {
                 lifecycle: Arc::clone(&self.lifecycle),
                 hlc: Arc::clone(&self.hlc),
                 detached: Arc::clone(&detached),
+                active_table_gens: Arc::clone(&self.active_table_gens),
             }),
             table_name: Some(name.to_string()),
             auth: self.table_auth_checker(),
@@ -16049,6 +16061,9 @@ impl Database {
         if let Some(dropped) = dropped {
             dropped.detach();
         }
+        // Wave 2 v6 P0-B: barrier against any in-flight `wal_append_data` /
+        // `mark_flushed` holding `shared_wal` before drop publication finishes.
+        drop(self.shared_wal.lock());
         self.finish_durable_publish(epoch, &mut _epoch_guard, &receipt, checkpoint)?;
         Ok(epoch)
     }
@@ -16359,6 +16374,7 @@ impl Database {
         if let Some(replaced) = replaced {
             replaced.detach();
         }
+        drop(self.shared_wal.lock());
         if let Some(table) = target_guard.as_mut() {
             table.set_catalog_name(new_name.to_string());
         }
@@ -18097,6 +18113,7 @@ impl Database {
         for (_, handle) in &handles {
             handle.detach();
         }
+        drop(self.shared_wal.lock());
         {
             let mut live_tables = self.tables.write();
             for table_id in &bad_tables {
