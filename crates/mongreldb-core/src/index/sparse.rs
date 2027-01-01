@@ -104,6 +104,8 @@ pub(crate) struct PersistedSparse {
     token_dir: std::sync::OnceLock<Arc<DecodedTokenDir>>,
     token_dir_init_lock: parking_lot::Mutex<()>,
     block_cache: parking_lot::Mutex<PostingBlockCache>,
+    #[cfg(test)]
+    raw_block_reads: std::sync::atomic::AtomicUsize,
 }
 
 impl PersistedSparse {
@@ -121,7 +123,15 @@ impl PersistedSparse {
             token_dir: std::sync::OnceLock::new(),
             token_dir_init_lock: parking_lot::Mutex::new(()),
             block_cache: parking_lot::Mutex::new(PostingBlockCache::new()),
+            #[cfg(test)]
+            raw_block_reads: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn raw_block_reads(&self) -> usize {
+        self.raw_block_reads
+            .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -319,6 +329,9 @@ impl PersistedSparse {
                 t.sparse_posting_blocks_read = t.sparse_posting_blocks_read.saturating_add(1);
             });
         }
+        #[cfg(test)]
+        self.raw_block_reads
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let bytes = self.section_file.read_section(desc)?;
         if bytes.len() != expected_len {
             return Err(MongrelError::InvalidArgument(format!(
@@ -405,6 +418,14 @@ impl PersistedSparse {
                 limit: MAX_SPARSE_TOKEN_DIR_ENTRIES,
             }
         })?;
+        // Sequential single-block cursor: `load_token_dir` enforces that
+        // `dir.entries` covers `0..total_stream_bytes` contiguously in
+        // non-decreasing `stream_offset` order, so retaining the last decoded
+        // block locally ensures every 32 KiB posting block is read,
+        // authenticated, and decompressed AT MOST ONCE across the full sweep
+        // without warming the shared query `block_cache`.
+        let block_bytes = dir.block_bytes;
+        let mut current_block: Option<(usize, Arc<Vec<u8>>)> = None;
         for &entry in &dir.entries {
             let prealloc = (entry.posting_count as usize).min(MAX_POSTING_LIST_PREALLOC);
             let mut list = Vec::new();
@@ -414,10 +435,36 @@ impl PersistedSparse {
                     requested: prealloc,
                     limit: MAX_POSTING_LIST_PREALLOC,
                 })?;
-            self.visit_entry_postings(&dir, entry, None, false, &mut |rid, weight| {
-                list.push((rid, weight));
-                Ok(())
-            })?;
+            let start = entry.stream_offset;
+            let end = start + entry.byte_length;
+            if start < end {
+                let first_block = (start / block_bytes) as usize;
+                let last_block = ((end - 1) / block_bytes) as usize;
+                for b in first_block..=last_block {
+                    let block_stream_start = (b as u64) * block_bytes;
+                    let block_stream_end =
+                        (block_stream_start + block_bytes).min(dir.total_stream_bytes);
+                    let expected_block_len = (block_stream_end - block_stream_start) as usize;
+                    let needs_load = !matches!(&current_block, Some((idx, _)) if *idx == b);
+                    if needs_load {
+                        let loaded = self.read_block(b, expected_block_len, false)?;
+                        current_block = Some((b, loaded));
+                    }
+                    let block = &current_block.as_ref().expect("block loaded").1;
+                    let slice_lo = (start.max(block_stream_start) - block_stream_start) as usize;
+                    let slice_hi = (end.min(block_stream_end) - block_stream_start) as usize;
+                    let slice = &block[slice_lo..slice_hi];
+                    let (chunks, remainder) =
+                        slice.as_chunks::<{ SPARSE_POSTING_WIDTH as usize }>();
+                    debug_assert!(remainder.is_empty());
+                    for rec in chunks {
+                        let rid = RowId(u64::from_le_bytes(rec[0..8].try_into().unwrap()));
+                        let weight =
+                            f32::from_bits(u32::from_le_bytes(rec[8..12].try_into().unwrap()));
+                        list.push((rid, weight));
+                    }
+                }
+            }
             out.push((entry.token_id, list));
         }
         Ok(out)
@@ -438,17 +485,88 @@ impl PersistedSparse {
     }
 }
 
+/// Maximum combined owned-delta bytes merged in a single foreground Sparse
+/// consolidation under the writer lock.
+const MAX_FOREGROUND_DELTA_MERGE_BYTES: usize = 1024 * 1024;
+/// Geometric size-tier ratio for owned delta suffix merging (`O(N log N)`
+/// cumulative copy amplification across repeated tiny seals).
+const DELTA_TIER_MERGE_RATIO: usize = 2;
+/// Minimum owned deltas before foreground consolidation runs when persisted
+/// layers are present.
+const MIN_OWNED_DELTAS_WITH_PERSISTED: usize = 4;
+/// Hard safety bound on owned delta layers so query fan-out stays `O(1)`.
+const MAX_OWNED_DELTAS_HARD_CAP: usize = crate::MAX_READ_GENERATION_LAYERS * 2;
+/// Approximate bytes per `(RowId, f32)` posting entry.
+const SPARSE_POSTING_APPROX_BYTES: usize = std::mem::size_of::<(RowId, f32)>();
+
+fn select_owned_delta_merge_range(sizes: &[usize], delta_start: usize) -> Option<(usize, usize)> {
+    let owned_count = sizes.len();
+    let owned_budget = crate::MAX_READ_GENERATION_LAYERS
+        .saturating_sub(delta_start)
+        .max(MIN_OWNED_DELTAS_WITH_PERSISTED);
+    if owned_count < owned_budget {
+        return None;
+    }
+    let end = owned_count;
+    let mut start = end - 1;
+    let mut suffix_bytes = sizes[start];
+    if suffix_bytes <= MAX_FOREGROUND_DELTA_MERGE_BYTES {
+        while start > 0 {
+            let prev = sizes[start - 1];
+            let next_total = suffix_bytes.saturating_add(prev);
+            if next_total > MAX_FOREGROUND_DELTA_MERGE_BYTES {
+                break;
+            }
+            if prev > suffix_bytes.max(1).saturating_mul(DELTA_TIER_MERGE_RATIO) {
+                break;
+            }
+            start -= 1;
+            suffix_bytes = next_total;
+        }
+    }
+    if end - start >= 2 {
+        return Some((start, end));
+    }
+    if owned_count <= MAX_OWNED_DELTAS_HARD_CAP {
+        return None;
+    }
+    let mut best_idx = 0usize;
+    let mut best_bytes = usize::MAX;
+    for i in 0..(owned_count - 1) {
+        let pair_bytes = sizes[i].saturating_add(sizes[i + 1]);
+        if pair_bytes < best_bytes {
+            best_bytes = pair_bytes;
+            best_idx = i;
+        }
+    }
+    Some((best_idx, best_idx + 2))
+}
+
 #[derive(Clone)]
 enum SparseLayer {
-    Owned(Arc<Postings>),
+    Owned {
+        postings: Arc<Postings>,
+        approx_bytes: usize,
+    },
     Persisted(Arc<PersistedSparse>),
 }
 
 impl SparseLayer {
+    fn is_persisted(&self) -> bool {
+        matches!(self, Self::Persisted(_))
+    }
+
     fn is_empty(&self) -> bool {
         match self {
-            Self::Owned(map) => map.is_empty(),
+            Self::Owned { postings, .. } => postings.is_empty(),
             Self::Persisted(p) => p.is_empty(),
+        }
+    }
+
+    fn approx_bytes(&self) -> usize {
+        match self {
+            Self::Owned { approx_bytes, .. } => *approx_bytes,
+            Self::Persisted(_) => 0,
         }
     }
 
@@ -459,8 +577,8 @@ impl SparseLayer {
         visit: &mut impl FnMut(RowId, f32) -> Result<()>,
     ) -> Result<()> {
         match self {
-            Self::Owned(map) => {
-                if let Some(list) = map.get(&token) {
+            Self::Owned { postings, .. } => {
+                if let Some(list) = postings.get(&token) {
                     for chunk in list.chunks(256) {
                         if let Some(ctx) = context {
                             ctx.consume(chunk.len())?;
@@ -482,6 +600,11 @@ impl SparseLayer {
 pub struct SparseIndex {
     frozen: Arc<Vec<SparseLayer>>,
     active: Postings,
+    active_approx_bytes: usize,
+    #[cfg(test)]
+    foreground_delta_postings_copied: usize,
+    #[cfg(test)]
+    max_single_foreground_merge_bytes: usize,
 }
 
 /// Fast non-cryptographic hasher for internal `u64` RowId keys in sparse
@@ -620,6 +743,11 @@ impl SparseIndex {
         Self {
             frozen: Arc::new(Vec::new()),
             active: HashMap::new(),
+            active_approx_bytes: 0,
+            #[cfg(test)]
+            foreground_delta_postings_copied: 0,
+            #[cfg(test)]
+            max_single_foreground_merge_bytes: 0,
         }
     }
 
@@ -627,7 +755,12 @@ impl SparseIndex {
     /// tokens within one doc accumulate).
     pub fn insert(&mut self, terms: &[(u32, f32)], row_id: RowId) {
         for &(token, weight) in terms {
-            self.active.entry(token).or_default().push((row_id, weight));
+            let entry = self.active.entry(token);
+            let new_key = matches!(entry, std::collections::hash_map::Entry::Vacant(_));
+            entry.or_default().push((row_id, weight));
+            self.active_approx_bytes = self
+                .active_approx_bytes
+                .saturating_add(SPARSE_POSTING_APPROX_BYTES + if new_key { 32 } else { 0 });
         }
     }
 
@@ -901,6 +1034,11 @@ impl SparseIndex {
         Self {
             frozen: Arc::new(vec![SparseLayer::Persisted(persisted)]),
             active: HashMap::new(),
+            active_approx_bytes: 0,
+            #[cfg(test)]
+            foreground_delta_postings_copied: 0,
+            #[cfg(test)]
+            max_single_foreground_merge_bytes: 0,
         }
     }
 
@@ -911,7 +1049,7 @@ impl SparseIndex {
         let mut entries = HashMap::<u32, Vec<(RowId, f32)>>::new();
         for layer in self.frozen.iter() {
             match layer {
-                SparseLayer::Owned(postings) => {
+                SparseLayer::Owned { postings, .. } => {
                     for (&token, list) in postings.as_ref() {
                         entries.entry(token).or_default().extend(list);
                     }
@@ -940,12 +1078,21 @@ impl SparseIndex {
     /// Rebuild from a snapshot produced by [`SparseIndex::entries`].
     pub fn from_entries(entries: Vec<(u32, Vec<(RowId, f32)>)>) -> Self {
         let mut active = HashMap::new();
+        let mut active_approx_bytes = 0usize;
         for (t, list) in entries {
+            active_approx_bytes = active_approx_bytes
+                .saturating_add(32)
+                .saturating_add(list.len().saturating_mul(SPARSE_POSTING_APPROX_BYTES));
             active.insert(t, list);
         }
         Self {
             frozen: Arc::new(Vec::new()),
             active,
+            active_approx_bytes,
+            #[cfg(test)]
+            foreground_delta_postings_copied: 0,
+            #[cfg(test)]
+            max_single_foreground_merge_bytes: 0,
         }
     }
 
@@ -953,28 +1100,105 @@ impl SparseIndex {
         if self.active.is_empty() {
             return;
         }
-        Arc::make_mut(&mut self.frozen).push(SparseLayer::Owned(Arc::new(std::mem::take(
-            &mut self.active,
-        ))));
-        if self.frozen.len() >= crate::MAX_READ_GENERATION_LAYERS {
-            self.consolidate();
+        let approx_bytes = std::mem::take(&mut self.active_approx_bytes);
+        Arc::make_mut(&mut self.frozen).push(SparseLayer::Owned {
+            postings: Arc::new(std::mem::take(&mut self.active)),
+            approx_bytes,
+        });
+        let delta_start = self
+            .frozen
+            .iter()
+            .rposition(SparseLayer::is_persisted)
+            .map_or(0, |idx| idx + 1);
+        let owned_sizes: Vec<usize> = self.frozen[delta_start..]
+            .iter()
+            .map(SparseLayer::approx_bytes)
+            .collect();
+        // Keep persisted base layers pinned and shared out of foreground
+        // consolidation; apply byte-aware geometric size-tiered merging over
+        // the owned delta suffix so foreground seal work stays bounded in
+        // bytes and `O(N log N)` cumulatively.
+        if let Some((rel_start, rel_end)) =
+            select_owned_delta_merge_range(&owned_sizes, delta_start)
+        {
+            self.merge_owned_delta_range(delta_start + rel_start, delta_start + rel_end);
         }
     }
 
-    fn consolidate(&mut self) {
-        let Ok(entries) = self.try_entries() else {
-            return;
-        };
-        let mut postings = HashMap::new();
-        for (token, list) in entries {
-            postings.insert(token, list);
+    fn merge_owned_delta_range(&mut self, start: usize, end: usize) {
+        debug_assert!(start < end && end <= self.frozen.len());
+        let mut merged: Postings = HashMap::new();
+        let mut merged_bytes = 0usize;
+        #[cfg(test)]
+        let mut postings_copied = 0usize;
+        for layer in &self.frozen[start..end] {
+            let SparseLayer::Owned {
+                postings,
+                approx_bytes,
+            } = layer
+            else {
+                debug_assert!(
+                    false,
+                    "owned delta merge range cannot contain persisted layers"
+                );
+                return;
+            };
+            merged_bytes = merged_bytes.saturating_add(*approx_bytes);
+            for (&token, list) in postings.as_ref() {
+                #[cfg(test)]
+                {
+                    postings_copied = postings_copied.saturating_add(list.len());
+                }
+                merged.entry(token).or_default().extend(list);
+            }
         }
-        self.frozen = Arc::new(vec![SparseLayer::Owned(Arc::new(postings))]);
+        #[cfg(test)]
+        {
+            self.foreground_delta_postings_copied = self
+                .foreground_delta_postings_copied
+                .saturating_add(postings_copied);
+            self.max_single_foreground_merge_bytes =
+                self.max_single_foreground_merge_bytes.max(merged_bytes);
+        }
+        let mut next = Vec::with_capacity(self.frozen.len() - (end - start) + 1);
+        next.extend_from_slice(&self.frozen[..start]);
+        next.push(SparseLayer::Owned {
+            postings: Arc::new(merged),
+            approx_bytes: merged_bytes,
+        });
+        next.extend_from_slice(&self.frozen[end..]);
+        self.frozen = Arc::new(next);
     }
 
     #[cfg(test)]
     pub(crate) fn frozen_layer_count(&self) -> usize {
         self.frozen.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persisted_layer_count(&self) -> usize {
+        self.frozen.iter().filter(|l| l.is_persisted()).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persisted_raw_block_reads(&self) -> usize {
+        self.frozen
+            .iter()
+            .map(|l| match l {
+                SparseLayer::Owned { .. } => 0,
+                SparseLayer::Persisted(p) => p.raw_block_reads(),
+            })
+            .sum()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn foreground_delta_postings_copied(&self) -> usize {
+        self.foreground_delta_postings_copied
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_single_foreground_merge_bytes(&self) -> usize {
+        self.max_single_foreground_merge_bytes
     }
 }
 
@@ -1287,5 +1511,179 @@ mod tests {
         assert!(cache.get(0).is_none(), "oldest block must be evicted");
         assert!(cache.get(11).is_some(), "newest block must remain cached");
         assert_eq!(cache.map.len(), MAX_CACHED_POSTING_BYTES / chunk);
+    }
+
+    #[test]
+    fn persisted_sparse_try_all_entries_decodes_each_shared_block_once_and_tiered_seal_preserves_base(
+    ) {
+        use crate::global_idx::{self, IndexSnapshot};
+        use crate::index::HotIndex;
+        use crate::schema::{
+            ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema, TypeId,
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema {
+            schema_id: 12,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "terms".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![IndexDef {
+                name: "sp_terms".into(),
+                column_id: 2,
+                kind: IndexKind::Sparse,
+                predicate: None,
+                options: IndexOptions::default(),
+            }],
+            colocation: Vec::new(),
+            constraints: Default::default(),
+            clustered: false,
+        };
+
+        // Long-tail vocabulary: 1,200 distinct rare tokens with 2 postings each
+        // (2,400 postings total < 2,730 postings/block -> 1 single 32 KiB block).
+        let mut sp = SparseIndex::new();
+        for tok in 1..=1200u32 {
+            sp.insert(&[(tok, 1.5)], RowId(u64::from(tok)));
+            sp.insert(&[(tok, 0.5)], RowId(10_000 + u64::from(tok)));
+        }
+        // Plus one multi-block token (3,000 postings) spanning across block 0 -> block 1
+        // to exercise cross-block boundary handoff in the sequential block cursor.
+        for r in 1..=3000u64 {
+            sp.insert(&[(2000, 2.0)], RowId(20_000 + r));
+        }
+
+        let hot = HotIndex::new();
+        let bitmap = HashMap::new();
+        let ann = HashMap::new();
+        let fm = HashMap::new();
+        let mut sparse_map = HashMap::new();
+        sparse_map.insert(2u16, sp);
+        let minhash = HashMap::new();
+        let learned_range = HashMap::new();
+
+        global_idx::write_atomic_with_schema(
+            dir.path(),
+            21,
+            schema.schema_id,
+            1,
+            IndexSnapshot {
+                hot: &hot,
+                bitmap: &bitmap,
+                ann: &ann,
+                fm: &fm,
+                sparse: &sparse_map,
+                minhash: &minhash,
+                learned_range: &learned_range,
+            },
+            None,
+        )
+        .unwrap();
+
+        let loaded = global_idx::read(dir.path(), 21, &schema, None)
+            .unwrap()
+            .expect("v8 sparse checkpoint must load");
+        let mut persisted_sp = loaded.sparse.get(&2).unwrap().clone();
+        assert_eq!(persisted_sp.persisted_layer_count(), 1);
+        assert_eq!(persisted_sp.persisted_raw_block_reads(), 0);
+
+        // P0.1: 1,000 alternating 1-row insert + seal loops must NEVER read or
+        // de-persist the persisted sparse base.
+        for i in 1..=1000u64 {
+            persisted_sp.insert(
+                &[(1, 0.25), (9000 + (i as u32 % 50), 1.0)],
+                RowId(50_000 + i),
+            );
+            persisted_sp.seal();
+            assert_eq!(
+                persisted_sp.persisted_layer_count(),
+                1,
+                "persisted sparse base must stay pinned at iter {i}"
+            );
+            assert_eq!(
+                persisted_sp.persisted_raw_block_reads(),
+                0,
+                "delta-only consolidation must perform zero persisted sparse block reads (iter {i})"
+            );
+            assert!(
+                persisted_sp.frozen_layer_count() <= 1 + MAX_OWNED_DELTAS_HARD_CAP,
+                "frozen sparse layer count must stay bounded (iter {i})"
+            );
+        }
+        // P1-03: 1,000 tiny seals (2 postings each = 2,000 total) must stay
+        // sub-quadratic O(N log N) and obey the 1 MiB foreground byte cap.
+        assert!(
+            persisted_sp.foreground_delta_postings_copied() < 12 * 2000,
+            "expected O(N log N) sparse delta copies, got {}",
+            persisted_sp.foreground_delta_postings_copied()
+        );
+        assert!(
+            persisted_sp.max_single_foreground_merge_bytes() <= MAX_FOREGROUND_DELTA_MERGE_BYTES,
+            "single foreground sparse merge exceeded byte cap: {}",
+            persisted_sp.max_single_foreground_merge_bytes()
+        );
+
+        // P0.4: full sweep via `try_entries()` (e.g. during checkpoint rewrite)
+        // must decode each shared 32 KiB posting block AT MOST ONCE (2 blocks
+        // total for 5,400 postings, NOT 1,201+ reads!) and must not warm the
+        // query block cache.
+        let (all_entries, trace) =
+            crate::trace::QueryTrace::capture(|| persisted_sp.try_entries().unwrap());
+        assert_eq!(
+            persisted_sp.persisted_raw_block_reads(),
+            2,
+            "try_all_entries must read each posting block exactly once (2 blocks for 5,400 postings)"
+        );
+        assert_eq!(
+            trace.sparse_posting_blocks_read, 0,
+            "try_all_entries must not warm shared query cache or skew query counters"
+        );
+        let by_tok: HashMap<u32, Vec<(RowId, f32)>> = all_entries.into_iter().collect();
+        assert_eq!(by_tok.len(), 1200 + 1 + 50);
+        assert_eq!(by_tok[&1].len(), 2 + 1000);
+        assert_eq!(by_tok[&1200].len(), 2);
+        assert_eq!(by_tok[&2000].len(), 3000);
+        // Verify search across persisted base + consolidated owned deltas.
+        let hits = persisted_sp.try_search(&[(1, 1.0)], 5).unwrap();
+        assert_eq!(hits[0].0, RowId(1));
+        assert!((hits[0].1 - 1.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sparse_foreground_delta_byte_cap_avoids_copying_large_owned_tier() {
+        let mut sp = SparseIndex::new();
+        // Seed a >1 MiB owned delta (~100,000 postings = ~1.2 MiB) so
+        // foreground suffix merges leave it untouched.
+        for i in 0..100_000u64 {
+            sp.insert(&[(1 + (i % 64) as u32, 0.5)], RowId(i + 1));
+        }
+        sp.seal();
+        assert_eq!(sp.frozen_layer_count(), 1);
+        for i in 0..40u64 {
+            sp.insert(&[(9000 + i as u32, 2.0)], RowId(500_000 + i));
+            sp.seal();
+        }
+        assert!(
+            sp.max_single_foreground_merge_bytes() <= MAX_FOREGROUND_DELTA_MERGE_BYTES,
+            "sparse foreground merge exceeded 1 MiB byte cap: {}",
+            sp.max_single_foreground_merge_bytes()
+        );
+        let hit = sp.try_search(&[(9039, 1.0)], 1).unwrap();
+        assert_eq!(hit, vec![(RowId(500_039), 2.0)]);
     }
 }

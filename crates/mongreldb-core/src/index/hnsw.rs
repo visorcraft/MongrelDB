@@ -616,6 +616,64 @@ impl Hnsw {
         Ok(scored)
     }
 
+    /// Bounded-memory exact streaming top-`k` scan over latest vectors matching
+    /// `accept`. Retains only a `k`-entry max-heap rather than materializing
+    /// all rows in memory. Returns `(candidates, has_more)`.
+    pub(crate) fn exact_scan_filtered_with_context(
+        &self,
+        query_bits: &[u8],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+        accept: &mut dyn FnMut(RowId) -> bool,
+    ) -> Result<(Vec<(RowId, Dist)>, bool)> {
+        if query_bits.len() != self.bytes_per_vec {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "binary HNSW query length {} does not match index bytes_per_vec {}",
+                query_bits.len(),
+                self.bytes_per_vec
+            )));
+        }
+        if k == 0 || self.vectors.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let mut heap: BinaryHeap<(Dist, RowId)> = BinaryHeap::with_capacity(k.min(4096) + 1);
+        let mut has_more = false;
+        let work = crate::query::work_units(self.bytes_per_vec, crate::query::HAMMING_WORK_QUANTUM);
+        for (node, vector) in self.vectors.iter().enumerate() {
+            if node & 255 == 0 {
+                if let Some(context) = context {
+                    context.checkpoint()?;
+                }
+            }
+            let row_id = self.row_ids[node];
+            if self.row_to_latest_node.get(&row_id) != Some(&node) {
+                continue;
+            }
+            if !accept(row_id) {
+                continue;
+            }
+            if let Some(context) = context {
+                context.consume(work)?;
+            }
+            let entry = (hamming(query_bits, vector), row_id);
+            if heap.len() < k {
+                heap.push(entry);
+            } else if let Some(&worst) = heap.peek() {
+                has_more = true;
+                if entry < worst {
+                    heap.pop();
+                    heap.push(entry);
+                }
+            }
+        }
+        let mut out: Vec<(RowId, Dist)> = heap
+            .into_iter()
+            .map(|(distance, row_id)| (row_id, distance))
+            .collect();
+        out.sort_unstable_by_key(|(row_id, distance)| (*distance, *row_id));
+        Ok((out, has_more))
+    }
+
     /// Put `node`'s row into `beam`.
     ///
     /// With `beam.latest`, the score is the row's newest vector, and each row
@@ -1190,6 +1248,15 @@ impl DenseHnsw {
         self.row_to_latest_node.contains_key(&row_id)
     }
 
+    /// Borrow the latest full-precision f32 vector stored for `row_id` in O(1).
+    #[inline]
+    pub(crate) fn latest_vector(&self, row_id: RowId) -> Option<&[f32]> {
+        self.row_to_latest_node
+            .get(&row_id)
+            .and_then(|&node| self.vectors.get(node))
+            .map(Vec::as_slice)
+    }
+
     pub fn len(&self) -> usize {
         self.vectors.len()
     }
@@ -1530,8 +1597,11 @@ impl DenseHnsw {
         let query_norm = l2_norm(query);
         let ef = ef.max(k);
         if ef >= self.vectors.len() {
-            let mut results = Vec::with_capacity(self.vectors.len());
+            let mut results = Vec::with_capacity(self.row_to_latest_node.len());
             for (node, vector) in self.vectors.iter().enumerate() {
+                if self.row_to_latest_node.get(&self.row_ids[node]) != Some(&node) {
+                    continue;
+                }
                 if let Some(context) = context {
                     context.consume(crate::query::work_units(
                         self.dim,
@@ -1571,6 +1641,34 @@ impl DenseHnsw {
             ep = self.search_layer_with_context(query, query_norm, ep, 1, lc, context)?;
         }
         let mut results = self.search_layer_with_context(query, query_norm, ep, ef, 0, context)?;
+        if self.row_to_latest_node.len() < self.vectors.len() {
+            // Duplicate RowIds exist inside this graph: always score each
+            // visited row's latest vector and deduplicate by RowId so a stale
+            // version can never outrank or shadow the current version.
+            let mut latest_by_row: HashMap<RowId, (f32, usize)> =
+                HashMap::with_capacity(results.len());
+            for (dist, node) in results {
+                let row_id = self.row_ids[node];
+                let Some(&latest_node) = self.row_to_latest_node.get(&row_id) else {
+                    continue;
+                };
+                if latest_by_row.contains_key(&row_id) {
+                    continue;
+                }
+                let latest_dist = if latest_node == node {
+                    dist
+                } else {
+                    cosine_distance_with_norms(
+                        query,
+                        query_norm,
+                        &self.vectors[latest_node],
+                        self.norms[latest_node],
+                    )
+                };
+                latest_by_row.insert(row_id, (latest_dist, latest_node));
+            }
+            results = latest_by_row.into_values().collect();
+        }
         results.sort_by(|(da, na), (db, nb)| {
             da.total_cmp(db)
                 .then_with(|| self.row_ids[*na].cmp(&self.row_ids[*nb]))
@@ -1638,6 +1736,75 @@ impl DenseHnsw {
         }
         scored.sort_by(cmp);
         Ok(scored)
+    }
+
+    /// Bounded-memory exact streaming top-`k` scan over latest vectors matching
+    /// `accept`. Retains only a `k`-entry max-heap rather than materializing
+    /// all rows in memory. Returns `(candidates, has_more)`.
+    pub(crate) fn exact_scan_filtered_with_context(
+        &self,
+        query: &[f32],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+        accept: &mut dyn FnMut(RowId) -> bool,
+    ) -> Result<(Vec<(RowId, f32)>, bool)> {
+        if query.len() != self.dim {
+            return Err(crate::MongrelError::InvalidArgument(format!(
+                "dense query length {} does not match index dim {}",
+                query.len(),
+                self.dim
+            )));
+        }
+        if !query.iter().all(|x| x.is_finite()) {
+            return Err(crate::MongrelError::InvalidArgument(
+                "dense query contains non-finite value".into(),
+            ));
+        }
+        if k == 0 || self.vectors.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let query_norm = l2_norm(query);
+        let mut heap: BinaryHeap<(DistF32, RowId)> = BinaryHeap::with_capacity(k.min(4096) + 1);
+        let mut has_more = false;
+        let work = crate::query::work_units(self.dim, crate::query::FLOAT_WORK_QUANTUM);
+        for (node, vector) in self.vectors.iter().enumerate() {
+            if node & 255 == 0 {
+                if let Some(context) = context {
+                    context.checkpoint()?;
+                }
+            }
+            let row_id = self.row_ids[node];
+            if self.row_to_latest_node.get(&row_id) != Some(&node) {
+                continue;
+            }
+            if !accept(row_id) {
+                continue;
+            }
+            if let Some(context) = context {
+                context.consume(work)?;
+            }
+            let distance = cosine_distance_with_norms(query, query_norm, vector, self.norms[node]);
+            let entry = (DistF32(distance), row_id);
+            if heap.len() < k {
+                heap.push(entry);
+            } else if let Some(&worst) = heap.peek() {
+                has_more = true;
+                if entry < worst {
+                    heap.pop();
+                    heap.push(entry);
+                }
+            }
+        }
+        let mut out: Vec<(RowId, f32)> = heap
+            .into_iter()
+            .map(|(distance, row_id)| (row_id, distance.0))
+            .collect();
+        out.sort_unstable_by(|(left_id, left_d), (right_id, right_d)| {
+            left_d
+                .total_cmp(right_d)
+                .then_with(|| left_id.cmp(right_id))
+        });
+        Ok((out, has_more))
     }
 
     #[allow(clippy::too_many_arguments)]

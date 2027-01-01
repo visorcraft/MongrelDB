@@ -6818,8 +6818,10 @@ impl Database {
                 )?;
             }
             let result = {
+                let _ = mongreldb_fault::inject("scored_read.before_generation");
                 let (table, snapshot, _snapshot_guard, _run_pins) =
                     self.scored_read_generation(&handle, context, snapshot_override)?;
+                let _ = mongreldb_fault::inject("scored_read.after_generation");
                 let candidate_authorization = if security.rls_enabled(table_name) {
                     Some(crate::security::CandidateAuthorization {
                         table: table_name,
@@ -6848,6 +6850,7 @@ impl Database {
                 )?;
                 (result, stamp)
             };
+            let _ = mongreldb_fault::inject("scored_read.before_security_recheck");
             if let Some(context) = context {
                 context.checkpoint()?;
             }

@@ -85,6 +85,12 @@ pub(crate) enum AnnBackendCheckpoint {
     },
 }
 
+/// Result of a bounded-memory exact streaming top-`k` scan over an ANN backend.
+pub(crate) struct ExactScanResult<D> {
+    pub(crate) hits: Vec<(RowId, D)>,
+    pub(crate) has_more: bool,
+}
+
 /// The contract every concrete ANN algorithm implements. The orchestrator
 /// ([`super::AnnIndex`]) holds one active instance and zero or more frozen
 /// immutable instances (the S1C-003 base+delta layout).
@@ -102,6 +108,25 @@ pub(crate) trait AnnBackend: Send + Sync {
     /// True when this backend currently stores a vector for `row_id`.
     fn contains_row(&self, row_id: RowId) -> bool {
         self.entries().iter().any(|(_, id)| *id == row_id)
+    }
+
+    /// Borrow the lossless full-precision f32 vector for `row_id` if this
+    /// backend stores exact f32 vectors with O(1) lookup (`DenseHnsw`).
+    fn exact_f32_vector(&self, _row_id: RowId) -> Option<&[f32]> {
+        None
+    }
+
+    /// Bounded-memory exact streaming top-`k` scan over all stored vectors
+    /// passing `accept`. Returns `Ok(None)` when the backend does not support
+    /// streaming exact scans.
+    fn exact_scan_filtered(
+        &self,
+        _query: &[f32],
+        _k: usize,
+        _context: Option<&AiExecutionContext>,
+        _accept: &mut dyn FnMut(RowId) -> bool,
+    ) -> Result<Option<ExactScanResult<f64>>> {
+        Ok(None)
     }
 
     /// Build any lazy lookup tables under the AI work budget.
@@ -315,6 +340,24 @@ impl AnnBackend for Hnsw {
             .collect())
     }
 
+    fn exact_scan_filtered(
+        &self,
+        query: &[f32],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+        accept: &mut dyn FnMut(RowId) -> bool,
+    ) -> Result<Option<ExactScanResult<f64>>> {
+        let bits = super::quantize_f32_to_binary_sign(query, self.bytes_per_vec());
+        let (hits, has_more) = self.exact_scan_filtered_with_context(&bits, k, context, accept)?;
+        Ok(Some(ExactScanResult {
+            hits: hits
+                .into_iter()
+                .map(|(row_id, distance)| (row_id, f64::from(distance)))
+                .collect(),
+            has_more,
+        }))
+    }
+
     fn entries(&self) -> Vec<(Vec<u8>, RowId)> {
         Hnsw::entries(self).collect()
     }
@@ -363,6 +406,27 @@ impl AnnBackend for DenseHnsw {
 
     fn contains_row(&self, row_id: RowId) -> bool {
         DenseHnsw::contains_row(self, row_id)
+    }
+
+    fn exact_f32_vector(&self, row_id: RowId) -> Option<&[f32]> {
+        DenseHnsw::latest_vector(self, row_id)
+    }
+
+    fn exact_scan_filtered(
+        &self,
+        query: &[f32],
+        k: usize,
+        context: Option<&AiExecutionContext>,
+        accept: &mut dyn FnMut(RowId) -> bool,
+    ) -> Result<Option<ExactScanResult<f64>>> {
+        let (hits, has_more) = self.exact_scan_filtered_with_context(query, k, context, accept)?;
+        Ok(Some(ExactScanResult {
+            hits: hits
+                .into_iter()
+                .map(|(row_id, distance)| (row_id, f64::from(distance)))
+                .collect(),
+            has_more,
+        }))
     }
 
     fn insert_validated(

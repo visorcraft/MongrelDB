@@ -158,10 +158,15 @@ impl PageCache {
     }
 
     /// Insert a page (replaces any entry with the same key). Spills to the
-    /// persistent backing directory when enabled.
+    /// persistent backing directory when enabled. Entries larger than this
+    /// cache's capacity are rejected before mutation so an oversized page
+    /// never evicts resident hot entries only to evict itself.
     pub fn insert(&mut self, page: CachedPage) {
-        let key = page.content_hash;
         let size = page.bytes.len() as u64;
+        if size > self.capacity_bytes {
+            return;
+        }
+        let key = page.content_hash;
         let epoch = page.committed_epoch;
         let was_new = !self.map.contains_key(&key);
         if let Some(old) = self.map.insert(
@@ -179,6 +184,13 @@ impl PageCache {
         self.used_bytes += size;
         self.evict_if_needed();
         self.sync_governor();
+    }
+
+    /// Maximum byte budget for this cache (or shard). Callers may check this
+    /// before copying raw page slices into [`bytes::Bytes`].
+    #[inline]
+    pub fn capacity_bytes(&self) -> u64 {
+        self.capacity_bytes
     }
 
     /// Fetch the page visible to `snapshot` (the entry's committed epoch must be
@@ -307,6 +319,9 @@ impl PageCache {
                 continue;
             };
             let size = bytes.len() as u64;
+            if size > self.capacity_bytes {
+                continue;
+            }
             if self.used_bytes.saturating_add(size) > self.capacity_bytes {
                 break; // don't exceed capacity on load
             }
@@ -1085,5 +1100,93 @@ mod tests {
         assert_eq!(freed, held);
         assert_eq!(cache.used_bytes(), 0);
         assert_eq!(governor.usage(MemoryClass::DecodedCache), 0);
+    }
+
+    #[test]
+    fn oversized_entry_rejected_without_evicting_hot_entries() {
+        use crate::memory::{GovernorConfig, MemoryClass, MemoryGovernor};
+
+        let governor =
+            MemoryGovernor::new(GovernorConfig::new(1 << 20).with_reserved_floor(0)).unwrap();
+        let mut cache =
+            PageCache::new(1024).with_governor(governor.clone(), MemoryClass::PageCache);
+
+        let hot_a = [1u8; 32];
+        let hot_b = [2u8; 32];
+        cache.insert(page(hot_a, 1, &[0xAA; 400]));
+        cache.insert(page(hot_b, 1, &[0xBB; 400]));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), 800);
+        assert_eq!(governor.usage(MemoryClass::PageCache), 800);
+        assert_eq!(cache.capacity_bytes(), 1024);
+
+        // Insert a 2048-byte entry (> capacity 1024): must be rejected without
+        // evicting either hot entry or leaking governor bytes.
+        let huge = [3u8; 32];
+        cache.insert(page(huge, 1, &[0xCC; 2048]));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.used_bytes(), 800);
+        assert_eq!(governor.usage(MemoryClass::PageCache), 800);
+        assert!(cache.get(&huge, Snapshot::at(Epoch(1))).is_none());
+        assert_eq!(
+            cache.get(&hot_a, Snapshot::at(Epoch(1))).as_deref(),
+            Some(&[0xAA; 400][..])
+        );
+        assert_eq!(
+            cache.get(&hot_b, Snapshot::at(Epoch(1))).as_deref(),
+            Some(&[0xBB; 400][..])
+        );
+    }
+
+    #[test]
+    fn page_cache_capacity_boundaries_exact_zero_and_oversized_replacement() {
+        use crate::memory::{GovernorConfig, MemoryClass, MemoryGovernor};
+
+        // 1. Exact-capacity admission succeeds cleanly.
+        let governor =
+            MemoryGovernor::new(GovernorConfig::new(1 << 20).with_reserved_floor(0)).unwrap();
+        let mut cache = PageCache::new(512).with_governor(governor.clone(), MemoryClass::PageCache);
+        let exact_key = [10u8; 32];
+        cache.insert(page(exact_key, 1, &[0x11; 512]));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.used_bytes(), 512);
+        assert_eq!(governor.usage(MemoryClass::PageCache), 512);
+        assert_eq!(
+            cache.get(&exact_key, Snapshot::at(Epoch(1))).as_deref(),
+            Some(&[0x11; 512][..])
+        );
+
+        // 2. Oversized replacement of an EXISTING key preserves the existing
+        //    resident entry and leaves byte/governor accounting untouched.
+        cache.insert(page(exact_key, 2, &[0x22; 513]));
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.used_bytes(), 512);
+        assert_eq!(governor.usage(MemoryClass::PageCache), 512);
+        assert_eq!(
+            cache.get(&exact_key, Snapshot::at(Epoch(2))).as_deref(),
+            Some(&[0x11; 512][..])
+        );
+
+        // 3. Zero-capacity cache rejects any non-empty page without corrupting
+        //    accounting and admits zero-byte pages cleanly.
+        let mut zero_cache = PageCache::new(0);
+        let non_empty_key = [20u8; 32];
+        zero_cache.insert(page(non_empty_key, 1, &[0x33; 1]));
+        assert!(zero_cache.is_empty());
+        assert_eq!(zero_cache.used_bytes(), 0);
+        assert!(zero_cache
+            .get(&non_empty_key, Snapshot::at(Epoch(1)))
+            .is_none());
+
+        let empty_key = [21u8; 32];
+        zero_cache.insert(page(empty_key, 1, &[]));
+        assert_eq!(zero_cache.len(), 1);
+        assert_eq!(zero_cache.used_bytes(), 0);
+        assert_eq!(
+            zero_cache
+                .get(&empty_key, Snapshot::at(Epoch(1)))
+                .as_deref(),
+            Some(&[][..])
+        );
     }
 }

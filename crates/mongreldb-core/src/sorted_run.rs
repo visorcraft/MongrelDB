@@ -1181,28 +1181,56 @@ pub(crate) fn page_cache_key(
     k
 }
 
-/// Decrypt a raw (on-disk) page when the column is encrypted, else pass it
-/// through. The shared page cache stores the raw bytes (ciphertext when
-/// encrypted), so this runs after every cache hit or disk read.
-fn decrypt_or_passthrough(
+/// Borrowed or owned decoded/raw page bytes returned by [`RunReader::read_page`]
+/// and [`RunReader::read_page_shared`].
+///
+/// Unencrypted mmap-backed reads borrow directly from the run's immutable memory
+/// mapping (zero allocations and zero copies). Cache hits borrow the shared
+/// `bytes::Bytes` buffer (refcount bump only). Encrypted reads and non-mmap file
+/// reads return owned buffers; decrypted plaintext is never written into any
+/// persistent cache.
+pub(crate) enum PageBytes<'a> {
+    Borrowed(&'a [u8]),
+    Cached(bytes::Bytes),
+    Owned(Vec<u8>),
+}
+
+impl std::ops::Deref for PageBytes<'_> {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Borrowed(slice) => slice,
+            Self::Cached(bytes) => bytes.as_ref(),
+            Self::Owned(vec) => vec.as_slice(),
+        }
+    }
+}
+
+/// Decrypt a raw (on-disk) page when the column is encrypted, else borrow it
+/// without copying. The shared page cache stores raw on-disk bytes (ciphertext
+/// when encrypted), so this runs after every cache hit or disk read.
+fn decrypt_or_passthrough<'a>(
     cipher: Option<&dyn Cipher>,
     nonce_prefix: [u8; 12],
     column_id: u16,
     page_seq: usize,
     encrypted: bool,
-    buf: &[u8],
-) -> Result<Vec<u8>> {
+    buf: &'a [u8],
+) -> Result<std::borrow::Cow<'a, [u8]>> {
     if encrypted {
         match cipher {
-            Some(c) => {
-                Ok(c.decrypt_page(&page_nonce(nonce_prefix, column_id, page_seq as u32), buf)?)
-            }
+            Some(c) => Ok(std::borrow::Cow::Owned(c.decrypt_page(
+                &page_nonce(nonce_prefix, column_id, page_seq as u32),
+                buf,
+            )?)),
             None => Err(MongrelError::Decryption(
                 "encrypted page but no cipher".into(),
             )),
         }
     } else {
-        Ok(buf.to_vec())
+        Ok(std::borrow::Cow::Borrowed(buf))
     }
 }
 
@@ -3448,7 +3476,7 @@ impl RunReader {
             .unwrap_or(false)
     }
 
-    pub(crate) fn read_page(&mut self, column_id: u16, page_seq: usize) -> Result<Vec<u8>> {
+    pub(crate) fn read_page(&self, column_id: u16, page_seq: usize) -> Result<PageBytes<'_>> {
         let (offset, compressed_len, encrypted) = {
             let ch = self.find_header(column_id)?;
             let stat = ch
@@ -3468,64 +3496,113 @@ impl RunReader {
             .map_err(|_| MongrelError::InvalidArgument("run page offset is too large".into()))?;
         let end = usize::try_from(end)
             .map_err(|_| MongrelError::InvalidArgument("run page end is too large".into()))?;
-        // Shared cache: serve the raw (on-disk / ciphertext) page bytes if
-        // present, so concurrent readers never re-read or re-decrypt a page.
+        // Shared cache: serve raw on-disk (ciphertext when encrypted) bytes if
+        // present. Unencrypted hits return the shared `Bytes` handle directly
+        // without copying.
         let key = page_cache_key(self.table_id, self.header.run_id, column_id, page_seq);
         if let Some(cache) = &self.page_cache {
             if let Some(bytes) = cache.lock(&key).get(
                 &key,
                 crate::epoch::Snapshot::at(crate::epoch::Epoch(u64::MAX)),
             ) {
-                return decrypt_or_passthrough(
-                    self.cipher.as_deref(),
-                    self.nonce_prefix,
-                    column_id,
-                    page_seq,
-                    encrypted,
-                    &bytes,
-                );
+                return if encrypted {
+                    let plain = decrypt_or_passthrough(
+                        self.cipher.as_deref(),
+                        self.nonce_prefix,
+                        column_id,
+                        page_seq,
+                        true,
+                        &bytes,
+                    )?;
+                    Ok(PageBytes::Owned(plain.into_owned()))
+                } else {
+                    Ok(PageBytes::Cached(bytes))
+                };
             }
         }
-        let buf = match &self.mmap {
-            // Slice the mapping — no seek/read syscalls; the OS page cache fills
-            // the pages on first touch.
-            Some(m) => m
-                .get(start..end)
-                .ok_or_else(|| {
-                    MongrelError::InvalidArgument("run page is outside the mapped file".into())
-                })?
-                .to_vec(),
-            None => {
-                let mut file = self.file.lock();
-                file.seek(SeekFrom::Start(offset))?;
-                let mut buf = vec![0u8; compressed_len as usize];
-                file.read_exact(&mut buf)?;
-                buf
+        let _ = mongreldb_fault::inject("sorted_run.page_miss");
+        if let Some(m) = &self.mmap {
+            // Borrow directly from the immutable mapping: zero allocations and
+            // zero copies for unencrypted pages, and one fewer copy for
+            // encrypted pages (decrypt directly from mapped ciphertext).
+            let slice = m.get(start..end).ok_or_else(|| {
+                MongrelError::InvalidArgument("run page is outside the mapped file".into())
+            })?;
+            // Spill raw on-disk bytes (ciphertext when encrypted) into the
+            // shared cache only when the entry fits within the shard's budget,
+            // avoiding wasted `Bytes` copies and hot-entry eviction storms.
+            if let Some(cache) = &self.page_cache {
+                let mut guard = cache.lock(&key);
+                if (slice.len() as u64) <= guard.capacity_bytes() {
+                    guard.insert(crate::page::CachedPage {
+                        committed_epoch: crate::epoch::Epoch(self.header.epoch_created),
+                        content_hash: key,
+                        bytes: bytes::Bytes::copy_from_slice(slice),
+                    });
+                }
             }
+            return match decrypt_or_passthrough(
+                self.cipher.as_deref(),
+                self.nonce_prefix,
+                column_id,
+                page_seq,
+                encrypted,
+                slice,
+            )? {
+                std::borrow::Cow::Borrowed(s) => Ok(PageBytes::Borrowed(s)),
+                std::borrow::Cow::Owned(v) => Ok(PageBytes::Owned(v)),
+            };
+        }
+        let buf = {
+            let mut file = self.file.lock();
+            file.seek(SeekFrom::Start(offset))?;
+            let mut buf = vec![0u8; compressed_len as usize];
+            file.read_exact(&mut buf)?;
+            buf
         };
-        // Spill the raw bytes into the shared cache (post-read, pre-decrypt).
-        if let Some(cache) = &self.page_cache {
-            cache.lock(&key).insert(crate::page::CachedPage {
-                committed_epoch: crate::epoch::Epoch(self.header.epoch_created),
-                content_hash: key,
-                bytes: bytes::Bytes::copy_from_slice(&buf),
-            });
+        if encrypted {
+            if let Some(cache) = &self.page_cache {
+                let mut guard = cache.lock(&key);
+                if (buf.len() as u64) <= guard.capacity_bytes() {
+                    guard.insert(crate::page::CachedPage {
+                        committed_epoch: crate::epoch::Epoch(self.header.epoch_created),
+                        content_hash: key,
+                        bytes: bytes::Bytes::copy_from_slice(&buf),
+                    });
+                }
+            }
+            let plain = decrypt_or_passthrough(
+                self.cipher.as_deref(),
+                self.nonce_prefix,
+                column_id,
+                page_seq,
+                true,
+                &buf,
+            )?;
+            return Ok(PageBytes::Owned(plain.into_owned()));
         }
-        decrypt_or_passthrough(
-            self.cipher.as_deref(),
-            self.nonce_prefix,
-            column_id,
-            page_seq,
-            encrypted,
-            &buf,
-        )
+        if let Some(cache) = &self.page_cache {
+            let mut guard = cache.lock(&key);
+            if (buf.len() as u64) <= guard.capacity_bytes() {
+                // Transfer ownership into `Bytes` without copying.
+                let shared = bytes::Bytes::from(buf);
+                guard.insert(crate::page::CachedPage {
+                    committed_epoch: crate::epoch::Epoch(self.header.epoch_created),
+                    content_hash: key,
+                    bytes: shared.clone(),
+                });
+                return Ok(PageBytes::Cached(shared));
+            }
+        }
+        Ok(PageBytes::Owned(buf))
     }
 
     /// `&self` version of [`Self::read_page`] restricted to the mmap-backed
-    /// path, so page bytes can be read concurrently (rayon) without the
-    /// `&mut self` file handle. Decryption (when enabled) uses the `Sync`
-    /// cipher and a deterministic per-page nonce, so it is also parallel-safe.
-    fn read_page_shared(&self, column_id: u16, page_seq: usize) -> Result<Vec<u8>> {
+    /// path, so page bytes can be read concurrently (rayon) without blocking
+    /// on contended cache shard locks. Decryption (when enabled) uses the
+    /// `Sync` cipher and a deterministic per-page nonce, so it is also
+    /// parallel-safe.
+    fn read_page_shared(&self, column_id: u16, page_seq: usize) -> Result<PageBytes<'_>> {
         let ch = self.find_header(column_id)?;
         let stat = ch
             .page_stats
@@ -3533,7 +3610,7 @@ impl RunReader {
             .ok_or_else(|| MongrelError::InvalidArgument("page seq out of range".into()))?;
         let encrypted = ch.flags & ColumnPageHeader::PAGE_ENCRYPTED != 0;
         // Non-blocking probe of the shared cache: never block the rayon pool on
-        // a contended lock. On a hit, avoid the mmap slice + decrypt entirely.
+        // a contended lock. On a hit, avoid the mmap slice + copy entirely.
         let key = page_cache_key(self.table_id, self.header.run_id, column_id, page_seq);
         if let Some(cache) = &self.page_cache {
             if let Some(guard) = cache.try_lock(&key) {
@@ -3541,14 +3618,19 @@ impl RunReader {
                     &key,
                     crate::epoch::Snapshot::at(crate::epoch::Epoch(u64::MAX)),
                 ) {
-                    return decrypt_or_passthrough(
-                        self.cipher.as_deref(),
-                        self.nonce_prefix,
-                        column_id,
-                        page_seq,
-                        encrypted,
-                        &bytes,
-                    );
+                    return if encrypted {
+                        let plain = decrypt_or_passthrough(
+                            self.cipher.as_deref(),
+                            self.nonce_prefix,
+                            column_id,
+                            page_seq,
+                            true,
+                            &bytes,
+                        )?;
+                        Ok(PageBytes::Owned(plain.into_owned()))
+                    } else {
+                        Ok(PageBytes::Cached(bytes))
+                    };
                 }
             }
         }
@@ -3563,32 +3645,34 @@ impl RunReader {
             .map_err(|_| MongrelError::InvalidArgument("run page offset is too large".into()))?;
         let end = usize::try_from(end)
             .map_err(|_| MongrelError::InvalidArgument("run page end is too large".into()))?;
-        let buf = mmap
-            .get(start..end)
-            .ok_or_else(|| {
-                MongrelError::InvalidArgument("run page is outside the mapped file".into())
-            })?
-            .to_vec();
-        // Opportunistic, non-blocking insert: populate the shared cache so later
-        // readers (and encrypted re-reads) skip the mmap slice + decrypt. Never
-        // block the rayon pool — if the lock is contended, just skip the insert.
+        let slice = mmap.get(start..end).ok_or_else(|| {
+            MongrelError::InvalidArgument("run page is outside the mapped file".into())
+        })?;
+        // Opportunistic, non-blocking insert: populate the shared cache only
+        // when the raw page fits within the shard's budget. Never block the
+        // rayon pool and never allocate `Bytes` for oversized pages.
         if let Some(cache) = &self.page_cache {
             if let Some(mut guard) = cache.try_lock(&key) {
-                guard.insert(crate::page::CachedPage {
-                    committed_epoch: crate::epoch::Epoch(self.header.epoch_created),
-                    content_hash: key,
-                    bytes: bytes::Bytes::copy_from_slice(&buf),
-                });
+                if (slice.len() as u64) <= guard.capacity_bytes() {
+                    guard.insert(crate::page::CachedPage {
+                        committed_epoch: crate::epoch::Epoch(self.header.epoch_created),
+                        content_hash: key,
+                        bytes: bytes::Bytes::copy_from_slice(slice),
+                    });
+                }
             }
         }
-        decrypt_or_passthrough(
+        match decrypt_or_passthrough(
             self.cipher.as_deref(),
             self.nonce_prefix,
             column_id,
             page_seq,
             encrypted,
-            &buf,
-        )
+            slice,
+        )? {
+            std::borrow::Cow::Borrowed(s) => Ok(PageBytes::Borrowed(s)),
+            std::borrow::Cow::Owned(v) => Ok(PageBytes::Owned(v)),
+        }
     }
 
     /// Decode (and cache) a full column, concatenating all pages.
@@ -6845,5 +6929,157 @@ mod tests {
             assert_eq!(sparse_u[k].committed_epoch, Epoch(42));
             assert_eq!(sparse_u[k].columns.get(&1), dense_u[idx].columns.get(&1));
         }
+    }
+
+    #[test]
+    fn zero_copy_mmap_and_file_fallback_respect_oversized_cache_and_encryption() {
+        let dir = tempdir().unwrap();
+        let plain_schema = Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "blob".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: Vec::new(),
+            colocation: Vec::new(),
+            constraints: Default::default(),
+            clustered: false,
+        };
+        let rows: Vec<Row> = (1..=32u64)
+            .map(|i| {
+                // Incompressible-ish bytes so compressed page exceeds tiny 128B shard cap.
+                let blob: Vec<u8> = (0..256)
+                    .map(|j| ((i.wrapping_mul(31) ^ (j as u64).wrapping_mul(17)) & 0xFF) as u8)
+                    .collect();
+                Row::new(RowId(i), Epoch(1))
+                    .with_column(1, Value::Int64(i as i64))
+                    .with_column(2, Value::Bytes(blob))
+            })
+            .collect();
+
+        // 1. Plaintext run: mmap borrowed zero-copy + oversized page does NOT evict hot shard entry.
+        let plain_path = dir.path().join("plain.sr");
+        RunWriter::new(&plain_schema, 101, Epoch(1), 0)
+            .with_plain()
+            .write(&plain_path, &rows)
+            .unwrap();
+        // Single-shard 128-byte raw cache so the ~8 KiB blob page is oversized while
+        // a 32-byte hot metadata entry fits.
+        let raw_cache = Arc::new(crate::cache::Sharded::new(1, || {
+            crate::cache::PageCache::new(128)
+        }));
+        let hot_key = [0xABu8; 32];
+        raw_cache.lock(&hot_key).insert(crate::page::CachedPage {
+            committed_epoch: Epoch(1),
+            content_hash: hot_key,
+            bytes: bytes::Bytes::from_static(&[0x55; 32]),
+        });
+        let mut reader = RunReader::open_with_cache(
+            &plain_path,
+            plain_schema.clone(),
+            None,
+            Some(Arc::clone(&raw_cache)),
+            None,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(reader.has_mmap());
+        let expected_bytes = {
+            let mmap_page = reader.read_page(2, 0).unwrap();
+            assert!(
+                matches!(mmap_page, PageBytes::Borrowed(_)),
+                "unencrypted mmap miss must borrow directly without copying"
+            );
+            let shared_page = reader.read_page_shared(2, 0).unwrap();
+            assert!(matches!(shared_page, PageBytes::Borrowed(_)));
+            assert_eq!(&*mmap_page, &*shared_page);
+            mmap_page.to_vec()
+        };
+        // Hot metadata entry must remain intact (oversized page rejected pre-copy).
+        assert_eq!(raw_cache.len(), 1);
+        assert!(raw_cache
+            .lock(&hot_key)
+            .get(&hot_key, Snapshot::unbounded())
+            .is_some());
+
+        // File-read fallback (no mmap) must return identical bytes and preserve hot entry.
+        reader.mmap = None;
+        let file_page = reader.read_page(2, 0).unwrap();
+        assert!(matches!(file_page, PageBytes::Owned(_)));
+        assert_eq!(&*file_page, expected_bytes.as_slice());
+        assert_eq!(raw_cache.len(), 1);
+
+        // 2. Encrypted run: decrypts cleanly on both mmap and file fallback, caches
+        //    ONLY ciphertext, and fails closed if ciphertext is tampered.
+        let mut enc_schema = plain_schema.clone();
+        enc_schema.columns[1].flags = enc_schema.columns[1].flags.with(ColumnFlags::ENCRYPTED);
+        let kek =
+            Arc::new(crate::encryption::Kek::from_raw_key(&[0x33u8; 32], &[0x44u8; 16]).unwrap());
+        let enc_path = dir.path().join("enc.sr");
+        RunWriter::new(&enc_schema, 102, Epoch(1), 0)
+            .with_plain()
+            .with_encryption(kek.as_ref(), Vec::new())
+            .write(&enc_path, &rows)
+            .unwrap();
+        let big_cache = Arc::new(crate::cache::Sharded::new(1, || {
+            crate::cache::PageCache::new(1 << 20)
+        }));
+        let enc_reader = RunReader::open_with_cache(
+            &enc_path,
+            enc_schema.clone(),
+            Some(Arc::clone(&kek)),
+            Some(Arc::clone(&big_cache)),
+            None,
+            1,
+            None,
+            None,
+        )
+        .unwrap();
+        let dec1 = enc_reader.read_page(2, 0).unwrap();
+        assert!(matches!(dec1, PageBytes::Owned(_)));
+        // Cached entry must be ciphertext (different from decrypted plaintext!).
+        let key = page_cache_key(1, 102, 2, 0);
+        let cached_raw = big_cache
+            .lock(&key)
+            .get(&key, Snapshot::unbounded())
+            .expect("ciphertext must be cached");
+        assert_ne!(cached_raw.as_ref(), &*dec1);
+        // Cache hit must still decrypt to identical plaintext.
+        let dec2 = enc_reader.read_page(2, 0).unwrap();
+        assert_eq!(&*dec1, &*dec2);
+        // File-read fallback on encrypted run (with cold cache).
+        let mut enc_file_reader =
+            RunReader::open(&enc_path, enc_schema.clone(), Some(Arc::clone(&kek))).unwrap();
+        enc_file_reader.mmap = None;
+        let dec3 = enc_file_reader.read_page(2, 0).unwrap();
+        assert_eq!(&*dec1, &*dec3);
+        // Tampered cached ciphertext must fail AEAD authentication closed.
+        let mut bad = cached_raw.to_vec();
+        bad[0] ^= 0xFF;
+        big_cache.lock(&key).insert(crate::page::CachedPage {
+            committed_epoch: Epoch(1),
+            content_hash: key,
+            bytes: bytes::Bytes::from(bad),
+        });
+        assert!(
+            enc_reader.read_page(2, 0).is_err(),
+            "tampered encrypted page must fail closed"
+        );
     }
 }

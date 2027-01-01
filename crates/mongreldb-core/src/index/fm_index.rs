@@ -924,6 +924,88 @@ impl PersistedFmSegment {
     }
 }
 
+/// Maximum combined input bytes merged in a single foreground FM delta
+/// consolidation under the writer lock.
+const MAX_FOREGROUND_DELTA_MERGE_BYTES: usize = 1024 * 1024;
+/// Geometric size-tier ratio for owned delta suffix merging: an older owned
+/// delta is absorbed into the newer suffix only when its byte size is at most
+/// `DELTA_TIER_MERGE_RATIO * suffix_bytes`. This bounds cumulative copy
+/// amplification to `O(N log N)` across repeated tiny seals even when all
+/// `MAX_READ_GENERATION_LAYERS` persisted base slots are occupied.
+const DELTA_TIER_MERGE_RATIO: usize = 2;
+/// Minimum owned deltas before foreground consolidation runs when persisted
+/// base segments already fill `MAX_READ_GENERATION_LAYERS`.
+const MIN_OWNED_DELTAS_WITH_PERSISTED: usize = 4;
+/// Hard safety bound on owned delta layers so read fan-out stays `O(1)` even
+/// when individual deltas exceed `MAX_FOREGROUND_DELTA_MERGE_BYTES`.
+const MAX_OWNED_DELTAS_HARD_CAP: usize = crate::MAX_READ_GENERATION_LAYERS * 2;
+
+/// Select a contiguous `[start, end)` range inside the owned-delta slice
+/// (`sizes = frozen[delta_start..]`) to merge in the foreground, or `None` if
+/// no merge is needed.
+fn select_owned_delta_merge_range(sizes: &[usize], delta_start: usize) -> Option<(usize, usize)> {
+    let owned_count = sizes.len();
+    let owned_budget = crate::MAX_READ_GENERATION_LAYERS
+        .saturating_sub(delta_start)
+        .max(MIN_OWNED_DELTAS_WITH_PERSISTED);
+    if owned_count < owned_budget {
+        return None;
+    }
+    let end = owned_count;
+    let mut start = end - 1;
+    let mut suffix_bytes = sizes[start];
+    if suffix_bytes <= MAX_FOREGROUND_DELTA_MERGE_BYTES {
+        while start > 0 {
+            let prev = sizes[start - 1];
+            let next_total = suffix_bytes.saturating_add(prev);
+            if next_total > MAX_FOREGROUND_DELTA_MERGE_BYTES {
+                break;
+            }
+            if prev > suffix_bytes.max(1).saturating_mul(DELTA_TIER_MERGE_RATIO) {
+                break;
+            }
+            start -= 1;
+            suffix_bytes = next_total;
+        }
+    }
+    if end - start >= 2 {
+        return Some((start, end));
+    }
+    if owned_count <= MAX_OWNED_DELTAS_HARD_CAP {
+        return None;
+    }
+    let mut best_idx = 0usize;
+    let mut best_bytes = usize::MAX;
+    for i in 0..(owned_count - 1) {
+        let pair_bytes = sizes[i].saturating_add(sizes[i + 1]);
+        if pair_bytes < best_bytes {
+            best_bytes = pair_bytes;
+            best_idx = i;
+        }
+    }
+    Some((best_idx, best_idx + 2))
+}
+
+/// Checked aggregate text length guard before constructing a combined
+/// `FmSegment`, preventing `sais_bytes` from exceeding `u32` offsets.
+fn checked_fm_combined_text_len(docs: &[(Vec<u8>, RowId)]) -> crate::Result<usize> {
+    let mut total: usize = 1; // terminator byte
+    for (text, _) in docs {
+        let doc_bytes = text.len().checked_add(1).ok_or_else(|| {
+            crate::MongrelError::Full("FM segment combined text length exceeds u32::MAX".into())
+        })?;
+        total = total.checked_add(doc_bytes).ok_or_else(|| {
+            crate::MongrelError::Full("FM segment combined text length exceeds u32::MAX".into())
+        })?;
+        if total > u32::MAX as usize {
+            return Err(crate::MongrelError::Full(
+                "FM segment combined text length exceeds u32::MAX".into(),
+            ));
+        }
+    }
+    Ok(total)
+}
+
 #[derive(Clone)]
 enum FrozenFmSegment {
     Owned(Arc<FmSegment>),
@@ -931,10 +1013,27 @@ enum FrozenFmSegment {
 }
 
 impl FrozenFmSegment {
+    fn is_persisted(&self) -> bool {
+        matches!(self, Self::Persisted(_))
+    }
+
     fn doc_count(&self) -> usize {
         match self {
             Self::Owned(seg) => seg.doc_count(),
             Self::Persisted(p) => p.doc_count(),
+        }
+    }
+
+    fn approx_text_bytes(&self) -> usize {
+        match self {
+            Self::Owned(seg) => seg.approx_text_bytes(),
+            Self::Persisted(p) => {
+                if p.meta.is_built {
+                    p.meta.n.saturating_sub(1) as usize
+                } else {
+                    p.section_desc.decoded_length as usize
+                }
+            }
         }
     }
 
@@ -994,6 +1093,10 @@ struct FmSegment {
     /// fallback). `None` on frozen segments loaded from a query-ready
     /// checkpoint; `docs()` recovers them on demand via inverse BWT.
     docs: Option<Vec<(Vec<u8>, RowId)>>,
+    /// Approximate concatenated text bytes (`sum(doc.len() + 1)`), maintained
+    /// in O(1) so foreground delta tiering can enforce byte budgets without
+    /// scanning documents or decoding BWTs.
+    approx_text_bytes: usize,
     /// `None` (dirty) when inserts have landed since the last build; rebuilt
     /// lazily by [`Self::ensure_built`]. Uses `Mutex` so `FmIndex` is `Sync`.
     built: parking_lot::Mutex<Option<Built>>,
@@ -1003,6 +1106,7 @@ impl Clone for FmSegment {
     fn clone(&self) -> Self {
         Self {
             docs: self.docs.clone(),
+            approx_text_bytes: self.approx_text_bytes,
             built: parking_lot::Mutex::new(self.built.lock().clone()),
         }
     }
@@ -1012,6 +1116,7 @@ impl FmSegment {
     pub fn new() -> Self {
         Self {
             docs: Some(Vec::new()),
+            approx_text_bytes: 0,
             built: parking_lot::Mutex::new(None),
         }
     }
@@ -1022,8 +1127,10 @@ impl FmSegment {
                 if !built.sentinels_unique || !built.validate() {
                     return None;
                 }
+                let approx_text_bytes = built.n.saturating_sub(1) as usize;
                 Some(Self {
                     docs: None,
+                    approx_text_bytes,
                     built: parking_lot::Mutex::new(Some(built)),
                 })
             }
@@ -1052,6 +1159,9 @@ impl FmSegment {
                 .unwrap_or_default();
             self.docs = Some(recovered);
         }
+        self.approx_text_bytes = self
+            .approx_text_bytes
+            .saturating_add(text.len().saturating_add(1));
         self.docs
             .as_mut()
             .expect("docs present")
@@ -1070,6 +1180,10 @@ impl FmSegment {
         }
     }
 
+    fn approx_text_bytes(&self) -> usize {
+        self.approx_text_bytes
+    }
+
     /// Snapshot the source `(text, row_id)` documents (recovering them from
     /// the BWT if this segment was loaded query-ready from a checkpoint).
     pub fn docs(&self) -> Vec<(Vec<u8>, RowId)> {
@@ -1085,8 +1199,12 @@ impl FmSegment {
 
     /// Rebuild from a document list. The build is deferred to the first query.
     pub fn from_docs(docs: Vec<(Vec<u8>, RowId)>) -> Self {
+        let approx_text_bytes = docs.iter().fold(0usize, |acc, (t, _)| {
+            acc.saturating_add(t.len().saturating_add(1))
+        });
         Self {
             docs: Some(docs),
+            approx_text_bytes,
             built: parking_lot::Mutex::new(None),
         }
     }
@@ -1331,6 +1449,10 @@ impl FmSegment {
 pub struct FmIndex {
     frozen: Arc<Vec<FrozenFmSegment>>,
     active: FmSegment,
+    #[cfg(test)]
+    foreground_delta_docs_copied: usize,
+    #[cfg(test)]
+    max_single_foreground_merge_bytes: usize,
 }
 
 impl Default for FmIndex {
@@ -1344,6 +1466,10 @@ impl FmIndex {
         Self {
             frozen: Arc::new(Vec::new()),
             active: FmSegment::new(),
+            #[cfg(test)]
+            foreground_delta_docs_copied: 0,
+            #[cfg(test)]
+            max_single_foreground_merge_bytes: 0,
         }
     }
 
@@ -1393,6 +1519,10 @@ impl FmIndex {
         Self {
             frozen: Arc::new(Vec::new()),
             active: FmSegment::from_docs(docs),
+            #[cfg(test)]
+            foreground_delta_docs_copied: 0,
+            #[cfg(test)]
+            max_single_foreground_merge_bytes: 0,
         }
     }
 
@@ -1406,6 +1536,10 @@ impl FmIndex {
                     .collect(),
             ),
             active: FmSegment::new(),
+            #[cfg(test)]
+            foreground_delta_docs_copied: 0,
+            #[cfg(test)]
+            max_single_foreground_merge_bytes: 0,
         }
     }
 
@@ -1421,15 +1555,129 @@ impl FmIndex {
     }
 
     /// Fallible snapshot of every non-empty segment for checkpoint publication.
+    ///
+    /// Preserves the v8 / [`FmIndex::from_snapshot`] invariant that at most
+    /// [`crate::MAX_READ_GENERATION_LAYERS`] segments are emitted: if persisted
+    /// bases plus owned/active deltas would exceed that cap, owned+active deltas
+    /// are combined into a single segment first; only when persisted bases
+    /// themselves already fill the cap do we consolidate everything via
+    /// [`PersistedFmSegment::decode_segment`] (which never warms `loaded` for
+    /// pinned old-generation readers).
     pub(crate) fn try_segment_snapshots(&self) -> crate::Result<Vec<FmSegmentSnapshot>> {
-        let mut segments = Vec::new();
-        for layer in self.frozen.iter() {
-            if let Some(seg) = layer.try_to_snapshot()? {
+        let persisted_count = self
+            .frozen
+            .iter()
+            .filter(|layer| layer.is_persisted() && layer.doc_count() > 0)
+            .count();
+        let owned_nonempty = self
+            .frozen
+            .iter()
+            .filter(|layer| !layer.is_persisted() && layer.doc_count() > 0)
+            .count();
+        let active_nonempty = usize::from(self.active.doc_count() > 0);
+        let total = persisted_count + owned_nonempty + active_nonempty;
+
+        if total <= crate::MAX_READ_GENERATION_LAYERS {
+            let mut segments = Vec::with_capacity(total);
+            for layer in self.frozen.iter() {
+                if let Some(seg) = layer.try_to_snapshot()? {
+                    segments.push(seg);
+                }
+            }
+            if let Some(seg) = self.active.to_snapshot() {
                 segments.push(seg);
             }
+            return Ok(segments);
         }
-        if let Some(seg) = self.active.to_snapshot() {
-            segments.push(seg);
+
+        if persisted_count < crate::MAX_READ_GENERATION_LAYERS {
+            let mut segments = Vec::with_capacity(persisted_count + 1);
+            let mut delta_docs = Vec::new();
+            for layer in self.frozen.iter() {
+                match layer {
+                    FrozenFmSegment::Persisted(_) => {
+                        if let Some(seg) = layer.try_to_snapshot()? {
+                            segments.push(seg);
+                        }
+                    }
+                    FrozenFmSegment::Owned(seg) => {
+                        delta_docs.extend(seg.docs());
+                    }
+                }
+            }
+            if self.active.doc_count() > 0 {
+                delta_docs.extend(self.active.docs());
+            }
+            if !delta_docs.is_empty() {
+                checked_fm_combined_text_len(&delta_docs)?;
+                if let Some(seg) = FmSegment::from_docs(delta_docs).to_snapshot() {
+                    segments.push(seg);
+                }
+            }
+            return Ok(segments);
+        }
+
+        // Persisted base already occupies MAX_READ_GENERATION_LAYERS and extra
+        // deltas exist: pre-check combined byte size before decoding persisted
+        // bases (without warming `loaded`), then emit one consolidated segment
+        // so the checkpoint stays loadable.
+        let mut estimated_total: usize = 1;
+        for layer in self.frozen.iter() {
+            if let FrozenFmSegment::Persisted(p) = layer {
+                if p.meta.is_built {
+                    estimated_total = estimated_total
+                        .checked_add(p.meta.n.saturating_sub(1) as usize)
+                        .ok_or_else(|| {
+                            crate::MongrelError::Full(
+                                "FM segment combined text length exceeds u32::MAX".into(),
+                            )
+                        })?;
+                }
+            } else {
+                estimated_total = estimated_total
+                    .checked_add(layer.approx_text_bytes())
+                    .ok_or_else(|| {
+                        crate::MongrelError::Full(
+                            "FM segment combined text length exceeds u32::MAX".into(),
+                        )
+                    })?;
+            }
+            if estimated_total > u32::MAX as usize {
+                return Err(crate::MongrelError::Full(
+                    "FM segment combined text length exceeds u32::MAX".into(),
+                ));
+            }
+        }
+        estimated_total = estimated_total
+            .checked_add(self.active.approx_text_bytes())
+            .ok_or_else(|| {
+                crate::MongrelError::Full("FM segment combined text length exceeds u32::MAX".into())
+            })?;
+        if estimated_total > u32::MAX as usize {
+            return Err(crate::MongrelError::Full(
+                "FM segment combined text length exceeds u32::MAX".into(),
+            ));
+        }
+        let mut all_docs = Vec::new();
+        for layer in self.frozen.iter() {
+            match layer {
+                FrozenFmSegment::Persisted(p) => {
+                    all_docs.extend(p.decode_segment()?.docs());
+                }
+                FrozenFmSegment::Owned(seg) => {
+                    all_docs.extend(seg.docs());
+                }
+            }
+        }
+        if self.active.doc_count() > 0 {
+            all_docs.extend(self.active.docs());
+        }
+        let mut segments = Vec::new();
+        if !all_docs.is_empty() {
+            checked_fm_combined_text_len(&all_docs)?;
+            if let Some(seg) = FmSegment::from_docs(all_docs).to_snapshot() {
+                segments.push(seg);
+            }
         }
         Ok(segments)
     }
@@ -1467,6 +1715,10 @@ impl FmIndex {
         Some(Self {
             frozen: Arc::new(frozen),
             active: FmSegment::new(),
+            #[cfg(test)]
+            foreground_delta_docs_copied: 0,
+            #[cfg(test)]
+            max_single_foreground_merge_bytes: 0,
         })
     }
 
@@ -1525,23 +1777,89 @@ impl FmIndex {
         }
         let active = std::mem::replace(&mut self.active, FmSegment::new());
         Arc::make_mut(&mut self.frozen).push(FrozenFmSegment::Owned(Arc::new(active)));
-        if self.frozen.len() >= crate::MAX_READ_GENERATION_LAYERS {
-            self.consolidate();
+        let delta_start = self
+            .frozen
+            .iter()
+            .rposition(FrozenFmSegment::is_persisted)
+            .map_or(0, |idx| idx + 1);
+        let owned_sizes: Vec<usize> = self.frozen[delta_start..]
+            .iter()
+            .map(FrozenFmSegment::approx_text_bytes)
+            .collect();
+        // Keep persisted base segments pinned and shared out of foreground
+        // consolidation, and apply byte-aware geometric size-tiered merging
+        // over the owned delta suffix so foreground seal work stays bounded
+        // in bytes and `O(N log N)` cumulatively even with 8 persisted bases.
+        if let Some((rel_start, rel_end)) =
+            select_owned_delta_merge_range(&owned_sizes, delta_start)
+        {
+            self.merge_owned_delta_range(delta_start + rel_start, delta_start + rel_end);
         }
     }
 
-    fn consolidate(&mut self) {
-        let Ok(docs) = self.try_docs() else {
+    fn merge_owned_delta_range(&mut self, start: usize, end: usize) {
+        debug_assert!(start < end && end <= self.frozen.len());
+        let mut combined_bytes: usize = 1;
+        for segment in &self.frozen[start..end] {
+            let FrozenFmSegment::Owned(seg) = segment else {
+                debug_assert!(
+                    false,
+                    "owned delta merge range cannot contain persisted layers"
+                );
+                return;
+            };
+            let Some(next) = combined_bytes.checked_add(seg.approx_text_bytes()) else {
+                return;
+            };
+            if next > u32::MAX as usize {
+                return;
+            }
+            combined_bytes = next;
+        }
+        let mut delta_docs = Vec::new();
+        for segment in &self.frozen[start..end] {
+            if let FrozenFmSegment::Owned(seg) = segment {
+                delta_docs.extend(seg.docs());
+            }
+        }
+        if checked_fm_combined_text_len(&delta_docs).is_err() {
             return;
-        };
-        self.frozen = Arc::new(vec![FrozenFmSegment::Owned(Arc::new(
-            FmSegment::from_docs(docs),
-        ))]);
+        }
+        #[cfg(test)]
+        {
+            self.foreground_delta_docs_copied = self
+                .foreground_delta_docs_copied
+                .saturating_add(delta_docs.len());
+            self.max_single_foreground_merge_bytes = self
+                .max_single_foreground_merge_bytes
+                .max(combined_bytes.saturating_sub(1));
+        }
+        let merged = FrozenFmSegment::Owned(Arc::new(FmSegment::from_docs(delta_docs)));
+        let mut next = Vec::with_capacity(self.frozen.len() - (end - start) + 1);
+        next.extend_from_slice(&self.frozen[..start]);
+        next.push(merged);
+        next.extend_from_slice(&self.frozen[end..]);
+        self.frozen = Arc::new(next);
     }
 
     #[cfg(test)]
     pub(crate) fn frozen_layer_count(&self) -> usize {
         self.frozen.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn persisted_layer_count(&self) -> usize {
+        self.frozen.iter().filter(|s| s.is_persisted()).count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn foreground_delta_docs_copied(&self) -> usize {
+        self.foreground_delta_docs_copied
+    }
+
+    #[cfg(test)]
+    pub(crate) fn max_single_foreground_merge_bytes(&self) -> usize {
+        self.max_single_foreground_merge_bytes
     }
 }
 
@@ -2062,6 +2380,350 @@ mod tests {
             persisted_fm.persisted_init_invocations(),
             1,
             "concurrent cold FM queries must decode & validate each persisted segment at most once"
+        );
+    }
+
+    #[test]
+    fn persisted_fm_tiered_delta_consolidation_never_depersists_base() {
+        use crate::global_idx::{self, IndexSnapshot};
+        use crate::index::HotIndex;
+        use crate::schema::{
+            ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema, TypeId,
+        };
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema {
+            schema_id: 9,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "body".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![IndexDef {
+                name: "fm_body".into(),
+                column_id: 2,
+                kind: IndexKind::FmIndex,
+                predicate: None,
+                options: IndexOptions::default(),
+            }],
+            colocation: Vec::new(),
+            constraints: Default::default(),
+            clustered: false,
+        };
+
+        // Write a checkpoint with 3 persisted FM segments to exercise multi-base
+        // preservation as well as single-base preservation.
+        let mut fm = FmIndex::new();
+        for seg in 0..3u64 {
+            for i in 0..20u64 {
+                let rid = seg * 100 + i + 1;
+                fm.insert(
+                    format!("base_seg{seg}_doc_{rid:04}_marker").into_bytes(),
+                    RowId(rid),
+                );
+            }
+            fm.seal();
+        }
+        assert_eq!(fm.frozen_layer_count(), 3);
+
+        let hot = HotIndex::new();
+        let bitmap = HashMap::new();
+        let ann = HashMap::new();
+        let mut fm_map = HashMap::new();
+        fm_map.insert(2u16, fm);
+        let sparse = HashMap::new();
+        let minhash = HashMap::new();
+        let learned_range = HashMap::new();
+
+        global_idx::write_atomic_with_schema(
+            dir.path(),
+            17,
+            schema.schema_id,
+            1,
+            IndexSnapshot {
+                hot: &hot,
+                bitmap: &bitmap,
+                ann: &ann,
+                fm: &fm_map,
+                sparse: &sparse,
+                minhash: &minhash,
+                learned_range: &learned_range,
+            },
+            None,
+        )
+        .unwrap();
+
+        let loaded = global_idx::read(dir.path(), 17, &schema, None)
+            .unwrap()
+            .expect("v8 checkpoint must load");
+        let mut persisted_fm = loaded.fm.get(&2).expect("fm column 2 present").clone();
+        assert_eq!(persisted_fm.persisted_layer_count(), 3);
+        assert_eq!(persisted_fm.persisted_init_invocations(), 0);
+
+        // 1,000 tiny 1-row insert + seal loops must consolidate ONLY the owned
+        // delta tier, keeping all 3 persisted bases untouched and unloaded.
+        for i in 1..=1000u64 {
+            persisted_fm.insert(
+                format!("delta_doc_{i:04}_marker").into_bytes(),
+                RowId(10_000 + i),
+            );
+            persisted_fm.seal();
+            assert_eq!(
+                persisted_fm.persisted_layer_count(),
+                3,
+                "persisted base segments must stay pinned at iteration {i}"
+            );
+            assert_eq!(
+                persisted_fm.persisted_init_invocations(),
+                0,
+                "sealing/consolidating deltas must never decode persisted FM bases (iter {i})"
+            );
+            assert!(
+                persisted_fm.frozen_layer_count() <= 3 + MAX_OWNED_DELTAS_HARD_CAP,
+                "layer count must stay bounded (iter {i})"
+            );
+        }
+        // Sub-quadratic O(N log N) copy bound across 1,000 tiny seals and
+        // strict foreground merge byte bound (P1-03).
+        assert!(
+            persisted_fm.foreground_delta_docs_copied() < 12 * 1000,
+            "expected O(N log N) delta doc copies, got {}",
+            persisted_fm.foreground_delta_docs_copied()
+        );
+        assert!(
+            persisted_fm.max_single_foreground_merge_bytes() <= MAX_FOREGROUND_DELTA_MERGE_BYTES,
+            "single foreground merge exceeded byte cap: {}",
+            persisted_fm.max_single_foreground_merge_bytes()
+        );
+
+        // Verify full query completeness across all 3 persisted bases + 1,000 deltas.
+        let mut all_hits = persisted_fm.try_locate(b"_marker").unwrap();
+        all_hits.sort_by_key(|r| r.0);
+        assert_eq!(all_hits.len(), 60 + 1000);
+        assert_eq!(
+            persisted_fm.try_locate(b"base_seg2_doc_0219").unwrap(),
+            vec![RowId(219)]
+        );
+        assert_eq!(
+            persisted_fm.try_locate(b"delta_doc_1000").unwrap(),
+            vec![RowId(11_000)]
+        );
+
+        // Verify checkpointing produces <= MAX_READ_GENERATION_LAYERS segments
+        // and round-trips cleanly through v8 read.
+        let seg_snaps = persisted_fm.try_segment_snapshots().unwrap();
+        assert!(seg_snaps.len() <= crate::MAX_READ_GENERATION_LAYERS);
+        let dir2 = tempfile::tempdir().unwrap();
+        let mut fm_map2 = HashMap::new();
+        fm_map2.insert(2u16, persisted_fm);
+        global_idx::write_atomic_with_schema(
+            dir2.path(),
+            17,
+            schema.schema_id,
+            2,
+            IndexSnapshot {
+                hot: &hot,
+                bitmap: &bitmap,
+                ann: &ann,
+                fm: &fm_map2,
+                sparse: &sparse,
+                minhash: &minhash,
+                learned_range: &learned_range,
+            },
+            None,
+        )
+        .unwrap();
+        let reloaded = global_idx::read(dir2.path(), 17, &schema, None)
+            .unwrap()
+            .expect("re-checkpointed v8 must load");
+        let reloaded_fm = reloaded.fm.get(&2).unwrap();
+        assert_eq!(reloaded_fm.try_locate(b"_marker").unwrap().len(), 1060);
+    }
+
+    #[test]
+    fn persisted_fm_full_layer_base_keeps_persisted_and_checkpoints_validly() {
+        use crate::global_idx::{self, IndexSnapshot};
+        use crate::index::HotIndex;
+        use crate::schema::{
+            ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema, TypeId,
+        };
+        use std::collections::HashMap;
+
+        // Build a v8 checkpoint with MAX_READ_GENERATION_LAYERS (8) persisted
+        // segments directly by sealing 7 + leaving 1 active before write.
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema {
+            schema_id: 10,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "body".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![IndexDef {
+                name: "fm_body".into(),
+                column_id: 2,
+                kind: IndexKind::FmIndex,
+                predicate: None,
+                options: IndexOptions::default(),
+            }],
+            colocation: Vec::new(),
+            constraints: Default::default(),
+            clustered: false,
+        };
+
+        let mut fm = FmIndex::new();
+        for seg in 0..(crate::MAX_READ_GENERATION_LAYERS as u64 - 1) {
+            fm.insert(format!("seg_{seg}_tok").into_bytes(), RowId(seg + 1));
+            fm.seal();
+        }
+        fm.insert(b"seg_7_tok".to_vec(), RowId(8));
+        assert_eq!(
+            fm.try_segment_snapshots().unwrap().len(),
+            crate::MAX_READ_GENERATION_LAYERS
+        );
+
+        let hot = HotIndex::new();
+        let bitmap = HashMap::new();
+        let ann = HashMap::new();
+        let mut fm_map = HashMap::new();
+        fm_map.insert(2u16, fm);
+        let sparse = HashMap::new();
+        let minhash = HashMap::new();
+        let learned_range = HashMap::new();
+
+        global_idx::write_atomic_with_schema(
+            dir.path(),
+            19,
+            schema.schema_id,
+            1,
+            IndexSnapshot {
+                hot: &hot,
+                bitmap: &bitmap,
+                ann: &ann,
+                fm: &fm_map,
+                sparse: &sparse,
+                minhash: &minhash,
+                learned_range: &learned_range,
+            },
+            None,
+        )
+        .unwrap();
+
+        let loaded = global_idx::read(dir.path(), 19, &schema, None)
+            .unwrap()
+            .expect("8-segment v8 checkpoint must load");
+        let mut persisted_fm = loaded.fm.get(&2).unwrap().clone();
+        assert_eq!(
+            persisted_fm.persisted_layer_count(),
+            crate::MAX_READ_GENERATION_LAYERS
+        );
+
+        for i in 1..=200u64 {
+            persisted_fm.insert(format!("extra_{i:04}_tok").into_bytes(), RowId(100 + i));
+            persisted_fm.seal();
+            assert_eq!(
+                persisted_fm.persisted_layer_count(),
+                crate::MAX_READ_GENERATION_LAYERS
+            );
+            assert_eq!(persisted_fm.persisted_init_invocations(), 0);
+            assert!(
+                persisted_fm.frozen_layer_count()
+                    <= crate::MAX_READ_GENERATION_LAYERS + MAX_OWNED_DELTAS_HARD_CAP
+            );
+        }
+        // P1-03 regression: 200 tiny seals on top of 8 persisted FM bases must
+        // stay sub-quadratic (previous O(N^2) copied 200*201/2 = 20,100 docs).
+        assert!(
+            persisted_fm.foreground_delta_docs_copied() < 12 * 200,
+            "8-persisted-base tiny seals must not copy quadratically (copied {})",
+            persisted_fm.foreground_delta_docs_copied()
+        );
+        assert!(
+            persisted_fm.max_single_foreground_merge_bytes() <= MAX_FOREGROUND_DELTA_MERGE_BYTES,
+            "single foreground merge exceeded byte cap: {}",
+            persisted_fm.max_single_foreground_merge_bytes()
+        );
+
+        // Checkpoint must still emit <= MAX_READ_GENERATION_LAYERS segments
+        // and NOT warm `loaded` on persisted segments.
+        let snaps = persisted_fm.try_segment_snapshots().unwrap();
+        assert!(snaps.len() <= crate::MAX_READ_GENERATION_LAYERS);
+        assert_eq!(
+            persisted_fm.persisted_init_invocations(),
+            0,
+            "checkpoint snapshot decode must not warm loaded on pinned persisted segments"
+        );
+        let restored = FmIndex::from_snapshot(FmIndexSnapshot { segments: snaps })
+            .expect("re-checkpointed snapshot must validate");
+        assert_eq!(restored.try_locate(b"_tok").unwrap().len(), 8 + 200);
+    }
+
+    #[test]
+    fn fm_foreground_delta_byte_cap_avoids_copying_large_owned_tier() {
+        let mut fm = FmIndex::new();
+        // Seed a >1 MiB owned delta so any foreground suffix merge must leave
+        // it untouched rather than copying megabytes under the writer lock.
+        fm.insert(vec![b'a'; 600 * 1024], RowId(1));
+        fm.insert(vec![b'b'; 600 * 1024], RowId(2));
+        fm.seal();
+        assert_eq!(fm.frozen_layer_count(), 1);
+        for i in 0..40u64 {
+            fm.insert(format!("small_delta_{i:02}").into_bytes(), RowId(100 + i));
+            fm.seal();
+        }
+        // The 1.2 MiB first owned layer must never be pulled into a foreground
+        // suffix merge.
+        assert!(
+            fm.max_single_foreground_merge_bytes() <= MAX_FOREGROUND_DELTA_MERGE_BYTES,
+            "foreground merge copied {} bytes (> {} cap)",
+            fm.max_single_foreground_merge_bytes(),
+            MAX_FOREGROUND_DELTA_MERGE_BYTES
+        );
+        assert_eq!(fm.locate(b"small_delta_39"), vec![RowId(139)]);
+        assert_eq!(fm.locate(b"aaaa"), vec![RowId(1)]);
+    }
+
+    #[test]
+    fn checked_fm_combined_text_len_rejects_u32_overflow() {
+        let err =
+            checked_fm_combined_text_len(&[(vec![b'x'; 10], RowId(1)), (vec![b'y'; 20], RowId(2))]);
+        assert_eq!(err.unwrap(), 1 + 11 + 21);
+
+        // Verify select_owned_delta_merge_range hard-cap fallback picks the
+        // smallest adjacent pair when all layers exceed the 1 MiB foreground cap.
+        let mut huge_layers = vec![2 * 1024 * 1024; MAX_OWNED_DELTAS_HARD_CAP + 1];
+        huge_layers[5] = 1_100_000;
+        huge_layers[6] = 1_100_000;
+        assert_eq!(
+            select_owned_delta_merge_range(&huge_layers, 0),
+            Some((5, 7))
         );
     }
 }

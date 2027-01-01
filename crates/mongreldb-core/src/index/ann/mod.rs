@@ -35,13 +35,15 @@ mod matrix;
 pub(crate) mod pq_backend;
 pub(crate) mod product;
 
-use crate::index::ann::backend::{AnnBackend, AnnBackendCheckpoint, BackendMetric};
+use crate::index::ann::backend::{
+    AnnBackend, AnnBackendCheckpoint, BackendMetric, ExactScanResult,
+};
 use crate::index::hnsw::{DenseHnsw, Hnsw};
 use crate::rowid::RowId;
 use crate::schema::{AnnOptions, AnnQuantization};
 use crate::{MongrelError, Result};
 use bincode::Options;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 const M: usize = 16;
@@ -86,6 +88,16 @@ impl AnnDistance {
     }
 }
 
+#[derive(Clone)]
+struct FrozenAnnLayer {
+    backend: Arc<dyn AnnBackend>,
+    /// Row IDs whose embedding was cleared/invalidated (e.g., replaced by NULL
+    /// or excluded by a partial predicate) in this layer, shadowing any vector
+    /// stored for that `RowId` in this layer or older layers. Empty on ordinary
+    /// append/monotonic tables.
+    invalidated: Arc<HashSet<RowId>>,
+}
+
 /// Vector store keyed by [`RowId`], backed by an ANN backend in the S1C-003
 /// base+delta layout: `frozen` holds the immutable base (after consolidation,
 /// a single layer) plus immutable frozen deltas, `active` is the small mutable
@@ -102,9 +114,12 @@ pub struct AnnIndex {
     quantization: AnnQuantization,
     options: AnnOptions,
     /// Immutable frozen layers (base + deltas). Empty until the first seal.
-    frozen: Arc<Vec<Arc<dyn AnnBackend>>>,
+    frozen: Arc<Vec<FrozenAnnLayer>>,
     /// Small mutable delta writers insert into.
     active: Box<dyn AnnBackend>,
+    /// Row IDs invalidated in the active layer (shadows `active` and all
+    /// `frozen` layers until a subsequent valid insert for the same `RowId`).
+    active_invalidated: HashSet<RowId>,
     /// Cryptographic semantic identity bound to this ANN generation, if any.
     semantic_identity: Option<crate::embedding::EmbeddingProviderRef>,
 }
@@ -120,6 +135,7 @@ impl Clone for AnnIndex {
             options: self.options.clone(),
             frozen: Arc::clone(&self.frozen),
             active: self.active.clone_box(),
+            active_invalidated: self.active_invalidated.clone(),
             semantic_identity: self.semantic_identity.clone(),
         }
     }
@@ -183,6 +199,7 @@ impl AnnIndex {
             options,
             frozen: Arc::new(Vec::new()),
             active,
+            active_invalidated: HashSet::new(),
             semantic_identity: None,
         }
     }
@@ -317,6 +334,7 @@ impl AnnIndex {
                 // route through the uniform trait entrypoint. The sign bits
                 // after quantization are identical to `bits`.
                 let reconstructed = binary_sign_bits_to_f32(&bits, self.dim);
+                self.active_invalidated.remove(&row_id);
                 self.active
                     .insert_validated(&reconstructed, row_id, &mut always_ok)?;
                 Ok(())
@@ -330,15 +348,38 @@ impl AnnIndex {
     /// Convenience: insert a full-precision vector (quantizes for BinarySign).
     pub fn insert(&mut self, vec: &[f32], row_id: RowId) -> Result<()> {
         self.validate_query(vec)?;
+        self.active_invalidated.remove(&row_id);
         self.active.insert_validated(vec, row_id, &mut always_ok)?;
         Ok(())
     }
 
+    /// Mark `row_id` as no longer holding a valid ANN embedding (e.g., when a
+    /// newer version of the same `RowId` stores NULL, fails partial-index
+    /// eligibility, or carries a non-ready generated embedding). No-op when
+    /// `row_id` is not currently present in any layer.
+    pub(crate) fn invalidate_row(&mut self, row_id: RowId) {
+        if self.contains_row(row_id) {
+            self.active_invalidated.insert(row_id);
+        }
+    }
+
+    pub(crate) fn has_invalidations(&self) -> bool {
+        !self.active_invalidated.is_empty()
+            || self
+                .frozen
+                .iter()
+                .any(|layer| !layer.invalidated.is_empty())
+    }
+
     pub(crate) fn insert_validated(&mut self, vec: &[f32], row_id: RowId) {
         if vec.len() != self.dim || vec.iter().any(|value| !value.is_finite()) {
-            // Historical malformed rows are quarantined from the derived index.
+            // Historical malformed rows are quarantined from the derived index;
+            // invalidate any prior vector bound to the same RowId so a stale
+            // embedding can never survive a malformed replacement.
+            self.invalidate_row(row_id);
             return;
         }
+        self.active_invalidated.remove(&row_id);
         let _ = self.active.insert_validated(vec, row_id, &mut always_ok);
     }
 
@@ -355,10 +396,23 @@ impl AnnIndex {
         F: FnMut() -> Result<()>,
     {
         if vec.len() != self.dim || vec.iter().any(|value| !value.is_finite()) {
+            self.invalidate_row(row_id);
             return Ok(());
         }
         checkpoint()?;
+        self.active_invalidated.remove(&row_id);
         self.active.insert_validated(vec, row_id, &mut checkpoint)
+    }
+
+    /// Collect `(backend, invalidated)` views ordered newest-to-oldest
+    /// (`active` first, then `frozen` in reverse order).
+    fn layers_newest_first(&self) -> Vec<(&dyn AnnBackend, &HashSet<RowId>)> {
+        let mut layers = Vec::with_capacity(self.frozen.len() + 1);
+        layers.push((self.active.as_ref(), &self.active_invalidated));
+        for layer in self.frozen.iter().rev() {
+            layers.push((layer.backend.as_ref(), layer.invalidated.as_ref()));
+        }
+        layers
     }
 
     /// k-nearest by the index metric (Hamming or cosine distance).
@@ -366,11 +420,51 @@ impl AnnIndex {
         self.search_with_context(query, k, None)
     }
 
-    /// Base+delta search: each layer (base graph, frozen deltas, active
-    /// delta) contributes its candidate list, the lists are merged keeping
-    /// each row's exact minimum distance, and the merged list is truncated to
-    /// `k`. Equal distances break ties by [`RowId`].
+    /// Base+delta search: each layer (active delta, frozen deltas, base graph)
+    /// is queried newest-to-oldest so a newer vector or invalidation shadows
+    /// any older vector for the same `RowId`, and the merged list is truncated
+    /// to `k`. Equal distances break ties by [`RowId`].
     pub fn search_with_context(
+        &self,
+        query: &[f32],
+        k: usize,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Vec<(RowId, AnnDistance)>> {
+        self.validate_query(query)?;
+        let layers = self.layers_newest_first();
+        let mut best: HashMap<RowId, f64> = HashMap::new();
+        for (idx, &(graph, invalidated)) in layers.iter().enumerate() {
+            if graph.is_empty() {
+                continue;
+            }
+            let newer = &layers[..idx];
+            for (row_id, distance) in graph.search(query, k, self.ef_search, context)? {
+                if invalidated.contains(&row_id)
+                    || newer.iter().any(|(n_graph, n_inv)| {
+                        n_inv.contains(&row_id) || n_graph.contains_row(row_id)
+                    })
+                {
+                    continue;
+                }
+                best.entry(row_id).or_insert(distance);
+            }
+        }
+        let mut results: Vec<_> = best
+            .into_iter()
+            .map(|(row_id, d)| (row_id, self.distance_from_backend(d)))
+            .collect();
+        results.sort_by(|left, right| left.1.cmp_rank(&right.1).then_with(|| left.0.cmp(&right.0)));
+        results.truncate(k);
+        Ok(results)
+    }
+
+    /// Candidate-nomination search for historical / visible-vector rescoring
+    /// paths (`needs_visible == true`): queries every layer including vectors
+    /// superseded or invalidated by newer versions so pinned historical
+    /// snapshots can still discover rows whose current version is NULL or
+    /// replaced. Callers MUST revalidate liveness and rescore from storage at
+    /// the requested snapshot.
+    pub(crate) fn search_including_invalidated_with_context(
         &self,
         query: &[f32],
         k: usize,
@@ -381,9 +475,12 @@ impl AnnIndex {
         for graph in self
             .frozen
             .iter()
-            .map(|layer| layer.as_ref())
+            .map(|layer| layer.backend.as_ref())
             .chain(std::iter::once(self.active.as_ref()))
         {
+            if graph.is_empty() {
+                continue;
+            }
             for (row_id, distance) in graph.search(query, k, self.ef_search, context)? {
                 best.entry(row_id)
                     .and_modify(|current| *current = current.min(distance))
@@ -399,8 +496,8 @@ impl AnnIndex {
         Ok(results)
     }
 
-    /// Exact scores for `row_ids` across frozen + active layers. A newer layer
-    /// supersedes an older vector for the same `RowId`.
+    /// Exact scores for `row_ids` across active + frozen layers. A newer layer
+    /// (or invalidation) supersedes an older vector for the same `RowId`.
     pub fn score_subset_with_context(
         &self,
         query: &[f32],
@@ -412,15 +509,27 @@ impl AnnIndex {
         if k == 0 || row_ids.is_empty() {
             return Ok(Vec::new());
         }
-        let mut best: HashMap<RowId, f64> = HashMap::new();
-        for graph in self
-            .frozen
-            .iter()
-            .map(|layer| layer.as_ref())
-            .chain(std::iter::once(self.active.as_ref()))
-        {
-            for (row_id, distance) in graph.score_subset(query, row_ids, row_ids.len(), context)? {
-                best.insert(row_id, distance);
+        let layers = self.layers_newest_first();
+        let mut pending: Vec<RowId> = row_ids.to_vec();
+        pending.sort_unstable();
+        pending.dedup();
+        let mut best: HashMap<RowId, f64> = HashMap::with_capacity(pending.len());
+        for (graph, invalidated) in layers {
+            if pending.is_empty() {
+                break;
+            }
+            if !invalidated.is_empty() {
+                pending.retain(|row_id| !invalidated.contains(row_id));
+            }
+            if pending.is_empty() || graph.is_empty() {
+                continue;
+            }
+            let scored = graph.score_subset(query, &pending, pending.len(), context)?;
+            if !scored.is_empty() {
+                for (row_id, distance) in scored {
+                    best.insert(row_id, distance);
+                }
+                pending.retain(|row_id| !best.contains_key(row_id));
             }
         }
         let mut results: Vec<_> = best
@@ -433,8 +542,9 @@ impl AnnIndex {
     }
 
     /// k-nearest among rows accepted by `visible` — the S1C-003
-    /// visibility/tombstone filter applied across the base, frozen deltas,
-    /// and active delta. Candidates are merged and ordered as in
+    /// visibility/tombstone filter applied across the active delta, frozen
+    /// deltas, and base. Candidates are merged newest-to-oldest (shadowing
+    /// invalidated or superseded row IDs) and ordered as in
     /// [`Self::search_with_context`]; each layer is over-fetched (see
     /// [`FILTERED_SEARCH_OVERFETCH`]) so visible rows ranked behind filtered
     /// ones still surface.
@@ -448,21 +558,26 @@ impl AnnIndex {
         let overfetch = k
             .saturating_mul(FILTERED_SEARCH_OVERFETCH)
             .max(k.saturating_add(16));
+        let layers = self.layers_newest_first();
         let mut best: HashMap<RowId, f64> = HashMap::new();
-        for graph in self
-            .frozen
-            .iter()
-            .map(|layer| layer.as_ref())
-            .chain(std::iter::once(self.active.as_ref()))
-        {
+        for (idx, &(graph, invalidated)) in layers.iter().enumerate() {
+            if graph.is_empty() {
+                continue;
+            }
+            let newer = &layers[..idx];
             let fetch = overfetch.min(graph.len());
             for (row_id, distance) in graph.search(query, fetch, self.ef_search.max(fetch), None)? {
+                if invalidated.contains(&row_id)
+                    || newer.iter().any(|(n_graph, n_inv)| {
+                        n_inv.contains(&row_id) || n_graph.contains_row(row_id)
+                    })
+                {
+                    continue;
+                }
                 if !visible(row_id) {
                     continue;
                 }
-                best.entry(row_id)
-                    .and_modify(|current| *current = current.min(distance))
-                    .or_insert(distance);
+                best.entry(row_id).or_insert(distance);
             }
         }
         let mut results: Vec<_> = best
@@ -475,15 +590,131 @@ impl AnnIndex {
     }
 
     pub fn contains_row(&self, row_id: RowId) -> bool {
-        self.active.contains_row(row_id)
-            || self.frozen.iter().any(|graph| graph.contains_row(row_id))
+        if self.active_invalidated.contains(&row_id) {
+            return false;
+        }
+        if self.active.contains_row(row_id) {
+            return true;
+        }
+        for layer in self.frozen.iter().rev() {
+            if layer.invalidated.contains(&row_id) {
+                return false;
+            }
+            if layer.backend.contains_row(row_id) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when this ANN index uses the lossless exact Dense HNSW backend.
+    pub(crate) fn is_exact_dense_hnsw(&self) -> bool {
+        matches!(self.options.algorithm, crate::schema::AnnAlgorithm::Hnsw)
+            && matches!(self.quantization, AnnQuantization::Dense)
+    }
+
+    /// Borrow the newest lossless full-precision f32 vector stored for `row_id`
+    /// across active and frozen layers (newest layer first), honoring per-layer
+    /// invalidations. Returns `None` if this index is not exact Dense HNSW or
+    /// `row_id` is absent/invalidated.
+    pub(crate) fn exact_dense_vector(&self, row_id: RowId) -> Option<&[f32]> {
+        if !self.is_exact_dense_hnsw() {
+            return None;
+        }
+        if self.active_invalidated.contains(&row_id) {
+            return None;
+        }
+        if let Some(vec) = self.active.exact_f32_vector(row_id) {
+            return Some(vec);
+        }
+        for layer in self.frozen.iter().rev() {
+            if layer.invalidated.contains(&row_id) {
+                return None;
+            }
+            if let Some(vec) = layer.backend.exact_f32_vector(row_id) {
+                return Some(vec);
+            }
+        }
+        None
+    }
+
+    /// Bounded-memory exact streaming top-`k` scan across all layers (newest
+    /// layer wins on duplicate `RowId`, and invalidations shadow older layers),
+    /// filtering by `accept` before scoring. Returns `Ok(None)` if any layer's
+    /// backend does not support exact streaming scans.
+    pub(crate) fn exact_scan_filtered_with_context(
+        &self,
+        query: &[f32],
+        k: usize,
+        context: Option<&crate::query::AiExecutionContext>,
+        mut accept: impl FnMut(RowId) -> bool,
+    ) -> Result<Option<ExactScanResult<AnnDistance>>> {
+        self.validate_query(query)?;
+        if k == 0 {
+            return Ok(Some(ExactScanResult {
+                hits: Vec::new(),
+                has_more: false,
+            }));
+        }
+        // Order all layers newest-to-oldest (including invalidation-only layers)
+        // so any newer vector or invalidation shadows older layers without
+        // allocating a cross-layer HashSet.
+        let layers = self.layers_newest_first();
+        if layers.iter().all(|(graph, _)| graph.is_empty()) {
+            return Ok(Some(ExactScanResult {
+                hits: Vec::new(),
+                has_more: false,
+            }));
+        }
+        let mut merged: Vec<(RowId, AnnDistance)> = Vec::new();
+        let mut has_more = false;
+        for (idx, &(layer, invalidated)) in layers.iter().enumerate() {
+            if layer.is_empty() {
+                continue;
+            }
+            let newer = &layers[..idx];
+            let mut layer_accept = |row_id: RowId| {
+                if !accept(row_id) {
+                    return false;
+                }
+                if invalidated.contains(&row_id) {
+                    return false;
+                }
+                !newer
+                    .iter()
+                    .any(|(n_graph, n_inv)| n_inv.contains(&row_id) || n_graph.contains_row(row_id))
+            };
+            let Some(ExactScanResult {
+                hits,
+                has_more: layer_more,
+            }) = layer.exact_scan_filtered(query, k, context, &mut layer_accept)?
+            else {
+                return Ok(None);
+            };
+            has_more |= layer_more;
+            merged.extend(
+                hits.into_iter()
+                    .map(|(row_id, d)| (row_id, self.distance_from_backend(d))),
+            );
+        }
+        merged.sort_unstable_by(|left, right| {
+            left.1.cmp_rank(&right.1).then_with(|| left.0.cmp(&right.0))
+        });
+        if merged.len() > k {
+            has_more = true;
+            merged.truncate(k);
+        }
+        Ok(Some(ExactScanResult {
+            hits: merged,
+            has_more,
+        }))
     }
 
     pub fn warm_lookups(&self, context: Option<&crate::query::AiExecutionContext>) -> Result<()> {
         for graph in self
             .frozen
             .iter()
-            .map(|layer| layer.as_ref())
+            .map(|layer| layer.backend.as_ref())
             .chain(std::iter::once(self.active.as_ref()))
         {
             graph.prepare_lookups(context)?;
@@ -492,33 +723,81 @@ impl AnnIndex {
     }
 
     pub fn len(&self) -> usize {
-        self.active.len() + self.frozen.iter().map(|graph| graph.len()).sum::<usize>()
+        self.active.len()
+            + self
+                .frozen
+                .iter()
+                .map(|layer| layer.backend.len())
+                .sum::<usize>()
     }
 
     pub fn is_empty(&self) -> bool {
-        self.active.is_empty() && self.frozen.is_empty()
+        self.active.is_empty() && self.frozen.iter().all(|layer| layer.backend.is_empty())
+    }
+
+    /// Collect live newest-layer non-invalidated entries across `frozen` (and
+    /// optionally `active`) in deterministic oldest-to-newest insertion order.
+    fn collect_live_entries(&self, include_active: bool) -> Vec<(Vec<u8>, RowId)> {
+        let mut live: HashMap<RowId, (usize, Vec<u8>)> = HashMap::new();
+        let mut seq = 0usize;
+        for layer in self.frozen.iter() {
+            for (bytes, row_id) in layer.backend.entries() {
+                live.insert(row_id, (seq, bytes));
+                seq += 1;
+            }
+            for &row_id in layer.invalidated.iter() {
+                live.remove(&row_id);
+            }
+        }
+        if include_active {
+            for (bytes, row_id) in self.active.entries() {
+                live.insert(row_id, (seq, bytes));
+                seq += 1;
+            }
+            for &row_id in &self.active_invalidated {
+                live.remove(&row_id);
+            }
+        }
+        let mut ordered: Vec<(usize, Vec<u8>, RowId)> = live
+            .into_iter()
+            .map(|(row_id, (ord, bytes))| (ord, bytes, row_id))
+            .collect();
+        ordered.sort_unstable_by_key(|(ord, _, _)| *ord);
+        ordered
+            .into_iter()
+            .map(|(_, bytes, row_id)| (bytes, row_id))
+            .collect()
     }
 
     /// Checkpoint the graph without rebuilding nodes:
+    /// - when invalidations exist, rebuilds a single clean backend containing
+    ///   only live non-invalidated newest vectors so stale entries never
+    ///   survive checkpoint/reopen,
     /// - a single populated active graph (`frozen.is_empty()`) freezes directly,
     /// - a single frozen layer with an empty active graph freezes directly,
     /// - multiple non-empty layers freeze as a layered checkpoint without
     ///   reconstructing every node from scratch.
     pub fn freeze(&self) -> Vec<u8> {
-        let payload = if self.frozen.is_empty() {
+        let payload = if self.has_invalidations() {
+            let entries = self.collect_live_entries(true);
+            let rebuilt = self.active.rebuild_from_entries(&entries);
+            AnnCheckpointPayload::Single(Box::new(
+                self.backend_checkpoint_to_layer(rebuilt.freeze()),
+            ))
+        } else if self.frozen.is_empty() {
             AnnCheckpointPayload::Single(Box::new(
                 self.backend_checkpoint_to_layer(self.active.freeze()),
             ))
         } else if self.active.is_empty() && self.frozen.len() == 1 {
             AnnCheckpointPayload::Single(Box::new(
-                self.backend_checkpoint_to_layer(self.frozen[0].freeze()),
+                self.backend_checkpoint_to_layer(self.frozen[0].backend.freeze()),
             ))
         } else {
             let mut layers =
                 Vec::with_capacity(self.frozen.len() + usize::from(!self.active.is_empty()));
             for layer in self.frozen.iter() {
-                if !layer.is_empty() {
-                    layers.push(self.backend_checkpoint_to_layer(layer.freeze()));
+                if !layer.backend.is_empty() {
+                    layers.push(self.backend_checkpoint_to_layer(layer.backend.freeze()));
                 }
             }
             if !self.active.is_empty() {
@@ -673,32 +952,39 @@ impl AnnIndex {
                 );
             }
         }
-        let frozen_layers: Vec<Arc<dyn AnnBackend>> = match checkpoint.payload {
+        let empty_invalidated = Arc::new(HashSet::new());
+        let frozen_layers: Vec<FrozenAnnLayer> = match checkpoint.payload {
             AnnCheckpointPayload::Layered { layers } => {
                 if layers.is_empty() || layers.len() > crate::ANN_MAX_FROZEN_LAYERS {
                     return Err("ANN layered checkpoint has invalid layer count".into());
                 }
                 let mut out = Vec::with_capacity(layers.len());
                 for layer_payload in layers {
-                    out.push(Self::backend_from_layer(
-                        checkpoint.quantization,
-                        checkpoint.dim,
-                        checkpoint.m,
-                        checkpoint.ef_construction,
-                        &options,
-                        layer_payload,
-                    )?);
+                    out.push(FrozenAnnLayer {
+                        backend: Self::backend_from_layer(
+                            checkpoint.quantization,
+                            checkpoint.dim,
+                            checkpoint.m,
+                            checkpoint.ef_construction,
+                            &options,
+                            layer_payload,
+                        )?,
+                        invalidated: Arc::clone(&empty_invalidated),
+                    });
                 }
                 out
             }
-            AnnCheckpointPayload::Single(layer_payload) => vec![Self::backend_from_layer(
-                checkpoint.quantization,
-                checkpoint.dim,
-                checkpoint.m,
-                checkpoint.ef_construction,
-                &options,
-                *layer_payload,
-            )?],
+            AnnCheckpointPayload::Single(layer_payload) => vec![FrozenAnnLayer {
+                backend: Self::backend_from_layer(
+                    checkpoint.quantization,
+                    checkpoint.dim,
+                    checkpoint.m,
+                    checkpoint.ef_construction,
+                    &options,
+                    *layer_payload,
+                )?,
+                invalidated: empty_invalidated,
+            }],
         };
         let active = new_backend(
             checkpoint.dim,
@@ -715,6 +1001,7 @@ impl AnnIndex {
             options,
             frozen: Arc::new(frozen_layers),
             active,
+            active_invalidated: HashSet::new(),
             semantic_identity: checkpoint.semantic_identity,
         })
     }
@@ -852,13 +1139,19 @@ impl AnnIndex {
     where
         F: FnMut() -> Result<()>,
     {
-        if self.active.is_empty() {
+        if self.active.is_empty() && self.active_invalidated.is_empty() {
             return Ok(());
         }
-        self.active.finalize(&mut checkpoint)?;
+        if !self.active.is_empty() {
+            self.active.finalize(&mut checkpoint)?;
+        }
         let empty = self.active.empty_active();
         let sealed = std::mem::replace(&mut self.active, empty);
-        Arc::make_mut(&mut self.frozen).push(Arc::from(sealed));
+        let invalidated = Arc::new(std::mem::take(&mut self.active_invalidated));
+        Arc::make_mut(&mut self.frozen).push(FrozenAnnLayer {
+            backend: Arc::from(sealed),
+            invalidated,
+        });
         // Seal is on the reader-pin path. Never rebuild the whole graph here:
         // layered search stays snapshot-consistent, and compaction is amortized
         // onto the writer or a hard layer cap.
@@ -876,7 +1169,8 @@ impl AnnIndex {
 
     /// Merge frozen deltas into one base. Prefer inserting delta entries into a
     /// clone of the existing base graph; fall back to a deterministic rebuild
-    /// when the backend cannot accept incremental native inserts.
+    /// when the backend cannot accept incremental native inserts or when any
+    /// frozen layer carries invalidation tombstones.
     pub(crate) fn compact_if_needed(&mut self, hard_cap_only: bool) {
         let threshold = if hard_cap_only {
             crate::ANN_MAX_FROZEN_LAYERS
@@ -889,13 +1183,20 @@ impl AnnIndex {
     }
 
     fn merge_deltas_incrementally(&mut self) {
+        if self.frozen.is_empty() {
+            return;
+        }
+        if self.frozen.iter().any(|l| !l.invalidated.is_empty()) {
+            self.consolidate_frozen();
+            return;
+        }
         if self.frozen.len() <= 1 {
             return;
         }
-        let mut base = self.frozen[0].clone_box();
+        let mut base = self.frozen[0].backend.clone_box();
         let mut incremental = true;
         for layer in self.frozen.iter().skip(1) {
-            for (bytes, row_id) in layer.entries() {
+            for (bytes, row_id) in layer.backend.entries() {
                 if base.insert_native_entry(&bytes, row_id).is_err() {
                     incremental = false;
                     break;
@@ -906,7 +1207,10 @@ impl AnnIndex {
             }
         }
         if incremental {
-            self.frozen = Arc::new(vec![Arc::from(base)]);
+            self.frozen = Arc::new(vec![FrozenAnnLayer {
+                backend: Arc::from(base),
+                invalidated: Arc::new(HashSet::new()),
+            }]);
             return;
         }
         self.consolidate_frozen();
@@ -916,13 +1220,23 @@ impl AnnIndex {
         if self.frozen.is_empty() {
             return;
         }
-        let template = self.frozen[0].clone();
+        let template = self.frozen[0].backend.clone();
         let mut entries: Vec<(Vec<u8>, RowId)> = Vec::new();
+        let mut net_invalidated: HashSet<RowId> = HashSet::new();
         for layer in self.frozen.iter() {
-            entries.extend(layer.entries());
+            for (bytes, row_id) in layer.backend.entries() {
+                net_invalidated.remove(&row_id);
+                entries.push((bytes, row_id));
+            }
+            for &row_id in layer.invalidated.iter() {
+                net_invalidated.insert(row_id);
+            }
         }
         let consolidated: Arc<dyn AnnBackend> = Arc::from(template.rebuild_from_entries(&entries));
-        self.frozen = Arc::new(vec![consolidated]);
+        self.frozen = Arc::new(vec![FrozenAnnLayer {
+            backend: consolidated,
+            invalidated: Arc::new(net_invalidated),
+        }]);
     }
 
     /// Number of immutable layers (base + frozen deltas). `0` when nothing
@@ -2283,5 +2597,68 @@ mod tests {
         let mut tampered_dim: AnnCheckpoint = bincode::deserialize(&valid_dense_bytes).unwrap();
         tampered_dim.dim = 0;
         assert!(AnnIndex::thaw(&bincode::serialize(&tampered_dim).unwrap()).is_err());
+    }
+
+    #[test]
+    fn ann_invalidation_shadows_active_and_frozen_and_purges_on_freeze() {
+        let mut idx = AnnIndex::with_quantization(2, 8, 32, 32, AnnQuantization::Dense);
+        idx.insert(&[1.0, 0.0], RowId(42)).unwrap();
+        idx.insert(&[0.0, 1.0], RowId(99)).unwrap();
+        idx.seal();
+
+        assert_eq!(idx.exact_dense_vector(RowId(42)), Some(&[1.0, 0.0][..]));
+        assert!(idx.contains_row(RowId(42)));
+
+        // Invalidate RowId(42) in the active layer (simulates NULL replacement
+        // on the same RowId). Must shadow the frozen layer immediately.
+        idx.invalidate_row(RowId(42));
+        assert_eq!(idx.exact_dense_vector(RowId(42)), None);
+        assert!(!idx.contains_row(RowId(42)));
+        let search_hits = idx.search(&[1.0, 0.0], 10).unwrap();
+        assert!(search_hits.iter().all(|(rid, _)| *rid != RowId(42)));
+        let subset_hits = idx
+            .score_subset_with_context(&[1.0, 0.0], &[RowId(42), RowId(99)], 10, None)
+            .unwrap();
+        assert_eq!(subset_hits.len(), 1);
+        assert_eq!(subset_hits[0].0, RowId(99));
+        let scan = idx
+            .exact_scan_filtered_with_context(&[1.0, 0.0], 10, None, |_| true)
+            .unwrap()
+            .unwrap();
+        assert!(scan.hits.iter().all(|(rid, _)| *rid != RowId(42)));
+
+        // Seal an invalidation-only delta: shadowing must persist across layers
+        // and survive freeze/thaw checkpoint roundtrip (purging the stale vector).
+        idx.seal();
+        assert_eq!(idx.exact_dense_vector(RowId(42)), None);
+        let thawed = AnnIndex::thaw(&idx.freeze()).unwrap();
+        assert_eq!(thawed.exact_dense_vector(RowId(42)), None);
+        assert!(!thawed.contains_row(RowId(42)));
+        assert_eq!(thawed.exact_dense_vector(RowId(99)), Some(&[0.0, 1.0][..]));
+
+        // Re-inserting a new vector for RowId(42) supersedes the invalidation
+        // and shadows the older frozen vector across search/subset/exact_scan.
+        idx.insert(&[0.0, 1.0], RowId(42)).unwrap();
+        assert_eq!(idx.exact_dense_vector(RowId(42)), Some(&[0.0, 1.0][..]));
+        let after_reinsert = idx.search(&[1.0, 0.0], 10).unwrap();
+        let entry_42 = after_reinsert
+            .iter()
+            .find(|(rid, _)| *rid == RowId(42))
+            .expect("RowId(42) present after re-insert");
+        match entry_42.1 {
+            AnnDistance::Cosine(d) => assert!(
+                (d - 1.0).abs() < 1e-5,
+                "expected cosine distance ~1.0 for [0,1] vs [1,0], got {d} (stale [1,0] leaked!)"
+            ),
+            other => panic!("unexpected distance {other:?}"),
+        }
+
+        // Compaction with invalidations must purge invalidated entries cleanly.
+        idx.invalidate_row(RowId(42));
+        idx.seal();
+        idx.merge_deltas_into_base();
+        assert_eq!(idx.exact_dense_vector(RowId(42)), None);
+        assert!(!idx.contains_row(RowId(42)));
+        assert_eq!(idx.exact_dense_vector(RowId(99)), Some(&[0.0, 1.0][..]));
     }
 }

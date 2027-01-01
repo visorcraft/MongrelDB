@@ -333,6 +333,28 @@ pub struct QueryTrace {
     pub visibility_nanos: u64,
     /// Whether the single-retriever direct fast path bypassed RRF fusion map.
     pub single_retriever_fast_path: bool,
+
+    // ---- 32M read-path / ANN / rerank diagnostics -------------------------
+    /// Exact-vector rerank candidates scored directly from borrowed DenseHnsw
+    /// resident vectors (zero storage gather).
+    pub exact_vector_ann_reused: usize,
+    /// Exact-vector rerank candidates gathered from storage.
+    pub exact_vector_storage_gathered: usize,
+    /// Number of times ANN widening entered bounded-memory streaming exact fallback.
+    pub ann_exact_fallback_invocations: usize,
+    /// Whether ANN retrieval used the historical visible-vector scan path.
+    pub ann_historical_fallback_used: bool,
+    /// Whether Sparse retrieval used the historical visible-vector rescore path.
+    pub sparse_historical_fallback_used: bool,
+    /// Peak count of full overlay `Row` values held simultaneously in
+    /// `SearchReadContext` during this query.
+    pub peak_overlay_candidates_retained: usize,
+    /// Number of visible embedding rows gathered from storage by ANN subset /
+    /// historical / PQ scoring during this query.
+    pub ann_visible_vectors_gathered: usize,
+    /// Cumulative raw candidates returned by streaming exact ANN fallback
+    /// passes during this query.
+    pub ann_streaming_raw_candidates: usize,
 }
 
 /// Stage-by-stage timing and counter profile for [`crate::Database::open`] and

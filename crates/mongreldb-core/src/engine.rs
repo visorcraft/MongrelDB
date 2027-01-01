@@ -207,6 +207,20 @@ struct SearchReadContext<'a> {
     readers: Vec<Option<RunReader>>,
     resolved: std::collections::HashMap<RowId, ResolvedCandidate>,
     completion: Option<Vec<(RowId, f64)>>,
+    overlay_retained: usize,
+    peak_overlay_retained: usize,
+}
+
+impl Drop for SearchReadContext<'_> {
+    fn drop(&mut self) {
+        let peak = self.peak_overlay_retained;
+        if peak > 0 {
+            crate::trace::QueryTrace::record(|trace| {
+                trace.peak_overlay_candidates_retained =
+                    trace.peak_overlay_candidates_retained.max(peak);
+            });
+        }
+    }
 }
 
 impl<'a> SearchReadContext<'a> {
@@ -221,6 +235,22 @@ impl<'a> SearchReadContext<'a> {
             readers,
             resolved: std::collections::HashMap::new(),
             completion: None,
+            overlay_retained: 0,
+            peak_overlay_retained: 0,
+        }
+    }
+
+    /// Evict a cached full `Overlay(Row)` for a rejected candidate (such as an
+    /// RLS-denied row) so retained overlay memory stays bounded by the active
+    /// eligibility batch plus final hits. Removing the map entry preserves
+    /// exact semantics if anything later re-resolves `row_id`.
+    fn evict_overlay(&mut self, row_id: RowId) {
+        if matches!(
+            self.resolved.get(&row_id),
+            Some(ResolvedCandidate::Overlay(_))
+        ) {
+            self.resolved.remove(&row_id);
+            self.overlay_retained = self.overlay_retained.saturating_sub(1);
         }
     }
 
@@ -293,7 +323,7 @@ impl<'a> SearchReadContext<'a> {
                 }
             }
         }
-        if let Some((_, row)) = overlay.as_ref() {
+        if let Some((_, row)) = overlay {
             let overlay_newer = best.as_ref().is_none_or(|(version, _)| {
                 !Snapshot::version_is_newer(
                     version.stamp.epoch,
@@ -303,9 +333,12 @@ impl<'a> SearchReadContext<'a> {
                 )
             });
             if overlay_newer {
-                if !row.deleted && !self.table.row_expired_at(row, self.query_time_nanos) {
+                if !row.deleted && !self.table.row_expired_at(&row, self.query_time_nanos) {
                     self.resolved
-                        .insert(row_id, ResolvedCandidate::Overlay(row.clone()));
+                        .insert(row_id, ResolvedCandidate::Overlay(row));
+                    self.overlay_retained = self.overlay_retained.saturating_add(1);
+                    self.peak_overlay_retained =
+                        self.peak_overlay_retained.max(self.overlay_retained);
                     return Ok(true);
                 }
                 self.resolved.insert(row_id, ResolvedCandidate::Absent);
@@ -363,6 +396,9 @@ impl<'a> SearchReadContext<'a> {
                 if let Some(ctx) = context {
                     ctx.checkpoint()?;
                 }
+            }
+            if slot == 0 && mongreldb_fault::inject("hydrate.drop_first_row").is_err() {
+                continue;
             }
             if !self.resolved.contains_key(&row_id) {
                 let _ = self.resolve_live(row_id)?;
@@ -477,6 +513,9 @@ impl<'a> SearchReadContext<'a> {
                 if let Some(ctx) = context {
                     ctx.checkpoint()?;
                 }
+            }
+            if slot == 0 && mongreldb_fault::inject("hydrate.drop_first_row").is_err() {
+                continue;
             }
             if !self.resolved.contains_key(&row_id) {
                 let _ = self.resolve_live(row_id)?;
@@ -1756,6 +1795,12 @@ pub struct Table {
     /// flush in that state must NOT checkpoint; reopen rebuilds complete indexes
     /// from the runs and resets this to true.
     indexes_complete: bool,
+    /// True when a non-clustered table has observed a same-`RowId` overwrite
+    /// (for example via replicated / staged transaction apply with a
+    /// caller-supplied `RowId`). Disables borrowed `DenseHnsw` exact reranking
+    /// and forces storage-visible revalidation across append-only secondary
+    /// indexes (ANN, Sparse, FM, MinHash) until a clean single-winner rebuild.
+    reused_nonclustered_row_ids: bool,
     /// Where bulk loads put the index-build cost (see [`IndexBuildPolicy`]).
     index_build_policy: IndexBuildPolicy,
     /// False when `pk_by_row` may be missing entries for rows present in
@@ -3954,6 +3999,7 @@ impl Table {
             global_idx_epoch: 0,
             checkpoint_format_needs_upgrade: false,
             indexes_complete: true,
+            reused_nonclustered_row_ids: false,
             index_build_policy: IndexBuildPolicy::default(),
             pk_by_row_complete: false,
             flushed_epoch: 0,
@@ -4328,6 +4374,7 @@ impl Table {
             global_idx_epoch: manifest.global_idx_epoch,
             checkpoint_format_needs_upgrade: false,
             indexes_complete: true,
+            reused_nonclustered_row_ids: false,
             index_build_policy: IndexBuildPolicy::default(),
             pk_by_row_complete: false,
             flushed_epoch: manifest.flushed_epoch,
@@ -4500,6 +4547,7 @@ impl Table {
         //    already contains these rows. Re-inserting would double Sparse
         //    scores and duplicate ANN nodes.
         let mut touched_rids: HashSet<RowId> = HashSet::new();
+        let mut seen_in_private_replay: HashSet<RowId> = HashSet::new();
         for (epoch, group) in &replayed_puts {
             let (losers, winner_pks) = db.partition_pk_winners(group);
             for (key, &row_id) in &winner_pks {
@@ -4507,6 +4555,8 @@ impl Table {
                     if old_rid != row_id {
                         touched_rids.insert(old_rid);
                         db.tombstone_row(old_rid, *epoch, None, false);
+                    } else if !db.schema.clustered {
+                        db.reused_nonclustered_row_ids = true;
                     }
                 }
             }
@@ -4521,8 +4571,15 @@ impl Table {
                     db.hot.insert(r.row_id.0.to_be_bytes().to_vec(), r.row_id);
                 }
             }
-            if checkpoint_valid {
-                for r in group {
+            for r in group {
+                if !db.schema.clustered
+                    && (!seen_in_private_replay.insert(r.row_id)
+                        || db.ann.values().any(|a| a.contains_row(r.row_id))
+                        || db.newest_live_image_in_runs(r.row_id)?.is_some())
+                {
+                    db.reused_nonclustered_row_ids = true;
+                }
+                if checkpoint_valid {
                     touched_rids.insert(r.row_id);
                     if !losers.contains(&r.row_id) {
                         db.index_non_bitmap_secondary_only(r);
@@ -5203,11 +5260,11 @@ impl Table {
         // rows still retain their newest historical vector for pinned readers.
         if has_non_bitmap_secondary
             && !pin_epochs.is_empty()
-            && (any_dropped_at_current || self.schema.clustered)
+            && (any_dropped_at_current || self.schema.clustered || self.reused_nonclustered_row_ids)
         {
             type HistoricalKey = (RowId, Epoch, Option<HlcTimestamp>);
             let mut historical: HashMap<HistoricalKey, Row> = HashMap::new();
-            for pin_epoch in pin_epochs {
+            for &pin_epoch in &pin_epochs {
                 if let Some(control) = control {
                     control.checkpoint()?;
                 }
@@ -5292,6 +5349,11 @@ impl Table {
             for idef in &self.schema.indexes {
                 if let Some(pred) = &idef.predicate {
                     if !eval_partial_predicate(pred, &columns_map, &name_to_id) {
+                        if idef.kind == IndexKind::Ann {
+                            if let Some(a) = self.ann.get_mut(&idef.column_id) {
+                                a.invalidate_row(row.row_id);
+                            }
+                        }
                         continue;
                     }
                 }
@@ -5323,6 +5385,9 @@ impl Table {
         self.rebuild_bm25(control)?;
         self.recent_delete_preimages.clear();
         self.refresh_pk_by_row_from_hot();
+        if pin_epochs.is_empty() {
+            self.reused_nonclustered_row_ids = false;
+        }
         Ok(())
     }
 
@@ -5352,6 +5417,11 @@ impl Table {
             }
             if let Some(pred) = &idef.predicate {
                 if !eval_partial_predicate(pred, &columns_map, &name_to_id) {
+                    if idef.kind == crate::schema::IndexKind::Ann {
+                        if let Some(a) = self.ann.get_mut(&idef.column_id) {
+                            a.invalidate_row(row.row_id);
+                        }
+                    }
                     continue;
                 }
             }
@@ -6244,6 +6314,9 @@ impl Table {
                                         .inspect_row_at(old_rid, Snapshot::unbounded())
                                         .filter(|old| !old.deleted);
                                     in_place_replace = current.is_some();
+                                    if !self.schema.clustered {
+                                        self.reused_nonclustered_row_ids = true;
+                                    }
                                     replaced_image = match current {
                                         Some(old) => Some(old),
                                         None if self.schema.clustered
@@ -6354,6 +6427,9 @@ impl Table {
                                     .inspect_row_at(old_rid, Snapshot::unbounded())
                                     .filter(|old| !old.deleted);
                                 in_place_replace = current.is_some();
+                                if !self.schema.clustered {
+                                    self.reused_nonclustered_row_ids = true;
+                                }
                                 replaced_image = match current {
                                     Some(old) => Some(old),
                                     None if self.schema.clustered && !self.bitmap.is_empty() => {
@@ -6702,15 +6778,20 @@ impl Table {
             if let Some(old_rid) = self.hot.get(key) {
                 if old_rid != row_id {
                     self.tombstone_row(old_rid, epoch, group_ts, true);
-                } else if self
-                    .inspect_row_at_skipping_run(
-                        old_rid,
-                        Snapshot::unbounded(),
-                        self.run_refs.last().map(|run| run.run_id),
-                    )
-                    .is_some_and(|old| !old.deleted)
-                {
-                    replaced_same_rid += 1;
+                } else {
+                    if !self.schema.clustered {
+                        self.reused_nonclustered_row_ids = true;
+                    }
+                    if self
+                        .inspect_row_at_skipping_run(
+                            old_rid,
+                            Snapshot::unbounded(),
+                            self.run_refs.last().map(|run| run.run_id),
+                        )
+                        .is_some_and(|old| !old.deleted)
+                    {
+                        replaced_same_rid += 1;
+                    }
                 }
             }
         }
@@ -6764,6 +6845,7 @@ impl Table {
     /// NOT append to the WAL.
     pub(crate) fn recover_apply(&mut self, ops: Vec<crate::database::RecoveryOp>) -> Result<()> {
         let mut touched_rids: HashSet<RowId> = HashSet::new();
+        let mut seen_in_recovery: HashSet<RowId> = HashSet::new();
         let mut max_replayed_epoch = Epoch(0);
         let track_bitmap_preimage =
             |this: &mut Self, touched: &mut HashSet<RowId>, row_id: RowId| -> Result<()> {
@@ -6824,6 +6906,15 @@ impl Table {
                     }
                     for r in &group {
                         if !losers.contains(&r.row_id) {
+                            if !self.schema.clustered
+                                && (!seen_in_recovery.insert(r.row_id)
+                                    || self.ann.values().any(|a| a.contains_row(r.row_id))
+                                    || self
+                                        .inspect_row_at_result(r.row_id, Snapshot::unbounded())?
+                                        .is_some())
+                            {
+                                self.reused_nonclustered_row_ids = true;
+                            }
                             track_bitmap_preimage(self, &mut touched_rids, r.row_id)?;
                             self.index_non_bitmap_secondary_only(r);
                             self.index_bm25_row(r);
@@ -7107,6 +7198,7 @@ impl Table {
         self.checkpoint_format_needs_upgrade = false;
         self.refresh_active_run_fingerprint();
         self.indexes_complete = true;
+        self.reused_nonclustered_row_ids = false;
         self.pending_delete_rids.clear();
         self.pending_put_cols.clear();
         self.pending_ops.clear();
@@ -7362,63 +7454,131 @@ impl Table {
         Ok(eval_partial_predicate(predicate, &columns, &names))
     }
 
-    fn snapshot_is_historical(
-        &self,
-        snapshot: Snapshot,
-        context: Option<&crate::query::AiExecutionContext>,
-    ) -> Result<bool> {
-        let visible = self.epoch.visible();
-        if snapshot.epoch.0 < visible.0 {
-            return Ok(true);
-        }
-        if !snapshot.uses_hlc_authority() {
-            return Ok(false);
-        }
-        // Current mounted reads pin the visible epoch. A higher epoch with a
-        // non-MAX HLC is an older timestamp pin and must not use current indexes.
-        if snapshot.epoch.0 > visible.0
-            && snapshot.commit_ts != mongreldb_types::hlc::HlcTimestamp::MAX
-        {
-            return Ok(true);
-        }
-        if snapshot.commit_ts == mongreldb_types::hlc::HlcTimestamp::MAX {
-            return Ok(false);
-        }
-        if self
-            .memtable
-            .max_commit_ts()
-            .is_some_and(|ts| ts > snapshot.commit_ts)
-            || self
-                .mutable_run
-                .max_commit_ts()
-                .is_some_and(|ts| ts > snapshot.commit_ts)
-        {
-            return Ok(true);
-        }
-        for rr in &self.run_refs {
-            if let Some(context) = context {
-                context.checkpoint()?;
-            }
-            let cached = self.run_max_commit_ts.lock().get(&rr.run_id).copied();
-            let max_ts = match cached {
-                Some(ts) => ts,
-                None => {
-                    let ts = self.with_run_reader(rr.run_id, |reader| reader.max_commit_ts())??;
-                    self.run_max_commit_ts.lock().insert(rr.run_id, ts);
-                    ts
-                }
-            };
-            if max_ts.is_some_and(|ts| ts > snapshot.commit_ts) {
-                return Ok(true);
-            }
-        }
-        Ok(false)
-    }
-
     fn ann_subset_needs_visible_vectors(&self, snapshot: Snapshot) -> Result<bool> {
         Ok(self.schema.clustered
+            || self.reused_nonclustered_row_ids
             || self.has_pending_mutations()
-            || self.snapshot_is_historical(snapshot, None)?)
+            || self.table_snapshot_is_historical(snapshot, None)?)
+    }
+
+    /// Strict eligibility contract for reusing resident borrowed `DenseHnsw`
+    /// `[f32]` vectors during `Rerank::ExactVector`:
+    /// - non-clustered table with proven unique monotonic RowIds (no reused
+    ///   non-clustered RowIds via replicated/staged apply)
+    /// - complete, coherent ANN generation with no pending mutations
+    /// - table-local non-historical snapshot (including HLC watermarks)
+    /// - exact lossless Dense HNSW backend matching column and dimension
+    /// - no partial ANN predicate on this column
+    /// - no generated embedding source or bound semantic identity
+    ///
+    /// Any candidate missing from the ANN index or failing length verification
+    /// still falls back to storage gather.
+    fn eligible_dense_hnsw_for_exact_rerank(
+        &self,
+        embedding_column: u16,
+        dim: usize,
+        snapshot: Snapshot,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Option<&AnnIndex>> {
+        if self.schema.clustered
+            || self.reused_nonclustered_row_ids
+            || !self.indexes_complete
+            || self.has_pending_mutations()
+            || self.table_snapshot_is_historical(snapshot, context)?
+        {
+            return Ok(None);
+        }
+        let Some(column) = self
+            .schema
+            .columns
+            .iter()
+            .find(|col| col.id == embedding_column)
+        else {
+            return Ok(None);
+        };
+        if column.embedding_source.is_some() {
+            return Ok(None);
+        }
+        let mut has_full_ann = false;
+        for idef in &self.schema.indexes {
+            if idef.kind == IndexKind::Ann && idef.column_id == embedding_column {
+                if idef.predicate.is_some() {
+                    return Ok(None);
+                }
+                has_full_ann = true;
+            }
+        }
+        if !has_full_ann {
+            return Ok(None);
+        }
+        let Some(ann) = self.ann.get(&embedding_column) else {
+            return Ok(None);
+        };
+        if !ann.is_exact_dense_hnsw() || ann.dim() != dim || ann.semantic_identity().is_some() {
+            return Ok(None);
+        }
+        Ok(Some(ann))
+    }
+
+    /// Reference `f64` exact-vector rerank arithmetic shared identically by
+    /// both the borrowed `DenseHnsw` fast path and the storage-gather path.
+    fn score_exact_rerank_vector(
+        query: &[f32],
+        query_norm: f64,
+        vector: &[f32],
+        metric: crate::query::VectorMetric,
+        vector_work: usize,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<f32> {
+        let score = match metric {
+            crate::query::VectorMetric::DotProduct => {
+                if let Some(context) = context {
+                    context.consume(vector_work)?;
+                }
+                query
+                    .iter()
+                    .zip(vector)
+                    .map(|(left, right)| f64::from(*left) * f64::from(*right))
+                    .sum::<f64>()
+            }
+            crate::query::VectorMetric::Cosine => {
+                if let Some(context) = context {
+                    context.consume(vector_work.saturating_mul(2))?;
+                }
+                let dot = query
+                    .iter()
+                    .zip(vector)
+                    .map(|(left, right)| f64::from(*left) * f64::from(*right))
+                    .sum::<f64>();
+                let norm = vector
+                    .iter()
+                    .map(|value| f64::from(*value).powi(2))
+                    .sum::<f64>()
+                    .sqrt();
+                if query_norm == 0.0 || norm == 0.0 {
+                    0.0
+                } else {
+                    dot / (query_norm * norm)
+                }
+            }
+            crate::query::VectorMetric::Euclidean => {
+                if let Some(context) = context {
+                    context.consume(vector_work)?;
+                }
+                query
+                    .iter()
+                    .zip(vector)
+                    .map(|(left, right)| (f64::from(*left) - f64::from(*right)).powi(2))
+                    .sum::<f64>()
+                    .sqrt()
+            }
+        };
+        if !score.is_finite() {
+            return Err(MongrelError::InvalidArgument(
+                "exact rerank score must be finite".into(),
+            ));
+        }
+        Ok(score as f32)
     }
 
     fn charge_run_scan(&self, context: Option<&crate::query::AiExecutionContext>) -> Result<()> {
@@ -7473,7 +7633,7 @@ impl Table {
             let max_ts = match cached {
                 Some(ts) => ts,
                 None => {
-                    let ts = self.with_run_reader(rr.run_id, |reader| reader.max_commit_ts())??;
+                    let ts = self.open_reader(rr.run_id)?.max_commit_ts()?;
                     self.run_max_commit_ts.lock().insert(rr.run_id, ts);
                     ts
                 }
@@ -7504,7 +7664,8 @@ impl Table {
     }
 
     /// Validate bitmap candidate row IDs against the visible cell and any
-    /// partial-index predicate at `snapshot`.
+    /// partial-index predicate at `snapshot` in bounded 256-row chunks so
+    /// historical scans never retain the whole overlay simultaneously.
     fn filter_bitmap_candidates_at(
         &self,
         column_id: u16,
@@ -7513,41 +7674,50 @@ impl Table {
         context: Option<&crate::query::AiExecutionContext>,
         matcher: impl Fn(&[u8]) -> bool,
     ) -> Result<RowIdSet> {
+        const BITMAP_VALIDATE_BATCH: usize = 256;
         if candidates.is_empty() {
             return Ok(RowIdSet::empty());
         }
         let mut read_ctx =
             SearchReadContext::new(self, snapshot, self.effective_query_time_nanos(context));
-        let gathered =
-            read_ctx.gather_column_for_rids_with_context(candidates, column_id, context)?;
         let predicate_column = self.index_predicate_column(IndexKind::Bitmap, column_id);
-        let predicate_values: HashMap<RowId, Value> = if let Some(pred_column) = predicate_column {
-            read_ctx
-                .gather_column_for_rids_with_context(candidates, pred_column, context)?
-                .into_iter()
-                .collect()
-        } else {
-            HashMap::new()
-        };
-        let kept: Vec<u64> = gathered
-            .into_iter()
-            .filter(|(row_id, cell)| {
+        let mut kept: Vec<u64> = Vec::new();
+        for chunk in candidates.chunks(BITMAP_VALIDATE_BATCH) {
+            if let Some(ctx) = context {
+                ctx.checkpoint()?;
+            }
+            let gathered =
+                read_ctx.gather_column_for_rids_with_context(chunk, column_id, context)?;
+            let predicate_values: HashMap<RowId, Value> =
                 if let Some(pred_column) = predicate_column {
-                    let pred = predicate_values.get(row_id).unwrap_or(&Value::Null);
+                    read_ctx
+                        .gather_column_for_rids_with_context(chunk, pred_column, context)?
+                        .into_iter()
+                        .collect()
+                } else {
+                    HashMap::new()
+                };
+            for (row_id, cell) in gathered {
+                if let Some(pred_column) = predicate_column {
+                    let pred = predicate_values.get(&row_id).unwrap_or(&Value::Null);
                     if !self.index_predicate_value_allows(
                         IndexKind::Bitmap,
                         column_id,
                         pred_column,
                         pred,
                     ) {
-                        return false;
+                        continue;
                     }
                 }
                 let lookup = self.index_lookup_key_bytes(column_id, &cell.encode_key());
-                matcher(&lookup)
-            })
-            .map(|(row_id, _)| row_id.0)
-            .collect();
+                if matcher(&lookup) {
+                    kept.push(row_id.0);
+                }
+            }
+            for &row_id in chunk {
+                read_ctx.evict_overlay(row_id);
+            }
+        }
         Ok(RowIdSet::from_unsorted(kept))
     }
 
@@ -7789,8 +7959,9 @@ impl Table {
             return Ok(set);
         }
         let needs_visible = self.schema.clustered
+            || self.reused_nonclustered_row_ids
             || self.has_pending_mutations()
-            || self.snapshot_is_historical(snapshot, context)?;
+            || self.table_snapshot_is_historical(snapshot, context)?;
         if !needs_visible {
             return Ok(set);
         }
@@ -7852,8 +8023,9 @@ impl Table {
         let candidates = index.candidate_row_ids(query);
         let eligible = self.eligible_candidate_ids(&candidates, column_id, snapshot, None)?;
         let needs_visible = self.schema.clustered
+            || self.reused_nonclustered_row_ids
             || self.has_pending_mutations()
-            || self.snapshot_is_historical(snapshot, None)?;
+            || self.table_snapshot_is_historical(snapshot, None)?;
         if !needs_visible {
             return Ok(RowIdSet::from_unsorted(
                 index
@@ -7951,6 +8123,7 @@ impl Table {
             if read_ctx.resolve_live(row_id)? {
                 live.push(row_id);
             }
+            read_ctx.evict_overlay(row_id);
         }
         Ok(live)
     }
@@ -8008,6 +8181,27 @@ impl Table {
         run_rows.saturating_add(self.live_count as usize).max(1)
     }
 
+    fn charge_ann_vector_work(
+        dim: usize,
+        row_count: usize,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<()> {
+        if row_count == 0 {
+            return Ok(());
+        }
+        if let Some(context) = context {
+            context.consume(
+                row_count
+                    .saturating_mul(crate::query::work_units(
+                        dim,
+                        crate::query::FLOAT_WORK_QUANTUM,
+                    ))
+                    .max(1),
+            )?;
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn score_visible_ann_subset(
         &self,
@@ -8022,18 +8216,32 @@ impl Table {
         if k == 0 || row_ids.is_empty() {
             return Ok(Vec::new());
         }
-        if let Some(context) = context {
-            context.consume(
-                row_ids
-                    .len()
-                    .saturating_mul(crate::query::work_units(
-                        index.dim(),
-                        crate::query::FLOAT_WORK_QUANTUM,
-                    ))
-                    .max(1),
-            )?;
-        }
+        // P1-04: charge vector scoring work BEFORE gathering embeddings from
+        // storage so an insufficient work budget rejects before allocation/IO.
+        Self::charge_ann_vector_work(index.dim(), row_ids.len(), context)?;
         let gathered = read_ctx.gather_column_for_rids_with_context(row_ids, column_id, context)?;
+        crate::trace::QueryTrace::record(|trace| {
+            trace.ann_visible_vectors_gathered = trace
+                .ann_visible_vectors_gathered
+                .saturating_add(gathered.len());
+        });
+        self.score_visible_ann_gathered(index, query, column_id, gathered, k, context, read_ctx)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn score_visible_ann_gathered(
+        &self,
+        index: &AnnIndex,
+        query: &[f32],
+        column_id: u16,
+        gathered: Vec<(RowId, Value)>,
+        k: usize,
+        context: Option<&crate::query::AiExecutionContext>,
+        read_ctx: &mut SearchReadContext<'_>,
+    ) -> Result<Vec<(RowId, crate::index::AnnDistance)>> {
+        if k == 0 || gathered.is_empty() {
+            return Ok(Vec::new());
+        }
         let binary = matches!(
             index.quantization(),
             crate::schema::AnnQuantization::BinarySign
@@ -8301,6 +8509,11 @@ impl Table {
             for idx in &self.schema.indexes {
                 if let Some(pred) = &idx.predicate {
                     if !eval_partial_predicate(pred, &columns_map, &name_to_id) {
+                        if idx.kind == IndexKind::Ann {
+                            if let Some(a) = self.ann.get_mut(&idx.column_id) {
+                                a.invalidate_row(row.row_id);
+                            }
+                        }
                         continue; // skip this index for this row
                     }
                 }
@@ -9227,6 +9440,7 @@ impl Table {
             self.checkpoint_indexes(epoch);
         }
         self.clear_result_cache();
+        self.note_table_epoch(epoch);
         self.data_generation = self.data_generation.wrapping_add(1);
         let _ = self.publish_run_lookup_directory();
         if eager_index_build {
@@ -9344,6 +9558,7 @@ impl Table {
             self.checkpoint_indexes(epoch);
         }
         self.clear_result_cache();
+        self.note_table_epoch(epoch);
         self.data_generation = self.data_generation.wrapping_add(1);
         let _ = self.publish_run_lookup_directory();
         if eager_index_build {
@@ -9562,6 +9777,19 @@ impl Table {
         // membership on reopen) — reopen rebuilds from the durable runs.
         if !self.indexes_complete || self.has_pending_mutations() {
             return;
+        }
+        if self.reused_nonclustered_row_ids {
+            // A non-clustered table with reused RowIds can hold stale postings
+            // in append-only secondary indexes (FM, Sparse, MinHash). Rebuild
+            // cleanly to single-winner-per-RowId before checkpointing when no
+            // external pin requires historical postings; otherwise skip the
+            // checkpoint so reopen rebuilds cleanly.
+            if !self.active_pin_epochs_for_rebuild().is_empty() {
+                return;
+            }
+            if self.rebuild_indexes_from_runs().is_err() {
+                return;
+            }
         }
         // The reopen replay gate is the manifest's `flushed_epoch`: every
         // commit past it is re-applied (and re-indexed) from the WAL on open.
@@ -10506,7 +10734,7 @@ impl Table {
                 && ranked_scope.is_some_and(|ids: &HashSet<RowId>| {
                     ids.len() > crate::query::MAX_RAW_INDEX_CANDIDATES
                 })
-                && self.snapshot_is_historical(snapshot, None)?
+                && self.table_snapshot_is_historical(snapshot, None)?
             {
                 return Err(MongrelError::InvalidArgument(
                     "historical ANN prefilter exceeds the candidate limit".into(),
@@ -10797,12 +11025,13 @@ impl Table {
         } else {
             None
         };
-        let at =
-            if self.has_pending_mutations() || self.snapshot_is_historical(snapshot, context)? {
-                snapshot
-            } else {
-                Snapshot::unbounded()
-            };
+        let at = if self.has_pending_mutations()
+            || self.table_snapshot_is_historical(snapshot, context)?
+        {
+            snapshot
+        } else {
+            Snapshot::unbounded()
+        };
         let ranked = index.rank(
             query,
             at,
@@ -11079,6 +11308,436 @@ impl Table {
         )
     }
 
+    fn ann_distance_to_retriever_score(
+        dist: crate::index::AnnDistance,
+    ) -> crate::query::RetrieverScore {
+        match dist {
+            crate::index::AnnDistance::Hamming(d) => {
+                crate::query::RetrieverScore::AnnHammingDistance(d)
+            }
+            crate::index::AnnDistance::Cosine(d) => {
+                crate::query::RetrieverScore::AnnCosineDistance(d)
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_ann_candidate_batch(
+        &self,
+        unchecked: &[RowId],
+        snapshot: Snapshot,
+        candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
+        context: Option<&crate::query::AiExecutionContext>,
+        read_ctx: &mut SearchReadContext<'_>,
+        eligibility: &mut std::collections::HashMap<RowId, bool>,
+        visibility_rejected_total: &mut usize,
+        authorization_rejected_total: &mut usize,
+    ) -> Result<()> {
+        if unchecked.is_empty() {
+            return Ok(());
+        }
+        let visible = self.eligible_candidate_ids_with_ctx(unchecked, 0, context, read_ctx)?;
+        let new_visibility_rejected = unchecked.len().saturating_sub(visible.len());
+        let mut visible_vec: Vec<RowId> = Vec::with_capacity(visible.len());
+        for &row_id in unchecked {
+            if visible.contains(&row_id) {
+                visible_vec.push(row_id);
+            } else {
+                eligibility.insert(row_id, false);
+                read_ctx.evict_overlay(row_id);
+            }
+        }
+        let (authorized, new_auth_rejected) = if let Some(authorization) = candidate_authorization {
+            if authorization.security.rls_enabled(authorization.table)
+                && !authorization.principal.is_admin
+                && !visible_vec.is_empty()
+            {
+                let _ = mongreldb_fault::inject("ann.validate_batch.before_rls");
+                let allowed = self.policy_allowed_candidate_ids_with_ctx(
+                    &visible_vec,
+                    snapshot,
+                    authorization,
+                    context,
+                    read_ctx,
+                )?;
+                let rejected = visible_vec.len().saturating_sub(allowed.len());
+                (allowed, rejected)
+            } else {
+                (visible, 0)
+            }
+        } else {
+            (visible, 0)
+        };
+        for &row_id in &visible_vec {
+            let ok = authorized.contains(&row_id);
+            eligibility.insert(row_id, ok);
+            if !ok {
+                read_ctx.evict_overlay(row_id);
+            }
+        }
+        *visibility_rejected_total =
+            visibility_rejected_total.saturating_add(new_visibility_rejected);
+        *authorization_rejected_total =
+            authorization_rejected_total.saturating_add(new_auth_rejected);
+        Ok(())
+    }
+
+    /// Shared distance-ordered candidate admission used by BOTH ordinary ANN
+    /// widening (`!needs_visible`) and bounded-memory streaming exact fallback.
+    ///
+    /// Evaluates unseen candidates in bounded batches (`<= 256` overlay rows),
+    /// records every validated `Some(true)` hit in `known_true_distances`, and
+    /// when `remaining_eval == 0` continues admitting already-validated
+    /// `Some(true)` candidates in distance order without performing new
+    /// visibility or RLS evaluations.
+    #[allow(clippy::too_many_arguments)]
+    fn process_ordered_ann_candidates(
+        &self,
+        candidates: impl IntoIterator<Item = (RowId, crate::index::AnnDistance)>,
+        effective_k: usize,
+        cap: usize,
+        snapshot: Snapshot,
+        candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
+        context: Option<&crate::query::AiExecutionContext>,
+        read_ctx: &mut SearchReadContext<'_>,
+        eligibility: &mut std::collections::HashMap<RowId, bool>,
+        known_true_distances: &mut std::collections::HashMap<RowId, crate::index::AnnDistance>,
+        emitted: &mut std::collections::HashSet<RowId>,
+        results: &mut Vec<(RowId, crate::query::RetrieverScore)>,
+        visibility_rejected_total: &mut usize,
+        authorization_rejected_total: &mut usize,
+    ) -> Result<(bool, bool)> {
+        const MAX_ELIGIBILITY_BATCH: usize = 256;
+
+        let mut window: Vec<(RowId, crate::index::AnnDistance)> = Vec::new();
+        let mut unchecked: Vec<RowId> = Vec::new();
+        let mut consecutive_empty_batches: usize = 0;
+        let mut hit_eval_cap = false;
+        let mut skipped_unchecked = false;
+
+        for (row_id, dist) in candidates {
+            if results.len() >= effective_k {
+                break;
+            }
+            match eligibility.get(&row_id).copied() {
+                Some(false) => continue,
+                Some(true) => {
+                    known_true_distances.entry(row_id).or_insert(dist);
+                    if unchecked.is_empty() {
+                        if emitted.insert(row_id) {
+                            results.push((row_id, Self::ann_distance_to_retriever_score(dist)));
+                        }
+                    } else {
+                        window.push((row_id, dist));
+                    }
+                }
+                None => {
+                    if hit_eval_cap {
+                        skipped_unchecked = true;
+                        continue;
+                    }
+                    let remaining_eval =
+                        cap.saturating_sub(eligibility.len().saturating_add(unchecked.len()));
+                    if remaining_eval == 0 {
+                        if !window.is_empty() {
+                            self.validate_ann_candidate_batch(
+                                &unchecked,
+                                snapshot,
+                                candidate_authorization,
+                                context,
+                                read_ctx,
+                                eligibility,
+                                visibility_rejected_total,
+                                authorization_rejected_total,
+                            )?;
+                            for (wid, wdist) in window.drain(..) {
+                                if eligibility.get(&wid).copied().unwrap_or(false) {
+                                    known_true_distances.entry(wid).or_insert(wdist);
+                                    if results.len() < effective_k && emitted.insert(wid) {
+                                        results.push((
+                                            wid,
+                                            Self::ann_distance_to_retriever_score(wdist),
+                                        ));
+                                    }
+                                }
+                            }
+                            unchecked.clear();
+                        }
+                        if results.len() < effective_k {
+                            hit_eval_cap = true;
+                            skipped_unchecked = true;
+                        }
+                        // Do not break: keep scanning so previously validated
+                        // `Some(true)` candidates later in the ordered slice
+                        // are still admitted without any new evaluation.
+                        continue;
+                    }
+                    unchecked.push(row_id);
+                    window.push((row_id, dist));
+                    let batch_target = if consecutive_empty_batches > 0 {
+                        MAX_ELIGIBILITY_BATCH
+                    } else {
+                        (effective_k - results.len()).clamp(16, MAX_ELIGIBILITY_BATCH)
+                    };
+                    if unchecked.len() >= batch_target {
+                        self.validate_ann_candidate_batch(
+                            &unchecked,
+                            snapshot,
+                            candidate_authorization,
+                            context,
+                            read_ctx,
+                            eligibility,
+                            visibility_rejected_total,
+                            authorization_rejected_total,
+                        )?;
+                        let before_batch = results.len();
+                        for (wid, wdist) in window.drain(..) {
+                            if eligibility.get(&wid).copied().unwrap_or(false) {
+                                known_true_distances.entry(wid).or_insert(wdist);
+                                if results.len() < effective_k && emitted.insert(wid) {
+                                    results
+                                        .push((wid, Self::ann_distance_to_retriever_score(wdist)));
+                                }
+                            }
+                        }
+                        unchecked.clear();
+                        if results.len() == before_batch {
+                            consecutive_empty_batches = consecutive_empty_batches.saturating_add(1);
+                        } else {
+                            consecutive_empty_batches = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        if results.len() < effective_k && !window.is_empty() {
+            self.validate_ann_candidate_batch(
+                &unchecked,
+                snapshot,
+                candidate_authorization,
+                context,
+                read_ctx,
+                eligibility,
+                visibility_rejected_total,
+                authorization_rejected_total,
+            )?;
+            for (wid, wdist) in window.drain(..) {
+                if eligibility.get(&wid).copied().unwrap_or(false) {
+                    known_true_distances.entry(wid).or_insert(wdist);
+                    if results.len() < effective_k && emitted.insert(wid) {
+                        results.push((wid, Self::ann_distance_to_retriever_score(wdist)));
+                    }
+                }
+            }
+        }
+
+        Ok((hit_eval_cap, skipped_unchecked))
+    }
+
+    /// Bounded-memory exact streaming fallback when HNSW widening hits an
+    /// absorbing-component plateau or reaches full-graph brute-force breadth.
+    ///
+    /// Scans ONLY unseen unevaluated vectors in bounded top-`pass_k` max-heap
+    /// passes strictly capped at `remaining_eval_budget`, 2-way merges with
+    /// previously validated `known_true_distances` in exact global distance
+    /// order, evaluates visibility and RLS in small batches while evicting
+    /// rejected overlay rows, and strictly obeys `cap`, `context` cancellation,
+    /// and work budgets.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn streaming_exact_ann_fallback(
+        &self,
+        index: &AnnIndex,
+        query: &[f32],
+        effective_k: usize,
+        cap: usize,
+        snapshot: Snapshot,
+        hard_filter: Option<&RowIdSet>,
+        allowed: Option<&std::collections::HashSet<RowId>>,
+        candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
+        context: Option<&crate::query::AiExecutionContext>,
+        read_ctx: &mut SearchReadContext<'_>,
+        eligibility: &mut std::collections::HashMap<RowId, bool>,
+        known_true_distances: &mut std::collections::HashMap<RowId, crate::index::AnnDistance>,
+        unique_seen: &mut std::collections::HashSet<RowId>,
+        raw_candidates_total: &mut usize,
+        visibility_rejected_total: &mut usize,
+        authorization_rejected_total: &mut usize,
+    ) -> Result<Option<(Vec<(RowId, crate::query::RetrieverScore)>, bool)>> {
+        const MIN_PASS_HEAP: usize = 64;
+        const MAX_PASS_HEAP: usize = 4096;
+
+        let cmp_ann = |a: &(RowId, crate::index::AnnDistance),
+                       b: &(RowId, crate::index::AnnDistance)| {
+            a.1.cmp_rank(&b.1).then_with(|| a.0.cmp(&b.0))
+        };
+
+        let mut known_true_sorted: Vec<(RowId, crate::index::AnnDistance)> = known_true_distances
+            .iter()
+            .filter(|(rid, _)| {
+                hard_filter.is_none_or(|filter| filter.contains(rid.0))
+                    && allowed.is_none_or(|allowed| allowed.contains(rid))
+            })
+            .map(|(&rid, &dist)| (rid, dist))
+            .collect();
+        known_true_sorted.sort_unstable_by(cmp_ann);
+        let mut known_idx: usize = 0;
+
+        let mut streaming_seen: std::collections::HashSet<RowId> = std::collections::HashSet::new();
+        let mut results: Vec<(RowId, crate::query::RetrieverScore)> =
+            Vec::with_capacity(effective_k);
+        let mut pass_growth: usize = 1;
+        let mut cap_hit = false;
+        let mut streaming_raw_total: usize = 0;
+
+        while results.len() < effective_k {
+            if let Some(context) = context {
+                context.checkpoint()?;
+            }
+            let _ = mongreldb_fault::inject("ann.streaming_fallback.pass");
+            let remaining_eval_budget = cap.saturating_sub(eligibility.len());
+            if remaining_eval_budget == 0 {
+                while results.len() < effective_k && known_idx < known_true_sorted.len() {
+                    let (rid, dist) = known_true_sorted[known_idx];
+                    known_idx += 1;
+                    if streaming_seen.insert(rid) {
+                        results.push((rid, Self::ann_distance_to_retriever_score(dist)));
+                    }
+                }
+                if results.len() < effective_k && index.len() > eligibility.len() {
+                    cap_hit = true;
+                }
+                break;
+            }
+            let remaining_needed = effective_k - results.len();
+            let desired_new = remaining_needed
+                .saturating_mul(2)
+                .saturating_mul(pass_growth)
+                .clamp(MIN_PASS_HEAP, MAX_PASS_HEAP);
+            // P1-01: strictly bound newly admitted raw scan candidates by the
+            // remaining evaluation budget so raw candidate generation never
+            // overshoots `cap`.
+            let pass_k = desired_new.min(remaining_eval_budget);
+
+            let Some(crate::index::ann::backend::ExactScanResult {
+                hits: pass_candidates,
+                has_more,
+            }) = index.exact_scan_filtered_with_context(query, pass_k, context, |row_id| {
+                hard_filter.is_none_or(|filter| filter.contains(row_id.0))
+                    && allowed.is_none_or(|allowed| allowed.contains(&row_id))
+                    && !streaming_seen.contains(&row_id)
+                    && !eligibility.contains_key(&row_id)
+            })?
+            else {
+                return Ok(None);
+            };
+            streaming_raw_total = streaming_raw_total.saturating_add(pass_candidates.len());
+            *raw_candidates_total = raw_candidates_total.saturating_add(pass_candidates.len());
+            for &(rid, _) in &pass_candidates {
+                unique_seen.insert(rid);
+            }
+
+            // 2-way merge `known_true_sorted[known_idx..]` with `pass_candidates`
+            // in exact ascending `(dist, row_id)` order. Hold back any
+            // `known_true` entry worse than `pass_candidates.last()` while
+            // `has_more` is true, since a subsequent exact scan pass may find
+            // closer unseen rows.
+            let cutoff = pass_candidates.last().copied();
+            let mut merged_pass: Vec<(RowId, crate::index::AnnDistance)> =
+                Vec::with_capacity(pass_candidates.len().saturating_add(16));
+            let mut new_idx = 0usize;
+            while known_idx < known_true_sorted.len() && new_idx < pass_candidates.len() {
+                if cmp_ann(&known_true_sorted[known_idx], &pass_candidates[new_idx])
+                    != std::cmp::Ordering::Greater
+                {
+                    merged_pass.push(known_true_sorted[known_idx]);
+                    known_idx += 1;
+                } else {
+                    merged_pass.push(pass_candidates[new_idx]);
+                    new_idx += 1;
+                }
+            }
+            if new_idx < pass_candidates.len() {
+                merged_pass.extend_from_slice(&pass_candidates[new_idx..]);
+            }
+            while known_idx < known_true_sorted.len() {
+                if !has_more
+                    || cutoff.is_some_and(|c| {
+                        cmp_ann(&known_true_sorted[known_idx], &c) != std::cmp::Ordering::Greater
+                    })
+                {
+                    merged_pass.push(known_true_sorted[known_idx]);
+                    known_idx += 1;
+                } else {
+                    break;
+                }
+            }
+
+            if merged_pass.is_empty() {
+                break;
+            }
+            let results_before_pass = results.len();
+            let (hit_eval_cap_in_pass, skipped_unchecked) = self.process_ordered_ann_candidates(
+                merged_pass,
+                effective_k,
+                cap,
+                snapshot,
+                candidate_authorization,
+                context,
+                read_ctx,
+                eligibility,
+                known_true_distances,
+                &mut streaming_seen,
+                &mut results,
+                visibility_rejected_total,
+                authorization_rejected_total,
+            )?;
+
+            if results.len() >= effective_k {
+                break;
+            }
+            if !has_more {
+                while results.len() < effective_k && known_idx < known_true_sorted.len() {
+                    let (rid, dist) = known_true_sorted[known_idx];
+                    known_idx += 1;
+                    if streaming_seen.insert(rid) {
+                        results.push((rid, Self::ann_distance_to_retriever_score(dist)));
+                    }
+                }
+                break;
+            }
+            if hit_eval_cap_in_pass || cap.saturating_sub(eligibility.len()) == 0 {
+                while results.len() < effective_k && known_idx < known_true_sorted.len() {
+                    let (rid, dist) = known_true_sorted[known_idx];
+                    known_idx += 1;
+                    if streaming_seen.insert(rid) {
+                        results.push((rid, Self::ann_distance_to_retriever_score(dist)));
+                    }
+                }
+                if results.len() < effective_k
+                    && (has_more || skipped_unchecked || index.len() > cap)
+                {
+                    cap_hit = true;
+                }
+                break;
+            }
+            if results.len() == results_before_pass {
+                pass_growth = pass_growth.saturating_mul(4).min(MAX_PASS_HEAP);
+            } else {
+                pass_growth = 1;
+            }
+        }
+
+        crate::trace::QueryTrace::record(|trace| {
+            trace.ann_exact_fallback_invocations =
+                trace.ann_exact_fallback_invocations.saturating_add(1);
+            trace.ann_streaming_raw_candidates = trace
+                .ann_streaming_raw_candidates
+                .saturating_add(streaming_raw_total);
+        });
+        Ok(Some((results, cap_hit)))
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn widen_filtered_ann(
         &self,
@@ -11096,7 +11755,7 @@ impl Table {
         context: Option<&crate::query::AiExecutionContext>,
         read_ctx: &mut SearchReadContext<'_>,
     ) -> Result<Vec<(RowId, crate::query::RetrieverScore)>> {
-        use crate::query::RetrieverScore;
+        const MAX_ELIGIBILITY_BATCH: usize = 256;
         let initial_breadth = match filter_bound {
             Some(bound) if bound > 0 && bound < index.len() => {
                 let est = effective_k.saturating_mul(index.len()).div_ceil(bound);
@@ -11107,40 +11766,164 @@ impl Table {
         let mut breadth = initial_breadth;
         let mut eligibility: std::collections::HashMap<RowId, bool> =
             std::collections::HashMap::new();
+        let mut known_true_distances: std::collections::HashMap<RowId, crate::index::AnnDistance> =
+            std::collections::HashMap::new();
         let mut visible_distances: std::collections::HashMap<RowId, crate::index::AnnDistance> =
             std::collections::HashMap::new();
+        let mut retained_hist_winners: std::collections::HashSet<RowId> =
+            std::collections::HashSet::new();
+        let mut unique_seen: std::collections::HashSet<RowId> = std::collections::HashSet::new();
+        let mut hard_filter_rejected_seen: std::collections::HashSet<RowId> =
+            std::collections::HashSet::new();
+        let mut allowed_rejected_seen: std::collections::HashSet<RowId> =
+            std::collections::HashSet::new();
         let mut raw_candidates_total: usize = 0;
         let mut visibility_rejected_total: usize = 0;
         let mut authorization_rejected_total: usize = 0;
         let mut candidate_cap_hit_final = false;
+        let mut prev_raw_len: Option<usize> = None;
+
         let mut filtered = loop {
             let mut seen = std::collections::HashSet::new();
             if let Some(context) = context {
                 context.checkpoint()?;
             }
-            let raw = index.search_with_context(query, breadth, context)?;
-            crate::trace::QueryTrace::record(|trace| {
-                trace.raw_candidates = raw.len();
-                let unique = raw
-                    .iter()
-                    .map(|(row_id, _)| *row_id)
-                    .collect::<std::collections::HashSet<_>>()
-                    .len();
-                trace.unique_candidates = unique;
-                trace.duplicate_candidates = raw.len().saturating_sub(unique);
-                trace.authorization_rejected = raw
-                    .iter()
-                    .filter(|(row_id, _)| allowed.is_some_and(|allowed| !allowed.contains(row_id)))
-                    .count();
-                trace.hard_filter_rejected = raw
-                    .iter()
-                    .filter(|(row_id, _)| {
-                        hard_filter.is_some_and(|filter| !filter.contains(row_id.0))
-                    })
-                    .count();
-            });
-            raw_candidates_total = raw_candidates_total.saturating_add(raw.len());
-            let unchecked: Vec<_> = raw
+            let raw = if needs_visible {
+                index.search_including_invalidated_with_context(query, breadth, context)?
+            } else {
+                index.search_with_context(query, breadth, context)?
+            };
+            let raw_len = raw.len();
+            raw_candidates_total = raw_candidates_total.saturating_add(raw_len);
+            for &(row_id, _) in &raw {
+                unique_seen.insert(row_id);
+                if allowed.is_some_and(|allowed| !allowed.contains(&row_id)) {
+                    allowed_rejected_seen.insert(row_id);
+                }
+                if hard_filter.is_some_and(|filter| !filter.contains(row_id.0)) {
+                    hard_filter_rejected_seen.insert(row_id);
+                }
+            }
+
+            if !needs_visible {
+                // Distance-ordered current retrieval: share the exact same
+                // batched eligibility & cap-preserving admission helper as
+                // streaming exact fallback so previously validated `Some(true)`
+                // hits are never discarded when the evaluation cap is reached.
+                let mut filtered: Vec<(RowId, crate::query::RetrieverScore)> =
+                    Vec::with_capacity(effective_k.min(raw_len));
+                let mut emitted: std::collections::HashSet<RowId> =
+                    std::collections::HashSet::new();
+                let prefiltered = raw.into_iter().filter(|&(row_id, _)| {
+                    seen.insert(row_id)
+                        && hard_filter.is_none_or(|filter| filter.contains(row_id.0))
+                        && allowed.is_none_or(|allowed| allowed.contains(&row_id))
+                });
+                let (hit_eval_cap, skipped_unchecked) = self.process_ordered_ann_candidates(
+                    prefiltered,
+                    effective_k,
+                    cap,
+                    snapshot,
+                    candidate_authorization,
+                    context,
+                    read_ctx,
+                    &mut eligibility,
+                    &mut known_true_distances,
+                    &mut emitted,
+                    &mut filtered,
+                    &mut visibility_rejected_total,
+                    &mut authorization_rejected_total,
+                )?;
+
+                if filtered.len() >= effective_k {
+                    break filtered;
+                }
+                if hit_eval_cap || eligibility.len() >= cap {
+                    // P1-02: if approximate HNSW prefixes shifted between
+                    // widening iterations and omitted previously validated
+                    // `Some(true)` hits, recover them in distance order
+                    // without performing any new evaluations.
+                    if filtered.len() < effective_k && known_true_distances.len() > emitted.len() {
+                        let mut merged: Vec<(RowId, crate::index::AnnDistance)> =
+                            known_true_distances
+                                .iter()
+                                .filter(|(rid, _)| {
+                                    hard_filter.is_none_or(|filter| filter.contains(rid.0))
+                                        && allowed.is_none_or(|allowed| allowed.contains(rid))
+                                })
+                                .map(|(&rid, &dist)| (rid, dist))
+                                .collect();
+                        merged.sort_unstable_by(|a, b| {
+                            a.1.cmp_rank(&b.1).then_with(|| a.0.cmp(&b.0))
+                        });
+                        merged.truncate(effective_k);
+                        filtered = merged
+                            .into_iter()
+                            .map(|(rid, dist)| (rid, Self::ann_distance_to_retriever_score(dist)))
+                            .collect();
+                    }
+                    if filtered.len() < effective_k && (skipped_unchecked || index.len() > cap) {
+                        candidate_cap_hit_final = true;
+                    }
+                    break filtered;
+                }
+
+                // Plateau detection: HNSW trapped in a small absorbing
+                // component (raw_len < breadth while index has more vectors) or
+                // repeated non-growing widening iterations, or the next
+                // doubling would trigger a full-graph brute-force scan anyway.
+                // Switch to bounded-memory streaming exact selection instead of
+                // unconditionally breaking (which would underfill) or
+                // materializing all rows.
+                let next_breadth = breadth.saturating_mul(2).min(cap);
+                let hnsw_plateau = matches!(index.algorithm(), crate::schema::AnnAlgorithm::Hnsw)
+                    && raw_len < breadth
+                    && raw_len < index.len();
+                let stagnant_plateau =
+                    prev_raw_len.is_some_and(|prev| raw_len <= prev) && raw_len < index.len();
+                let next_is_full_graph = breadth < cap && next_breadth >= index.len();
+                if hnsw_plateau || stagnant_plateau || next_is_full_graph {
+                    if let Some((fallback_hits, fallback_cap_hit)) = self
+                        .streaming_exact_ann_fallback(
+                            index,
+                            query,
+                            effective_k,
+                            cap,
+                            snapshot,
+                            hard_filter,
+                            allowed,
+                            candidate_authorization,
+                            context,
+                            read_ctx,
+                            &mut eligibility,
+                            &mut known_true_distances,
+                            &mut unique_seen,
+                            &mut raw_candidates_total,
+                            &mut visibility_rejected_total,
+                            &mut authorization_rejected_total,
+                        )?
+                    {
+                        candidate_cap_hit_final |= fallback_cap_hit;
+                        break fallback_hits;
+                    }
+                }
+                if breadth >= cap {
+                    if filtered.len() < effective_k && index.len() > cap {
+                        candidate_cap_hit_final = true;
+                    }
+                    break filtered;
+                }
+                prev_raw_len = Some(raw_len);
+                breadth = next_breadth;
+                continue;
+            }
+
+            // Historical / clustered / reused-RowId / pending-mutation
+            // rescoring path: process unchecked candidates in bounded batches
+            // so peak overlay retention stays bounded (`<= effective_k + 256`),
+            // visibility vs RLS rejections stay accurately separated, and
+            // vector scoring work is charged BEFORE storage gathers (P1-04).
+            let unchecked_all: Vec<RowId> = raw
                 .iter()
                 .map(|(row_id, _)| *row_id)
                 .filter(|row_id| !eligibility.contains_key(row_id))
@@ -11149,123 +11932,152 @@ impl Table {
                         && allowed.is_none_or(|allowed| allowed.contains(row_id))
                 })
                 .collect();
-            let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
-                &unchecked,
-                // column_id is unused by eligibility; pass 0.
-                0,
-                snapshot,
-                candidate_authorization,
-                context,
-                read_ctx,
-            )?;
-            let mut newly_eligible: Vec<RowId> = Vec::new();
-            for row_id in &unchecked {
-                let ok = eligible.contains(row_id);
-                if ok && needs_visible {
-                    newly_eligible.push(*row_id);
-                } else {
-                    eligibility.insert(*row_id, ok);
+            for chunk in unchecked_all.chunks(MAX_ELIGIBILITY_BATCH) {
+                if let Some(context) = context {
+                    context.checkpoint()?;
                 }
-            }
-            if needs_visible && !newly_eligible.is_empty() {
-                let rescored = self.score_visible_ann_subset(
-                    index,
-                    query,
-                    column_id,
-                    &newly_eligible,
-                    newly_eligible.len(),
-                    context,
-                    read_ctx,
-                )?;
-                let mut rescored_map: std::collections::HashMap<RowId, crate::index::AnnDistance> =
-                    rescored.into_iter().collect();
-                for row_id in newly_eligible {
-                    if let Some(distance) = rescored_map.remove(&row_id) {
-                        visible_distances.insert(row_id, distance);
-                        eligibility.insert(row_id, true);
+                let visible =
+                    self.eligible_candidate_ids_with_ctx(chunk, column_id, context, read_ctx)?;
+                visibility_rejected_total = visibility_rejected_total
+                    .saturating_add(chunk.len().saturating_sub(visible.len()));
+                let mut visible_vec: Vec<RowId> = Vec::with_capacity(visible.len());
+                for &row_id in chunk {
+                    if visible.contains(&row_id) {
+                        visible_vec.push(row_id);
                     } else {
                         eligibility.insert(row_id, false);
+                        read_ctx.evict_overlay(row_id);
                     }
                 }
-            }
-            let new_visibility_or_auth_rejected = unchecked
-                .iter()
-                .filter(|row_id| !eligibility.get(row_id).copied().unwrap_or(false))
-                .count();
-            let mut new_auth_rejected = 0usize;
-            if let Some(authorization) = candidate_authorization {
-                if authorization.security.rls_enabled(authorization.table)
-                    && !authorization.principal.is_admin
-                {
-                    new_auth_rejected = new_visibility_or_auth_rejected;
+                let (authorized, new_auth_rejected) =
+                    if let Some(authorization) = candidate_authorization {
+                        if authorization.security.rls_enabled(authorization.table)
+                            && !authorization.principal.is_admin
+                            && !visible_vec.is_empty()
+                        {
+                            let allowed = self.policy_allowed_candidate_ids_with_ctx(
+                                &visible_vec,
+                                snapshot,
+                                authorization,
+                                context,
+                                read_ctx,
+                            )?;
+                            let rejected = visible_vec.len().saturating_sub(allowed.len());
+                            (allowed, rejected)
+                        } else {
+                            (visible, 0)
+                        }
+                    } else {
+                        (visible, 0)
+                    };
+                authorization_rejected_total =
+                    authorization_rejected_total.saturating_add(new_auth_rejected);
+                let mut newly_eligible: Vec<RowId> = Vec::with_capacity(authorized.len());
+                for &row_id in &visible_vec {
+                    if authorized.contains(&row_id) {
+                        newly_eligible.push(row_id);
+                    } else {
+                        eligibility.insert(row_id, false);
+                        read_ctx.evict_overlay(row_id);
+                    }
+                }
+                if !newly_eligible.is_empty() {
+                    let rescored = self.score_visible_ann_subset(
+                        index,
+                        query,
+                        column_id,
+                        &newly_eligible,
+                        newly_eligible.len(),
+                        context,
+                        read_ctx,
+                    )?;
+                    let mut rescored_map: std::collections::HashMap<
+                        RowId,
+                        crate::index::AnnDistance,
+                    > = rescored.into_iter().collect();
+                    for &row_id in &newly_eligible {
+                        if let Some(distance) = rescored_map.remove(&row_id) {
+                            visible_distances.insert(row_id, distance);
+                            eligibility.insert(row_id, true);
+                        } else {
+                            eligibility.insert(row_id, false);
+                            read_ctx.evict_overlay(row_id);
+                        }
+                    }
+                    // Retain overlay rows ONLY for the current top-`effective_k`
+                    // winners; evict all other rows from this chunk and any
+                    // previously retained winners displaced out of top-`effective_k`.
+                    let mut ranked_cur: Vec<(RowId, crate::index::AnnDistance)> = visible_distances
+                        .iter()
+                        .map(|(&rid, &d)| (rid, d))
+                        .collect();
+                    ranked_cur
+                        .sort_unstable_by(|a, b| a.1.cmp_rank(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    ranked_cur.truncate(effective_k);
+                    let new_keep: std::collections::HashSet<RowId> =
+                        ranked_cur.into_iter().map(|(rid, _)| rid).collect();
+                    for &prev_rid in &retained_hist_winners {
+                        if !new_keep.contains(&prev_rid) {
+                            read_ctx.evict_overlay(prev_rid);
+                        }
+                    }
+                    for &row_id in &newly_eligible {
+                        if !new_keep.contains(&row_id) {
+                            read_ctx.evict_overlay(row_id);
+                        }
+                    }
+                    retained_hist_winners = new_keep;
                 }
             }
-            let new_visibility_rejected =
-                new_visibility_or_auth_rejected.saturating_sub(new_auth_rejected);
-            visibility_rejected_total =
-                visibility_rejected_total.saturating_add(new_visibility_rejected);
-            authorization_rejected_total =
-                authorization_rejected_total.saturating_add(new_auth_rejected);
             let mut filtered: Vec<(RowId, crate::index::AnnDistance)> = raw
                 .into_iter()
-                .filter_map(|(row_id, score)| {
+                .filter_map(|(row_id, _)| {
                     if !seen.insert(row_id) || !eligibility.get(&row_id).copied().unwrap_or(false) {
                         return None;
                     }
-                    let dist = if needs_visible {
-                        *visible_distances.get(&row_id)?
-                    } else {
-                        score
-                    };
+                    let dist = *visible_distances.get(&row_id)?;
                     Some((row_id, dist))
                 })
                 .collect();
-            if needs_visible {
-                filtered.sort_by(|left, right| {
-                    left.1.cmp_rank(&right.1).then_with(|| left.0.cmp(&right.0))
-                });
-            }
+            filtered.sort_by(|left, right| {
+                left.1.cmp_rank(&right.1).then_with(|| left.0.cmp(&right.0))
+            });
             let filtered: Vec<_> = filtered
                 .into_iter()
-                .map(|(row_id, score)| {
-                    let score = match score {
-                        crate::index::AnnDistance::Hamming(d) => {
-                            RetrieverScore::AnnHammingDistance(d)
-                        }
-                        crate::index::AnnDistance::Cosine(d) => {
-                            RetrieverScore::AnnCosineDistance(d)
-                        }
-                    };
-                    (row_id, score)
-                })
+                .map(|(row_id, score)| (row_id, Self::ann_distance_to_retriever_score(score)))
                 .collect();
             if filtered.len() >= effective_k || breadth >= cap {
                 if filtered.len() < effective_k && index.len() > cap && breadth >= cap {
-                    crate::trace::QueryTrace::record(|trace| {
-                        trace.ann_candidate_cap_hit = true;
-                        trace.candidate_cap_hit = true;
-                    });
                     candidate_cap_hit_final = true;
                 }
                 break filtered;
             }
             breadth = breadth.saturating_mul(2).min(cap);
         };
+        filtered.truncate(effective_k);
         let final_hits = filtered.len();
+        let unique_count = unique_seen.len();
+        let duplicate_count = raw_candidates_total.saturating_sub(unique_count);
+        let hard_filter_rejected = hard_filter_rejected_seen.len();
+        let allowed_rejected = allowed_rejected_seen.len();
         crate::trace::QueryTrace::record(|trace| {
             trace.candidate_cap = cap;
-            trace.candidate_cap_hit = candidate_cap_hit_final;
-            trace.ann_candidate_cap_hit = candidate_cap_hit_final;
-            trace.raw_candidates = raw_candidates_total;
+            trace.candidate_cap_hit |= candidate_cap_hit_final;
+            trace.ann_candidate_cap_hit |= candidate_cap_hit_final;
+            trace.raw_candidates = trace.raw_candidates.saturating_add(raw_candidates_total);
+            trace.unique_candidates = trace.unique_candidates.saturating_add(unique_count);
+            trace.duplicate_candidates = trace.duplicate_candidates.saturating_add(duplicate_count);
+            trace.hard_filter_rejected = trace
+                .hard_filter_rejected
+                .saturating_add(hard_filter_rejected);
             trace.visibility_rejected = trace
                 .visibility_rejected
                 .saturating_add(visibility_rejected_total);
             trace.authorization_rejected = trace
                 .authorization_rejected
-                .saturating_add(authorization_rejected_total);
+                .saturating_add(authorization_rejected_total.saturating_add(allowed_rejected));
             trace.final_hits = trace.final_hits.saturating_add(final_hits);
         });
-        filtered.truncate(effective_k);
         Ok(filtered)
     }
 
@@ -11296,9 +12108,16 @@ impl Table {
                 let Some(index) = self.ann.get(column_id) else {
                     return Ok(Vec::new());
                 };
+                let is_historical = self.table_snapshot_is_historical(snapshot, context)?;
                 let needs_visible = self.schema.clustered
+                    || self.reused_nonclustered_row_ids
                     || self.has_pending_mutations()
-                    || self.snapshot_is_historical(snapshot, context)?;
+                    || is_historical;
+                if is_historical {
+                    crate::trace::QueryTrace::record(|trace| {
+                        trace.ann_historical_fallback_used = true;
+                    });
+                }
                 let cap_base = if needs_visible {
                     index
                         .len()
@@ -11349,6 +12168,7 @@ impl Table {
                         return Ok(Vec::new());
                     }
                     if needs_visible || ann_filtered_exact_path(bound, index.len(), *k, cap) {
+                        const HIST_ANN_BATCH: usize = 256;
                         let candidates: Vec<RowId> = match (hard_filter, allowed) {
                             (Some(filter), Some(allowed)) => {
                                 if filter.len() <= allowed.len() {
@@ -11378,77 +12198,170 @@ impl Table {
                             }
                             (None, None) => Vec::new(),
                         };
-                        let visible = self.eligible_candidate_ids_with_ctx(
-                            &candidates,
-                            *column_id,
-                            context,
-                            read_ctx,
-                        )?;
-                        let eligible = if let Some(authorization) = candidate_authorization {
-                            let visible_ids: Vec<RowId> = visible.iter().copied().collect();
-                            self.policy_allowed_candidate_ids_with_ctx(
-                                &visible_ids,
-                                snapshot,
-                                authorization,
-                                context,
-                                read_ctx,
-                            )?
-                        } else {
-                            visible.clone()
-                        };
-                        let mut eligible_vec: Vec<RowId> = candidates
-                            .iter()
-                            .copied()
-                            .filter(|row_id| eligible.contains(row_id))
-                            .collect();
-                        if needs_visible
-                            || matches!(
-                                index.quantization(),
-                                crate::schema::AnnQuantization::Product { .. }
-                            )
-                        {
-                            let gathered = read_ctx.gather_column_for_rids_with_context(
-                                &eligible_vec,
-                                *column_id,
-                                context,
-                            )?;
-                            eligible_vec = gathered
-                                .into_iter()
-                                .filter(|(_, value)| value.as_embedding().is_some())
-                                .map(|(row_id, _)| row_id)
-                                .collect();
-                        } else {
-                            index.warm_lookups(context)?;
-                            eligible_vec.retain(|row_id| index.contains_row(*row_id));
-                        }
-                        let cap_limited = eligible_vec.len() > cap;
-                        eligible_vec.truncate(cap);
                         let score_k = effective_k.min(cap);
-                        let mut scored = if needs_visible
+                        let use_visible_gather = needs_visible
                             || matches!(
                                 index.quantization(),
                                 crate::schema::AnnQuantization::Product { .. }
-                            ) {
-                            self.score_visible_ann_subset(
-                                index,
-                                query,
-                                *column_id,
-                                &eligible_vec,
-                                eligible_vec.len(),
-                                context,
-                                read_ctx,
-                            )?
-                        } else {
-                            index.score_subset_with_context(
-                                query,
-                                &eligible_vec,
-                                eligible_vec.len(),
-                                context,
-                            )?
-                        };
-                        let cap_hit = cap_limited || scored.len() > cap;
-                        scored.truncate(score_k);
-                        let visibility_rejected = candidates.len().saturating_sub(visible.len());
+                            );
+                        if !use_visible_gather {
+                            index.warm_lookups(context)?;
+                        }
+                        let mut top_scored: Vec<(RowId, crate::index::AnnDistance)> =
+                            Vec::with_capacity(score_k.saturating_add(HIST_ANN_BATCH));
+                        let mut retained_winners: std::collections::HashSet<RowId> =
+                            std::collections::HashSet::new();
+                        let mut scored_seen: usize = 0;
+                        let mut cap_limited = false;
+                        let mut visibility_rejected_total: usize = 0;
+                        let mut authorization_rejected_total: usize = 0;
+
+                        // P1-04: process filtered candidates in bounded 256-row
+                        // chunks so historical/PQ broad filters never retain
+                        // tens of thousands of full overlay `Row`s, gather each
+                        // embedding at most once, and always charge vector work
+                        // BEFORE storage gathering.
+                        for chunk in candidates.chunks(HIST_ANN_BATCH) {
+                            if let Some(context) = context {
+                                context.checkpoint()?;
+                            }
+                            let visible = self.eligible_candidate_ids_with_ctx(
+                                chunk, *column_id, context, read_ctx,
+                            )?;
+                            visibility_rejected_total = visibility_rejected_total
+                                .saturating_add(chunk.len().saturating_sub(visible.len()));
+                            let mut visible_vec: Vec<RowId> = Vec::with_capacity(visible.len());
+                            for &row_id in chunk {
+                                if visible.contains(&row_id) {
+                                    visible_vec.push(row_id);
+                                } else {
+                                    read_ctx.evict_overlay(row_id);
+                                }
+                            }
+                            let (eligible, auth_rejected) = if let Some(authorization) =
+                                candidate_authorization
+                            {
+                                if authorization.security.rls_enabled(authorization.table)
+                                    && !authorization.principal.is_admin
+                                    && !visible_vec.is_empty()
+                                {
+                                    let allowed = self.policy_allowed_candidate_ids_with_ctx(
+                                        &visible_vec,
+                                        snapshot,
+                                        authorization,
+                                        context,
+                                        read_ctx,
+                                    )?;
+                                    let rejected = visible_vec.len().saturating_sub(allowed.len());
+                                    (allowed, rejected)
+                                } else {
+                                    (visible, 0)
+                                }
+                            } else {
+                                (visible, 0)
+                            };
+                            authorization_rejected_total =
+                                authorization_rejected_total.saturating_add(auth_rejected);
+                            let mut chunk_eligible: Vec<RowId> = Vec::with_capacity(eligible.len());
+                            for &row_id in &visible_vec {
+                                if eligible.contains(&row_id) {
+                                    chunk_eligible.push(row_id);
+                                } else {
+                                    read_ctx.evict_overlay(row_id);
+                                }
+                            }
+                            if chunk_eligible.is_empty() {
+                                continue;
+                            }
+                            let chunk_scored = if use_visible_gather {
+                                let remaining_cap = cap.saturating_sub(scored_seen);
+                                // Charge vector work BEFORE gathering embeddings
+                                // from storage.
+                                Self::charge_ann_vector_work(
+                                    index.dim(),
+                                    chunk_eligible.len().min(remaining_cap.saturating_add(1)),
+                                    context,
+                                )?;
+                                let gathered_raw = read_ctx.gather_column_for_rids_with_context(
+                                    &chunk_eligible,
+                                    *column_id,
+                                    context,
+                                )?;
+                                crate::trace::QueryTrace::record(|trace| {
+                                    trace.ann_visible_vectors_gathered = trace
+                                        .ann_visible_vectors_gathered
+                                        .saturating_add(gathered_raw.len());
+                                });
+                                let mut non_null: Vec<(RowId, Value)> = gathered_raw
+                                    .into_iter()
+                                    .filter(|(_, value)| value.as_embedding().is_some())
+                                    .collect();
+                                if scored_seen.saturating_add(non_null.len()) > cap {
+                                    cap_limited = true;
+                                    non_null.truncate(remaining_cap);
+                                }
+                                scored_seen = scored_seen.saturating_add(non_null.len());
+                                let non_null_len = non_null.len();
+                                self.score_visible_ann_gathered(
+                                    index,
+                                    query,
+                                    *column_id,
+                                    non_null,
+                                    non_null_len,
+                                    context,
+                                    read_ctx,
+                                )?
+                            } else {
+                                let mut indexed_chunk: Vec<RowId> =
+                                    Vec::with_capacity(chunk_eligible.len());
+                                for &row_id in &chunk_eligible {
+                                    if index.contains_row(row_id) {
+                                        indexed_chunk.push(row_id);
+                                    } else {
+                                        read_ctx.evict_overlay(row_id);
+                                    }
+                                }
+                                let remaining_cap = cap.saturating_sub(scored_seen);
+                                if scored_seen.saturating_add(indexed_chunk.len()) > cap {
+                                    cap_limited = true;
+                                    for &dropped in &indexed_chunk[remaining_cap..] {
+                                        read_ctx.evict_overlay(dropped);
+                                    }
+                                    indexed_chunk.truncate(remaining_cap);
+                                }
+                                scored_seen = scored_seen.saturating_add(indexed_chunk.len());
+                                index.score_subset_with_context(
+                                    query,
+                                    &indexed_chunk,
+                                    indexed_chunk.len(),
+                                    context,
+                                )?
+                            };
+
+                            top_scored.extend(chunk_scored);
+                            top_scored.sort_unstable_by(|left, right| {
+                                left.1.cmp_rank(&right.1).then_with(|| left.0.cmp(&right.0))
+                            });
+                            top_scored.truncate(score_k);
+                            let new_winners: std::collections::HashSet<RowId> =
+                                top_scored.iter().map(|&(rid, _)| rid).collect();
+                            for &prev_rid in &retained_winners {
+                                if !new_winners.contains(&prev_rid) {
+                                    read_ctx.evict_overlay(prev_rid);
+                                }
+                            }
+                            for &row_id in &chunk_eligible {
+                                if !new_winners.contains(&row_id) {
+                                    read_ctx.evict_overlay(row_id);
+                                }
+                            }
+                            retained_winners = new_winners;
+                            if cap_limited {
+                                break;
+                            }
+                        }
+
+                        let cap_hit = cap_limited || top_scored.len() > cap;
                         crate::trace::QueryTrace::record(|trace| {
                             let hard_filter_rejected = match (hard_filter, allowed) {
                                 (Some(filter), Some(allowed)) => filter
@@ -11458,25 +12371,24 @@ impl Table {
                                     .count(),
                                 _ => 0,
                             };
-                            let authorization_rejected = visible
-                                .len()
-                                .saturating_sub(eligible.len())
-                                .saturating_add(hard_filter_rejected);
+                            let authorization_rejected =
+                                authorization_rejected_total.saturating_add(hard_filter_rejected);
                             trace.raw_candidates =
                                 trace.raw_candidates.saturating_add(candidates.len());
-                            trace.unique_candidates = candidates.len();
+                            trace.unique_candidates =
+                                trace.unique_candidates.saturating_add(candidates.len());
                             trace.authorization_rejected = trace
                                 .authorization_rejected
                                 .saturating_add(authorization_rejected);
                             trace.visibility_rejected = trace
                                 .visibility_rejected
-                                .saturating_add(visibility_rejected);
-                            trace.final_hits = trace.final_hits.saturating_add(scored.len());
+                                .saturating_add(visibility_rejected_total);
+                            trace.final_hits = trace.final_hits.saturating_add(top_scored.len());
                             trace.candidate_cap = cap;
-                            trace.candidate_cap_hit = cap_hit;
-                            trace.ann_candidate_cap_hit = cap_hit;
+                            trace.candidate_cap_hit |= cap_hit;
+                            trace.ann_candidate_cap_hit |= cap_hit;
                         });
-                        scored
+                        top_scored
                             .into_iter()
                             .map(|(row_id, score)| {
                                 let score = match score {
@@ -11530,16 +12442,23 @@ impl Table {
                 query,
                 k,
             } => {
+                let is_historical = self.table_snapshot_is_historical(snapshot, context)?;
                 let needs_visible = self.schema.clustered
+                    || self.reused_nonclustered_row_ids
                     || self.has_pending_mutations()
-                    || self.snapshot_is_historical(snapshot, context)?;
+                    || is_historical;
+                if is_historical {
+                    crate::trace::QueryTrace::record(|trace| {
+                        trace.sparse_historical_fallback_used = true;
+                    });
+                }
                 self.sparse
                     .get(column_id)
                     .map(|index| -> Result<Vec<_>> {
                         if needs_visible {
                             let all_rids = index.candidate_row_ids_with_context(query, context)?;
                             let total_candidates = all_rids.len();
-                            let authorization_rejected_total = all_rids
+                            let mut authorization_rejected_total = all_rids
                                 .iter()
                                 .filter(|row_id| {
                                     allowed.is_some_and(|allowed| !allowed.contains(row_id))
@@ -11552,19 +12471,40 @@ impl Table {
                                         && allowed.is_none_or(|allowed| allowed.contains(row_id))
                                 })
                                 .collect();
-                            let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
-                                &unchecked,
-                                *column_id,
-                                snapshot,
-                                candidate_authorization,
-                                context,
-                                read_ctx,
+                            let visible = self.eligible_candidate_ids_with_ctx(
+                                &unchecked, *column_id, context, read_ctx,
                             )?;
-                            let visibility_rejected_total = unchecked
+                            let visibility_rejected_total =
+                                unchecked.len().saturating_sub(visible.len());
+                            let visible_vec: Vec<RowId> = unchecked
                                 .iter()
-                                .filter(|row_id| !eligible.contains(row_id))
-                                .count();
-                            let eligible_vec: Vec<RowId> = unchecked
+                                .copied()
+                                .filter(|row_id| visible.contains(row_id))
+                                .collect();
+                            let eligible = if let Some(authorization) = candidate_authorization {
+                                if authorization.security.rls_enabled(authorization.table)
+                                    && !authorization.principal.is_admin
+                                    && !visible_vec.is_empty()
+                                {
+                                    let allowed = self.policy_allowed_candidate_ids_with_ctx(
+                                        &visible_vec,
+                                        snapshot,
+                                        authorization,
+                                        context,
+                                        read_ctx,
+                                    )?;
+                                    authorization_rejected_total = authorization_rejected_total
+                                        .saturating_add(
+                                            visible_vec.len().saturating_sub(allowed.len()),
+                                        );
+                                    allowed
+                                } else {
+                                    visible
+                                }
+                            } else {
+                                visible
+                            };
+                            let eligible_vec: Vec<RowId> = visible_vec
                                 .into_iter()
                                 .filter(|row_id| eligible.contains(row_id))
                                 .collect();
@@ -11716,20 +12656,39 @@ impl Table {
                                         && allowed.is_none_or(|allowed| allowed.contains(row_id))
                                 })
                                 .collect();
-                            let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
-                                &unchecked,
-                                *column_id,
-                                snapshot,
-                                candidate_authorization,
-                                context,
-                                read_ctx,
+                            let visible = self.eligible_candidate_ids_with_ctx(
+                                &unchecked, *column_id, context, read_ctx,
                             )?;
-                            visibility_rejected_total = visibility_rejected_total.saturating_add(
-                                unchecked
-                                    .iter()
-                                    .filter(|row_id| !eligible.contains(row_id))
-                                    .count(),
-                            );
+                            visibility_rejected_total = visibility_rejected_total
+                                .saturating_add(unchecked.len().saturating_sub(visible.len()));
+                            let visible_vec: Vec<RowId> = unchecked
+                                .iter()
+                                .copied()
+                                .filter(|row_id| visible.contains(row_id))
+                                .collect();
+                            let eligible = if let Some(authorization) = candidate_authorization {
+                                if authorization.security.rls_enabled(authorization.table)
+                                    && !authorization.principal.is_admin
+                                    && !visible_vec.is_empty()
+                                {
+                                    let allowed = self.policy_allowed_candidate_ids_with_ctx(
+                                        &visible_vec,
+                                        snapshot,
+                                        authorization,
+                                        context,
+                                        read_ctx,
+                                    )?;
+                                    authorization_rejected_total = authorization_rejected_total
+                                        .saturating_add(
+                                            visible_vec.len().saturating_sub(allowed.len()),
+                                        );
+                                    allowed
+                                } else {
+                                    visible
+                                }
+                            } else {
+                                visible
+                            };
                             for &(row_id, score) in newly_exposed {
                                 if eligible.contains(&row_id) {
                                     eligible_hits
@@ -11772,8 +12731,9 @@ impl Table {
                 k,
             } => {
                 let needs_visible = self.schema.clustered
+                    || self.reused_nonclustered_row_ids
                     || self.has_pending_mutations()
-                    || self.snapshot_is_historical(snapshot, context)?;
+                    || self.table_snapshot_is_historical(snapshot, context)?;
                 self.minhash
                     .get(column_id)
                     .map(|index| -> Result<Vec<_>> {
@@ -11927,20 +12887,39 @@ impl Table {
                                         && allowed.is_none_or(|allowed| allowed.contains(row_id))
                                 })
                                 .collect();
-                            let eligible = self.eligible_and_authorized_candidate_ids_with_ctx(
-                                &unchecked,
-                                *column_id,
-                                snapshot,
-                                candidate_authorization,
-                                context,
-                                read_ctx,
+                            let visible = self.eligible_candidate_ids_with_ctx(
+                                &unchecked, *column_id, context, read_ctx,
                             )?;
-                            visibility_rejected_total = visibility_rejected_total.saturating_add(
-                                unchecked
-                                    .iter()
-                                    .filter(|row_id| !eligible.contains(row_id))
-                                    .count(),
-                            );
+                            visibility_rejected_total = visibility_rejected_total
+                                .saturating_add(unchecked.len().saturating_sub(visible.len()));
+                            let visible_vec: Vec<RowId> = unchecked
+                                .iter()
+                                .copied()
+                                .filter(|row_id| visible.contains(row_id))
+                                .collect();
+                            let eligible = if let Some(authorization) = candidate_authorization {
+                                if authorization.security.rls_enabled(authorization.table)
+                                    && !authorization.principal.is_admin
+                                    && !visible_vec.is_empty()
+                                {
+                                    let allowed = self.policy_allowed_candidate_ids_with_ctx(
+                                        &visible_vec,
+                                        snapshot,
+                                        authorization,
+                                        context,
+                                        read_ctx,
+                                    )?;
+                                    authorization_rejected_total = authorization_rejected_total
+                                        .saturating_add(
+                                            visible_vec.len().saturating_sub(allowed.len()),
+                                        );
+                                    allowed
+                                } else {
+                                    visible
+                                }
+                            } else {
+                                visible
+                            };
                             for row_id in unchecked {
                                 eligibility.insert(row_id, eligible.contains(&row_id));
                             }
@@ -12765,13 +13744,6 @@ impl Table {
             if let Some(context) = context {
                 context.consume(row_ids.len())?;
             }
-            let gather_started = std::time::Instant::now();
-            let vectors = read_ctx.gather_column_for_rids_with_context(
-                &row_ids,
-                *embedding_column,
-                context,
-            )?;
-            let gather_nanos = gather_started.elapsed().as_nanos() as u64;
             let vector_work =
                 crate::query::work_units(query.len(), crate::query::VECTOR_WORK_QUANTUM);
             let query_norm = if matches!(metric, crate::query::VectorMetric::Cosine) {
@@ -12786,66 +13758,91 @@ impl Table {
             } else {
                 0.0
             };
-            let score_started = std::time::Instant::now();
-            let mut scores = std::collections::HashMap::with_capacity(vectors.len());
-            for (row_id, value) in vectors {
-                if let Some(meta) = value.generated_embedding_metadata() {
-                    if !crate::embedding_jobs::embedding_status_is_ann_eligible(meta.status) {
+            let dense_ann = self.eligible_dense_hnsw_for_exact_rerank(
+                *embedding_column,
+                query.len(),
+                snapshot,
+                context,
+            )?;
+            let mut scores = std::collections::HashMap::with_capacity(row_ids.len());
+            let mut gather_nanos: u64 = 0;
+            let mut score_nanos: u64 = 0;
+            let mut ann_reused: usize = 0;
+            let mut storage_gathered: usize = 0;
+
+            let fallback_row_ids = if let Some(ann_index) = dense_ann {
+                let score_started = std::time::Instant::now();
+                let mut fallback = Vec::new();
+                for (idx, &row_id) in row_ids.iter().enumerate() {
+                    if idx & 255 == 0 {
+                        if let Some(ctx) = context {
+                            ctx.checkpoint()?;
+                        }
+                    }
+                    if !read_ctx.resolved.contains_key(&row_id) {
+                        let _ = read_ctx.resolve_live(row_id)?;
+                    }
+                    if matches!(
+                        read_ctx.resolved.get(&row_id),
+                        None | Some(ResolvedCandidate::Absent)
+                    ) {
                         continue;
                     }
+                    if let Some(vector) = ann_index
+                        .exact_dense_vector(row_id)
+                        .filter(|v| v.len() == query.len())
+                    {
+                        let score = Self::score_exact_rerank_vector(
+                            query,
+                            query_norm,
+                            vector,
+                            *metric,
+                            vector_work,
+                            context,
+                        )?;
+                        scores.insert(row_id, score);
+                        ann_reused = ann_reused.saturating_add(1);
+                    } else {
+                        fallback.push(row_id);
+                    }
                 }
-                let Some(vector) = value.as_embedding() else {
-                    continue;
-                };
-                let score = match metric {
-                    crate::query::VectorMetric::DotProduct => {
-                        if let Some(context) = context {
-                            context.consume(vector_work)?;
-                        }
-                        query
-                            .iter()
-                            .zip(vector)
-                            .map(|(left, right)| f64::from(*left) * f64::from(*right))
-                            .sum::<f64>()
-                    }
-                    crate::query::VectorMetric::Cosine => {
-                        if let Some(context) = context {
-                            context.consume(vector_work.saturating_mul(2))?;
-                        }
-                        let dot = query
-                            .iter()
-                            .zip(vector)
-                            .map(|(left, right)| f64::from(*left) * f64::from(*right))
-                            .sum::<f64>();
-                        let norm = vector
-                            .iter()
-                            .map(|value| f64::from(*value).powi(2))
-                            .sum::<f64>()
-                            .sqrt();
-                        if query_norm == 0.0 || norm == 0.0 {
-                            0.0
-                        } else {
-                            dot / (query_norm * norm)
+                score_nanos = score_nanos.saturating_add(score_started.elapsed().as_nanos() as u64);
+                fallback
+            } else {
+                row_ids
+            };
+
+            if !fallback_row_ids.is_empty() {
+                storage_gathered = fallback_row_ids.len();
+                let gather_started = std::time::Instant::now();
+                let vectors = read_ctx.gather_column_for_rids_with_context(
+                    &fallback_row_ids,
+                    *embedding_column,
+                    context,
+                )?;
+                gather_nanos =
+                    gather_nanos.saturating_add(gather_started.elapsed().as_nanos() as u64);
+                let score_started = std::time::Instant::now();
+                for (row_id, value) in vectors {
+                    if let Some(meta) = value.generated_embedding_metadata() {
+                        if !crate::embedding_jobs::embedding_status_is_ann_eligible(meta.status) {
+                            continue;
                         }
                     }
-                    crate::query::VectorMetric::Euclidean => {
-                        if let Some(context) = context {
-                            context.consume(vector_work)?;
-                        }
-                        query
-                            .iter()
-                            .zip(vector)
-                            .map(|(left, right)| (f64::from(*left) - f64::from(*right)).powi(2))
-                            .sum::<f64>()
-                            .sqrt()
-                    }
-                };
-                if !score.is_finite() {
-                    return Err(MongrelError::InvalidArgument(
-                        "exact rerank score must be finite".into(),
-                    ));
+                    let Some(vector) = value.as_embedding() else {
+                        continue;
+                    };
+                    let score = Self::score_exact_rerank_vector(
+                        query,
+                        query_norm,
+                        vector,
+                        *metric,
+                        vector_work,
+                        context,
+                    )?;
+                    scores.insert(row_id, score);
                 }
-                scores.insert(row_id, score as f32);
+                score_nanos = score_nanos.saturating_add(score_started.elapsed().as_nanos() as u64);
             }
             let max_euclidean_distance = scores.values().copied().reduce(f32::max);
             let mut reranked = Vec::with_capacity(ranked.len());
@@ -12878,9 +13875,13 @@ impl Table {
             crate::trace::QueryTrace::record(|trace| {
                 trace.exact_vector_gather_nanos =
                     trace.exact_vector_gather_nanos.saturating_add(gather_nanos);
-                trace.exact_vector_score_nanos = trace
-                    .exact_vector_score_nanos
-                    .saturating_add(score_started.elapsed().as_nanos() as u64);
+                trace.exact_vector_score_nanos =
+                    trace.exact_vector_score_nanos.saturating_add(score_nanos);
+                trace.exact_vector_ann_reused =
+                    trace.exact_vector_ann_reused.saturating_add(ann_reused);
+                trace.exact_vector_storage_gathered = trace
+                    .exact_vector_storage_gathered
+                    .saturating_add(storage_gathered);
             });
         }
         if let Some(after) = after {
@@ -12903,9 +13904,10 @@ impl Table {
                 context.consume(ranked.len())?;
             }
             let needed = request.limit - out.len();
-            let window_size = ranked
-                .len()
-                .min(needed.saturating_mul(2).max(needed.saturating_add(8)));
+            // Candidates in `ranked` are already resolved live and authorized
+            // at `snapshot`, so hydrate only `needed` rows first and loop for
+            // extras only if a row unexpectedly fails hydration.
+            let window_size = ranked.len().min(needed);
             let selection_started = std::time::Instant::now();
             let mut remainder = if ranked.len() > window_size {
                 let (_, _, _) = ranked.select_nth_unstable_by(window_size, order);
@@ -13087,7 +14089,7 @@ impl Table {
                 context.consume(remaining)?;
             }
             let needed = limit - out.len();
-            let window_size = remaining.min(needed.saturating_mul(2).max(needed.saturating_add(8)));
+            let window_size = remaining.min(needed);
             let end = cursor + window_size;
             let row_ids: Vec<RowId> = ranked[cursor..end]
                 .iter()
@@ -14977,7 +15979,7 @@ impl Table {
             let max_ts = match cached {
                 Some(ts) => ts,
                 None => {
-                    let ts = self.with_run_reader(rr.run_id, |reader| reader.max_commit_ts())??;
+                    let ts = self.open_reader(rr.run_id)?.max_commit_ts()?;
                     self.run_max_commit_ts.lock().insert(rr.run_id, ts);
                     ts
                 }
@@ -16306,6 +17308,7 @@ impl Table {
             self.checkpoint_indexes(epoch);
         }
         self.clear_result_cache();
+        self.note_table_epoch(epoch);
         self.data_generation = self.data_generation.wrapping_add(1);
         Ok(epoch)
     }
@@ -20121,6 +21124,11 @@ fn index_into(
 ) {
     for idef in &schema.indexes {
         let Some(val) = row.columns.get(&idef.column_id) else {
+            if idef.kind == IndexKind::Ann {
+                if let Some(a) = ann.get_mut(&idef.column_id) {
+                    a.invalidate_row(row.row_id);
+                }
+            }
             continue;
         };
         match idef.kind {
@@ -20130,19 +21138,27 @@ fn index_into(
                 }
             }
             IndexKind::Ann => {
-                if let (Some(a), Some(v)) = (ann.get_mut(&idef.column_id), val.as_embedding()) {
-                    if let Some(meta) = val.generated_embedding_metadata() {
-                        // P1.5-T3: pending/failed generated vectors stay out of ANN.
-                        if !crate::embedding_jobs::embedding_status_is_ann_eligible(meta.status) {
-                            continue;
+                if let Some(a) = ann.get_mut(&idef.column_id) {
+                    let mut inserted = false;
+                    if let Some(v) = val.as_embedding() {
+                        let mut eligible = true;
+                        if let Some(meta) = val.generated_embedding_metadata() {
+                            // P1.5-T3: pending/failed generated vectors stay out of ANN.
+                            if !crate::embedding_jobs::embedding_status_is_ann_eligible(meta.status)
+                                || a.bind_or_check_semantic_identity(&meta.semantic_identity)
+                                    .is_err()
+                            {
+                                eligible = false;
+                            }
                         }
-                        if a.bind_or_check_semantic_identity(&meta.semantic_identity)
-                            .is_err()
-                        {
-                            continue;
+                        if eligible {
+                            a.insert_validated(v, row.row_id);
+                            inserted = true;
                         }
                     }
-                    a.insert_validated(v, row.row_id);
+                    if !inserted {
+                        a.invalidate_row(row.row_id);
+                    }
                 }
             }
             IndexKind::FmIndex => {
@@ -20192,6 +21208,11 @@ fn index_into_single(
     minhash: &mut HashMap<u16, MinHashIndex>,
 ) {
     let Some(val) = row.columns.get(&idef.column_id) else {
+        if idef.kind == IndexKind::Ann {
+            if let Some(a) = ann.get_mut(&idef.column_id) {
+                a.invalidate_row(row.row_id);
+            }
+        }
         return;
     };
     match idef.kind {
@@ -20201,19 +21222,27 @@ fn index_into_single(
             }
         }
         IndexKind::Ann => {
-            if let (Some(a), Some(v)) = (ann.get_mut(&idef.column_id), val.as_embedding()) {
-                if let Some(meta) = val.generated_embedding_metadata() {
-                    // P1.5-T3: pending/failed generated vectors stay out of ANN.
-                    if !crate::embedding_jobs::embedding_status_is_ann_eligible(meta.status) {
-                        return;
+            if let Some(a) = ann.get_mut(&idef.column_id) {
+                let mut inserted = false;
+                if let Some(v) = val.as_embedding() {
+                    let mut eligible = true;
+                    if let Some(meta) = val.generated_embedding_metadata() {
+                        // P1.5-T3: pending/failed generated vectors stay out of ANN.
+                        if !crate::embedding_jobs::embedding_status_is_ann_eligible(meta.status)
+                            || a.bind_or_check_semantic_identity(&meta.semantic_identity)
+                                .is_err()
+                        {
+                            eligible = false;
+                        }
                     }
-                    if a.bind_or_check_semantic_identity(&meta.semantic_identity)
-                        .is_err()
-                    {
-                        return;
+                    if eligible {
+                        a.insert_validated(v, row.row_id);
+                        inserted = true;
                     }
                 }
-                a.insert_validated(v, row.row_id);
+                if !inserted {
+                    a.invalidate_row(row.row_id);
+                }
             }
         }
         IndexKind::FmIndex => {
