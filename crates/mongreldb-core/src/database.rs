@@ -1447,9 +1447,25 @@ impl ScoredGenCache {
 struct DatabaseMountPins {
     snapshots: Arc<SnapshotRegistry>,
     backup_pins: Arc<Mutex<HashMap<(u64, u128), usize>>>,
+    /// Set to `true` (while holding the exclusive table lock, BEFORE the
+    /// dropping/replacing epoch is published to `Database::epoch`) so retained
+    /// `TableHandle` clones can never check out a new `TableReadGeneration`
+    /// with a snapshot `>= drop_epoch` that `Database::gc` would race to delete.
+    detached: Arc<AtomicBool>,
 }
 
 impl DatabaseMountPins {
+    fn new(
+        snapshots: Arc<SnapshotRegistry>,
+        backup_pins: Arc<Mutex<HashMap<(u64, u128), usize>>>,
+    ) -> Self {
+        Self {
+            snapshots,
+            backup_pins,
+            detached: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
     fn pin_runs(&self, runs: &[(u64, u128)]) -> RunPins {
         let mut pins = self.backup_pins.lock();
         for run in runs {
@@ -1706,16 +1722,34 @@ impl TableHandle {
         }
     }
 
+    /// Mark a database-mounted handle detached under its exclusive table lock
+    /// BEFORE publishing the drop/replace epoch so concurrent readers either
+    /// register a pre-drop snapshot guard before this lock or observe
+    /// `detached == true` and fail closed with `NotFound`.
+    fn detach(&self) {
+        let _write = self.lock();
+        if let Some(pins) = &self.mount_pins {
+            pins.detached.store(true, Ordering::Release);
+        }
+    }
+
+    fn is_detached(&self) -> bool {
+        self.mount_pins
+            .as_ref()
+            .is_some_and(|m| m.detached.load(Ordering::Acquire))
+    }
+
     pub fn read_generation_with_context(
         &self,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<(Arc<TableReadGeneration>, Snapshot)> {
         // Wave 2 P1.2 fast path: reuse a cached immutable scored generation
         // under a short shared read lock without sealing or cloning `Table`.
-        // Wave 2 P1-02: for database-mounted handles, register BOTH the
-        // database `OwnedSnapshotGuard` and `RunPins` before releasing the
-        // table lock so `drop_table` + `gc` cannot delete the table directory
-        // or active run files under a live checked-out generation.
+        // Wave 2 P1-02 / v3 P1-02: for database-mounted handles, register BOTH
+        // the database `OwnedSnapshotGuard` and `RunPins` before releasing the
+        // table lock AND verify `detached == false` AFTER registering the
+        // snapshot guard so a retained handle can never check out a post-drop
+        // generation racing `Database::gc`.
         let cacheable_handle = matches!(self.inner, TableHandleInner::CopyOnWrite(_));
         if cacheable_handle && self.scored_gen_cache.has_cached.load(Ordering::Acquire) {
             let table = if let Some(context) = context {
@@ -1740,6 +1774,12 @@ impl TableHandle {
                         .mount_pins
                         .as_ref()
                         .map(|m| m.snapshots.register_owned(snapshot.epoch));
+                    if self.is_detached() {
+                        return Err(MongrelError::NotFound(format!(
+                            "table {} was dropped or replaced",
+                            table.table_id()
+                        )));
+                    }
                     let run_pins = self.mount_pins.as_ref().map(|m| m.pin_runs(&run_keys));
                     let pin = Arc::clone(table.pin_registry())
                         .pin(crate::retention::PinSource::ReadGeneration, snapshot.epoch);
@@ -1785,6 +1825,12 @@ impl TableHandle {
                     .mount_pins
                     .as_ref()
                     .map(|m| m.snapshots.register_owned(snapshot.epoch));
+                if self.is_detached() {
+                    return Err(MongrelError::NotFound(format!(
+                        "table {} was dropped or replaced",
+                        table.table_id()
+                    )));
+                }
                 let run_pins = self.mount_pins.as_ref().map(|m| m.pin_runs(&run_keys));
                 let pin = Arc::clone(table.pin_registry())
                     .pin(crate::retention::PinSource::ReadGeneration, snapshot.epoch);
@@ -1801,11 +1847,27 @@ impl TableHandle {
                 ));
             }
         }
+        if self.is_detached() {
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                table.table_id()
+            )));
+        }
         self.generation_metrics
             .cached_read_generation_misses
             .fetch_add(1, Ordering::Relaxed);
         let template = Arc::new(table.clone_read_generation_template()?);
         let snapshot = table.snapshot();
+        let snapshot_guard = self
+            .mount_pins
+            .as_ref()
+            .map(|m| m.snapshots.register_owned(snapshot.epoch));
+        if self.is_detached() {
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                table.table_id()
+            )));
+        }
         let table_id = table.table_id();
         let run_keys: Arc<[(u64, u128)]> = table
             .active_run_ids()
@@ -1819,10 +1881,6 @@ impl TableHandle {
                 run_keys: Arc::clone(&run_keys),
             });
         }
-        let snapshot_guard = self
-            .mount_pins
-            .as_ref()
-            .map(|m| m.snapshots.register_owned(snapshot.epoch));
         let run_pins = self.mount_pins.as_ref().map(|m| m.pin_runs(&run_keys));
         let pin = Arc::clone(table.pin_registry())
             .pin(crate::retention::PinSource::ReadGeneration, snapshot.epoch);
@@ -4532,10 +4590,7 @@ impl Database {
                 entry.table_id,
                 TableHandle::new_mounted(
                     t,
-                    DatabaseMountPins {
-                        snapshots: Arc::clone(&snapshots),
-                        backup_pins: Arc::clone(&backup_pins),
-                    },
+                    DatabaseMountPins::new(Arc::clone(&snapshots), Arc::clone(&backup_pins)),
                 ),
             );
         }
@@ -5802,6 +5857,11 @@ impl Database {
             | crate::catalog_cmds::CatalogDelta::TableRenamed { at_epoch, .. } => Some(*at_epoch),
             _ => None,
         };
+        if let crate::catalog_cmds::CatalogDelta::TableDropped { table_id, .. } = &delta {
+            if let Some(dropped) = self.tables.write().remove(table_id) {
+                dropped.detach();
+            }
+        }
         if let Some(referenced) = referenced_epoch {
             self.epoch.advance_recovered(Epoch(referenced));
             next_catalog.db_epoch = next_catalog.db_epoch.max(referenced);
@@ -5816,9 +5876,7 @@ impl Database {
                     self.mount_catalog_entry(entry)?;
                 }
             }
-            crate::catalog_cmds::CatalogDelta::TableDropped { table_id, .. } => {
-                self.tables.write().remove(table_id);
-            }
+            crate::catalog_cmds::CatalogDelta::TableDropped { .. } => {}
             _ => {}
         }
         // Durable BEFORE return: the catalog checkpoint is the only local
@@ -5871,10 +5929,7 @@ impl Database {
             entry.table_id,
             TableHandle::new_mounted(
                 table,
-                DatabaseMountPins {
-                    snapshots: Arc::clone(&self.snapshots),
-                    backup_pins: Arc::clone(&self.backup_pins),
-                },
+                DatabaseMountPins::new(Arc::clone(&self.snapshots), Arc::clone(&self.backup_pins)),
             ),
         );
         Ok(())
@@ -6797,6 +6852,9 @@ impl Database {
             Option<&crate::auth::Principal>,
         ) -> Result<T>,
     {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         if principal.is_none() && self.principal.read().is_some() {
             self.refresh_principal()?;
         }
@@ -7074,6 +7132,9 @@ impl Database {
             u64,
         ) -> Result<T>,
     {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         if principal.is_none() && self.principal.read().is_some() {
             self.refresh_principal()?;
         }
@@ -7209,6 +7270,12 @@ impl Database {
                             (snapshot, guard, snapshot.epoch)
                         }
                     };
+                    if handle.is_detached() {
+                        return Err(MongrelError::NotFound(format!(
+                            "table {} was dropped or replaced",
+                            table.table_id()
+                        )));
+                    }
                     let pin = Arc::clone(table.pin_registry())
                         .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
                     let run_pins = self.pin_runs(&run_keys);
@@ -7264,6 +7331,12 @@ impl Database {
                         (snapshot, guard, snapshot.epoch)
                     }
                 };
+                if handle.is_detached() {
+                    return Err(MongrelError::NotFound(format!(
+                        "table {} was dropped or replaced",
+                        table.table_id()
+                    )));
+                }
                 let pin = Arc::clone(table.pin_registry())
                     .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
                 let run_pins = self.pin_runs(&run_keys);
@@ -7281,6 +7354,12 @@ impl Database {
             }
         }
 
+        if handle.is_detached() {
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                table.table_id()
+            )));
+        }
         handle
             .generation_metrics
             .cached_read_generation_misses
@@ -7303,6 +7382,12 @@ impl Database {
                 (snapshot, guard, snapshot.epoch)
             }
         };
+        if handle.is_detached() {
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                table.table_id()
+            )));
+        }
         let table_id = table.table_id();
         let run_keys: Arc<[(u64, u128)]> = table
             .active_run_ids()
@@ -7323,6 +7408,11 @@ impl Database {
             .activate(template, pin, None, None);
         let run_pins = self.pin_runs(&run_keys);
         Ok((generation, snapshot, snapshot_guard, run_pins))
+    }
+
+    #[doc(hidden)]
+    pub fn decoded_inflight_waiters_joined(&self) -> usize {
+        self.decoded_inflight.waiters_joined()
     }
 
     fn pin_runs(&self, runs: &[(u64, u128)]) -> RunPins {
@@ -7761,6 +7851,9 @@ impl Database {
         principal: Option<&crate::auth::Principal>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::RetrieverHit>> {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         let column_id = retriever.column_id();
         let catalog_bound = principal.is_some_and(|principal| principal.user_id != 0);
         self.authorized_search_attempt(
@@ -15667,10 +15760,7 @@ impl Database {
             table_id,
             TableHandle::new_mounted(
                 table,
-                DatabaseMountPins {
-                    snapshots: Arc::clone(&self.snapshots),
-                    backup_pins: Arc::clone(&self.backup_pins),
-                },
+                DatabaseMountPins::new(Arc::clone(&self.snapshots), Arc::clone(&self.backup_pins)),
             ),
         );
         let checkpoint = self.checkpoint_catalog_after_durable(next_catalog);
@@ -15813,7 +15903,9 @@ impl Database {
         let receipt = self.await_durable_commit(txn_id, commit_seq, epoch)?;
 
         let checkpoint = self.checkpoint_catalog_after_durable(next_catalog);
-        self.tables.write().remove(&table_id);
+        if let Some(dropped) = self.tables.write().remove(&table_id) {
+            dropped.detach();
+        }
         self.finish_durable_publish(epoch, &mut _epoch_guard, &receipt, checkpoint)?;
         Ok(epoch)
     }
@@ -16115,7 +16207,9 @@ impl Database {
         let receipt = self.await_durable_commit(txn_id, commit_seq, epoch)?;
 
         let checkpoint = self.checkpoint_catalog_after_durable(next_catalog);
-        self.tables.write().remove(&replaced_table_id);
+        if let Some(replaced) = self.tables.write().remove(&replaced_table_id) {
+            replaced.detach();
+        }
         if let Some(table) = self.tables.read().get(&table_id) {
             table.lock().set_catalog_name(new_name.to_string());
         }

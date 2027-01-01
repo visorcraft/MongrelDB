@@ -186,6 +186,7 @@ fn unit_vec(dim: usize, hot: usize) -> Vec<f32> {
 
 #[test]
 fn p1_1_overlay_visibility_parity_with_wide_payloads_ttl_rls_and_tombstones() {
+    let _fault_permit = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().unwrap();
     let db = Database::create(dir.path()).unwrap();
     db.create_table("docs", wave2_hybrid_schema(8)).unwrap();
@@ -418,6 +419,7 @@ fn p1_1_overlay_visibility_parity_with_wide_payloads_ttl_rls_and_tombstones() {
 
 #[test]
 fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
+    let _fault_permit = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().unwrap();
     let db = Arc::new(Database::create(dir.path()).unwrap());
     db.create_table("docs", wave2_hybrid_schema(8)).unwrap();
@@ -758,6 +760,15 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
     drop(prime_gen);
     let (live_gen, live_snap) = eph_handle.read_generation_with_context(None).unwrap();
     drop_db.drop_table("ephemeral").unwrap();
+    // Wave 2 v3 P1-02: retained handles MUST fail closed with `NotFound` after
+    // `drop_table`, so a retained clone can never check out a post-drop
+    // generation with `snapshot.epoch >= drop_epoch` racing `gc()`.
+    let post_drop_checkout = eph_handle.read_generation_with_context(None);
+    assert!(
+        matches!(post_drop_checkout, Err(MongrelError::NotFound(_))),
+        "retained TableHandle checkout after drop_table must fail closed with NotFound, got {:?}",
+        post_drop_checkout.as_ref().err()
+    );
     let _ = drop_db.gc().unwrap();
     assert!(
         eph_dir.exists(),
@@ -771,6 +782,11 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
     assert!(
         !eph_dir.exists(),
         "dropped table dir must be reclaimed once TableReadGeneration drops"
+    );
+    let post_gc_checkout = eph_handle.read_generation_with_context(None);
+    assert!(
+        matches!(post_gc_checkout, Err(MongrelError::NotFound(_))),
+        "retained TableHandle checkout after gc must remain NotFound"
     );
 }
 
@@ -836,8 +852,23 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
             limit: 8,
         };
 
+        struct SignalOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl SignalOnDrop {
+            fn new(flag: Arc<(Mutex<bool>, Condvar)>) -> Self {
+                Self(flag)
+            }
+        }
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                let (l, cv) = &*self.0;
+                *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
+            }
+        }
+
         let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let leader_release_guard = SignalOnDrop::new(Arc::clone(&leader_release));
         let leader_hits = Arc::new(AtomicUsize::new(0));
         let entered_cb = Arc::clone(&leader_entered);
         let release_cb = Arc::clone(&leader_release);
@@ -848,24 +879,31 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
                 if hits_cb.fetch_add(1, Ordering::SeqCst) == 0 {
                     {
                         let (l, cv) = &*entered_cb;
-                        *l.lock().unwrap() = true;
+                        *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
                         cv.notify_all();
                     }
                     let (l, cv) = &*release_cb;
-                    let mut go = l.lock().unwrap();
-                    while !*go {
-                        go = cv.wait(go).unwrap();
-                    }
+                    let guard = l.lock().unwrap_or_else(|e| e.into_inner());
+                    let (guard, timeout) = cv
+                        .wait_timeout_while(guard, std::time::Duration::from_secs(10), |go| !*go)
+                        .unwrap_or_else(|e| e.into_inner());
+                    assert!(
+                        *guard && !timeout.timed_out(),
+                        "leader callback timed out waiting for release"
+                    );
                 }
             })),
         );
 
         // Launch leader thread first so it parks deterministically on the first
-        // cold page decode.
+        // cold page decode. Signal `leader_entered` on drop too so an early
+        // error/panic never hangs the main thread (Wave 2 v3 P0-03).
         let leader_handle = {
             let db_ref = Arc::clone(&db);
             let req_c = req.clone();
+            let entered_exit = Arc::clone(&leader_entered);
             std::thread::spawn(move || {
+                let _exit_signal = SignalOnDrop::new(entered_exit);
                 let (hits, trace) = QueryTrace::capture(|| {
                     db_ref.search_for_current_principal("docs", &req_c).unwrap()
                 });
@@ -874,15 +912,25 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
         };
         {
             let (l, cv) = &*leader_entered;
-            let mut started = l.lock().unwrap();
-            while !*started {
-                started = cv.wait(started).unwrap();
-            }
+            let guard = l.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, timeout) = cv
+                .wait_timeout_while(guard, std::time::Duration::from_secs(10), |s| !*s)
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                *guard && !timeout.timed_out(),
+                "encrypted={encrypted}: timed out waiting for cold single-flight leader"
+            );
+            assert!(
+                leader_hits.load(Ordering::SeqCst) > 0,
+                "encrypted={encrypted}: leader finished without hitting page.singleflight.leader_entered"
+            );
         }
 
-        // Launch 15 healthy concurrent waiters + 1 deadline-limited waiter while
-        // the leader is deterministically parked inside single-flight decode!
-        let waiter_barrier = Arc::new(Barrier::new(16));
+        // Launch 15 healthy concurrent waiters + 1 search deadline waiter +
+        // 1 direct `retrieve_for_principal_with_context` deadline waiter (P1-03)
+        // while the leader is deterministically parked inside single-flight!
+        let waiters_before = db.decoded_inflight_waiters_joined();
+        let waiter_barrier = Arc::new(Barrier::new(17));
         let mut waiter_handles = Vec::with_capacity(15);
         for _ in 0..15 {
             let db_ref = Arc::clone(&db);
@@ -896,7 +944,8 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
                 (hits, trace.singleflight_coalesced_decodes)
             }));
         }
-        let deadline_waiter = {
+        let (dl_search_tx, dl_search_rx) = std::sync::mpsc::channel();
+        let deadline_search_waiter = {
             let db_ref = Arc::clone(&db);
             let b = Arc::clone(&waiter_barrier);
             let req_c = req.clone();
@@ -904,25 +953,70 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
                 b.wait();
                 let short_ctx =
                     AiExecutionContext::with_timeout(std::time::Duration::from_millis(25), 100_000);
-                db_ref.search_for_principal_with_context("docs", &req_c, None, Some(&short_ctx))
+                let res = db_ref.search_for_principal_with_context(
+                    "docs",
+                    &req_c,
+                    None,
+                    Some(&short_ctx),
+                );
+                let _ = dl_search_tx.send(res);
+            })
+        };
+        let (dl_retrieve_tx, dl_retrieve_rx) = std::sync::mpsc::channel();
+        let deadline_retrieve_waiter = {
+            let db_ref = Arc::clone(&db);
+            let b = Arc::clone(&waiter_barrier);
+            let retriever = Retriever::Sparse {
+                column_id: 5,
+                query: vec![(1, 1.0)],
+                k: 16,
+            };
+            std::thread::spawn(move || {
+                b.wait();
+                let short_ctx =
+                    AiExecutionContext::with_timeout(std::time::Duration::from_millis(25), 100_000);
+                let res = db_ref.retrieve_for_principal_with_context(
+                    "docs",
+                    &retriever,
+                    None,
+                    Some(&short_ctx),
+                );
+                let _ = dl_retrieve_tx.send(res);
             })
         };
 
-        // Wait for the deadline-limited waiter to abort with `DeadlineExceeded`
-        // BEFORE releasing the leader (proving both P1-04 cancellation while
-        // waiting AND that the 15 healthy waiters had time to enter single-flight).
-        let dl_res = deadline_waiter.join().unwrap();
-        assert!(
-            matches!(dl_res, Err(MongrelError::DeadlineExceeded)),
-            "encrypted={encrypted}: deadline-limited waiter must exit with DeadlineExceeded while leader holds, got {dl_res:?}"
-        );
-
-        // Release the leader: leader + all 15 healthy waiters complete cleanly.
-        {
-            let (l, cv) = &*leader_release;
-            *l.lock().unwrap() = true;
-            cv.notify_all();
+        // Wait bounded (5s) for BOTH deadline-limited waiters to abort with
+        // `DeadlineExceeded` AND confirm all 15 healthy waiters joined the
+        // held single-flight slot BEFORE releasing the leader (P0-03, P1-03,
+        // P2-01). `leader_release_guard` guarantees leader release on any error.
+        let dl_search_res = dl_search_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("search deadline waiter timed out while leader held single-flight");
+        let dl_retrieve_res = dl_retrieve_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("retrieve_for_principal_with_context deadline waiter timed out while leader held single-flight");
+        let join_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while db.decoded_inflight_waiters_joined() < waiters_before + 15 {
+            assert!(
+                std::time::Instant::now() < join_deadline,
+                "encrypted={encrypted}: timed out waiting for 15 healthy waiters to join single-flight (got {})",
+                db.decoded_inflight_waiters_joined() - waiters_before
+            );
+            std::thread::yield_now();
         }
+
+        // Release the leader BEFORE joining threads so no thread can ever hang.
+        drop(leader_release_guard);
+        deadline_search_waiter.join().unwrap();
+        deadline_retrieve_waiter.join().unwrap();
+        assert!(
+            matches!(dl_search_res, Err(MongrelError::DeadlineExceeded)),
+            "encrypted={encrypted}: search deadline waiter must exit with DeadlineExceeded while leader holds, got {dl_search_res:?}"
+        );
+        assert!(
+            matches!(dl_retrieve_res, Err(MongrelError::DeadlineExceeded)),
+            "encrypted={encrypted}: retrieve_for_principal_with_context deadline waiter must exit with DeadlineExceeded while leader holds, got {dl_retrieve_res:?}"
+        );
         let extract_sig = |hits: Vec<mongreldb_core::query::SearchHit>| {
             assert_eq!(hits.len(), 8);
             hits.into_iter()

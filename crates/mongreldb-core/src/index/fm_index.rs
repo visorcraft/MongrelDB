@@ -68,53 +68,114 @@ where
     deserializer.deserialize_bytes(Visitor)
 }
 
+/// Fallibly preallocate an empty `Vec<T>` with exact capacity `len`,
+/// converting allocation failure into `ResourceLimitExceeded` instead of aborting.
+fn try_alloc_vec<T>(len: usize, resource: &'static str) -> crate::Result<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(len)
+        .map_err(|_| crate::MongrelError::ResourceLimitExceeded {
+            resource,
+            requested: len.saturating_mul(std::mem::size_of::<T>()),
+            limit: FM_MAX_COMBINED_TEXT_LEN,
+        })?;
+    Ok(v)
+}
+
+/// Fallibly allocate a `Vec<T>` filled with `len` copies of `val`.
+fn try_alloc_filled<T: Clone>(val: T, len: usize, resource: &'static str) -> crate::Result<Vec<T>> {
+    let mut v = try_alloc_vec(len, resource)?;
+    v.resize(len, val);
+    Ok(v)
+}
+
+/// Fallibly clone a slice into a freshly `try_reserve_exact`-backed `Vec<T>`.
+fn try_clone_slice<T: Clone>(src: &[T], resource: &'static str) -> crate::Result<Vec<T>> {
+    let mut v = try_alloc_vec(src.len(), resource)?;
+    v.extend_from_slice(src);
+    Ok(v)
+}
+
+/// Fallibly clone a slice of FM `(text, RowId)` documents.
+fn try_clone_docs(docs: &[(Vec<u8>, RowId)]) -> crate::Result<RecoveredFmDocs> {
+    let mut out = try_alloc_vec(docs.len(), "FM document table")?;
+    for (text, rid) in docs {
+        let copy = try_clone_slice(text, "FM document payload")?;
+        out.push((copy, *rid));
+    }
+    Ok(out)
+}
+
+/// Fallibly append `src` documents into `dst` without infallible reallocation.
+fn try_extend_docs(dst: &mut RecoveredFmDocs, src: RecoveredFmDocs) -> crate::Result<()> {
+    dst.try_reserve(src.len())
+        .map_err(|_| crate::MongrelError::ResourceLimitExceeded {
+            resource: "FM document table",
+            requested: dst
+                .len()
+                .saturating_add(src.len())
+                .saturating_mul(std::mem::size_of::<(Vec<u8>, RowId)>()),
+            limit: FM_MAX_COMBINED_TEXT_LEN,
+        })?;
+    dst.extend(src);
+    Ok(())
+}
+
 /// Linear-time O(N) suffix array construction via SA-IS (Nong-Zhang-Chan 2009)
-/// in pure safe Rust.
+/// in pure safe Rust, using fallible `try_reserve_exact` allocations.
 ///
 /// Appends a unique virtual smallest sentinel (`0`, with input bytes shifted to
 /// `1..=256`) so the returned suffix ordering matches `text[a..].cmp(&text[b..])`
 /// identically for every possible byte slice (including slices containing `0u8`
 /// or all 256 byte values).
-fn sais_bytes(text: &[u8]) -> Vec<u32> {
+fn try_sais_bytes(text: &[u8]) -> crate::Result<Vec<u32>> {
     let n = text.len();
     if n == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if n == 1 {
-        return vec![0];
+        return try_alloc_filled(0u32, 1, "FM SA-IS output");
     }
-    assert!(
-        n < u32::MAX as usize,
-        "FM-index segment length {n} exceeds u32 capacity"
-    );
-    let mut s = Vec::with_capacity(n + 1);
+    if n >= u32::MAX as usize {
+        return Err(crate::MongrelError::Full(format!(
+            "FM-index segment length {n} exceeds u32 capacity"
+        )));
+    }
+    let mut s = try_alloc_vec(n + 1, "FM SA-IS input")?;
     for &b in text {
         s.push(u32::from(b) + 1);
     }
     s.push(0); // unique smallest virtual sentinel
-    let sa = sais_rec(&s, 257);
+    let sa = try_sais_rec(&s, 257)?;
     debug_assert_eq!(sa[0] as usize, n);
-    sa[1..].to_vec()
+    try_clone_slice(&sa[1..], "FM SA-IS output")
+}
+
+#[cfg(test)]
+fn sais_bytes(text: &[u8]) -> Vec<u32> {
+    try_sais_bytes(text).expect("SA-IS allocation failed in test")
 }
 
 /// Recursive SA-IS over an integer string `s` of length `m >= 1` whose last
 /// symbol `s[m - 1] == 0` is strictly smaller than every symbol in `s[..m - 1]`,
 /// with all symbols in `0..alphabet_size`.
-fn sais_rec(s: &[u32], alphabet_size: usize) -> Vec<u32> {
+fn try_sais_rec(s: &[u32], alphabet_size: usize) -> crate::Result<Vec<u32>> {
     const EMPTY: u32 = u32::MAX;
     let m = s.len();
     if m == 0 {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     if m == 1 {
-        return vec![0];
+        return try_alloc_filled(0u32, 1, "FM SA-IS base");
     }
     if m == 2 {
-        return vec![1, 0];
+        let mut out = try_alloc_vec(2, "FM SA-IS base")?;
+        out.push(1);
+        out.push(0);
+        return Ok(out);
     }
 
     // 1. Classify every position as S-type (true) or L-type (false).
-    let mut is_s = vec![false; m];
+    let mut is_s = try_alloc_filled(false, m, "FM SA-IS type array")?;
     is_s[m - 1] = true;
     for i in (0..m - 1).rev() {
         is_s[i] = if s[i] < s[i + 1] {
@@ -132,33 +193,33 @@ fn sais_rec(s: &[u32], alphabet_size: usize) -> Vec<u32> {
     }
 
     // 2. Bucket sizes.
-    let mut counts = vec![0usize; alphabet_size];
+    let mut counts = try_alloc_filled(0usize, alphabet_size, "FM SA-IS buckets")?;
     for &c in s {
         counts[c as usize] += 1;
     }
 
-    let bucket_heads = |counts: &[usize]| -> Vec<usize> {
-        let mut heads = Vec::with_capacity(counts.len());
+    let bucket_heads = |counts: &[usize]| -> crate::Result<Vec<usize>> {
+        let mut heads = try_alloc_vec(counts.len(), "FM SA-IS bucket heads")?;
         let mut acc = 0usize;
         for &cnt in counts {
             heads.push(acc);
             acc += cnt;
         }
-        heads
+        Ok(heads)
     };
-    let bucket_tails = |counts: &[usize]| -> Vec<usize> {
-        let mut tails = Vec::with_capacity(counts.len());
+    let bucket_tails = |counts: &[usize]| -> crate::Result<Vec<usize>> {
+        let mut tails = try_alloc_vec(counts.len(), "FM SA-IS bucket tails")?;
         let mut acc = 0usize;
         for &cnt in counts {
             acc += cnt;
             tails.push(acc);
         }
-        tails
+        Ok(tails)
     };
 
-    let induce_sort = |sa: &mut [u32]| {
+    let induce_sort = |sa: &mut [u32]| -> crate::Result<()> {
         // Left-to-right pass: induce L-type suffixes into bucket heads.
-        let mut heads = bucket_heads(&counts);
+        let mut heads = bucket_heads(&counts)?;
         for i in 0..m {
             let p = sa[i];
             if p != EMPTY && p > 0 {
@@ -171,7 +232,7 @@ fn sais_rec(s: &[u32], alphabet_size: usize) -> Vec<u32> {
             }
         }
         // Right-to-left pass: induce S-type suffixes into bucket tails.
-        let mut tails = bucket_tails(&counts);
+        let mut tails = bucket_tails(&counts)?;
         for i in (0..m).rev() {
             let p = sa[i];
             if p != EMPTY && p > 0 {
@@ -183,24 +244,27 @@ fn sais_rec(s: &[u32], alphabet_size: usize) -> Vec<u32> {
                 }
             }
         }
+        Ok(())
     };
 
     // 3. Initial placement of all LMS positions at bucket tails, then induced sort.
-    let mut sa = vec![EMPTY; m];
+    let mut sa = try_alloc_filled(EMPTY, m, "FM SA-IS suffix array")?;
+    let mut lms_total = 0usize;
     {
-        let mut tails = bucket_tails(&counts);
+        let mut tails = bucket_tails(&counts)?;
         for (i, &sym) in s.iter().enumerate().skip(1) {
             if is_lms(&is_s, i) {
+                lms_total += 1;
                 let c = sym as usize;
                 tails[c] -= 1;
                 sa[tails[c]] = i as u32;
             }
         }
     }
-    induce_sort(&mut sa);
+    induce_sort(&mut sa)?;
 
     // 4. Compact sorted LMS positions and assign lexicographic names to LMS substrings.
-    let mut sorted_lms = Vec::new();
+    let mut sorted_lms = try_alloc_vec(lms_total, "FM SA-IS sorted LMS")?;
     for &p in &sa {
         let pos = p as usize;
         if is_lms(&is_s, pos) {
@@ -208,7 +272,7 @@ fn sais_rec(s: &[u32], alphabet_size: usize) -> Vec<u32> {
         }
     }
 
-    let mut names = vec![EMPTY; m];
+    let mut names = try_alloc_filled(EMPTY, m, "FM SA-IS LMS names")?;
     let mut cur_name = 0u32;
     let mut prev = sorted_lms[0];
     names[prev] = 0;
@@ -239,8 +303,8 @@ fn sais_rec(s: &[u32], alphabet_size: usize) -> Vec<u32> {
     }
 
     let lms_count = sorted_lms.len();
-    let mut lms_positions = Vec::with_capacity(lms_count);
-    let mut s1 = Vec::with_capacity(lms_count);
+    let mut lms_positions = try_alloc_vec(lms_count, "FM SA-IS LMS positions")?;
+    let mut s1 = try_alloc_vec(lms_count, "FM SA-IS reduced string")?;
     for (i, &name) in names.iter().enumerate() {
         if name != EMPTY {
             lms_positions.push(i as u32);
@@ -251,19 +315,19 @@ fn sais_rec(s: &[u32], alphabet_size: usize) -> Vec<u32> {
 
     // 5. Solve reduced problem (direct inverse if all names are unique, else recurse).
     let sa1 = if num_names == lms_count {
-        let mut inv = vec![0u32; lms_count];
+        let mut inv = try_alloc_filled(0u32, lms_count, "FM SA-IS reduced inverse")?;
         for (i, &name) in s1.iter().enumerate() {
             inv[name as usize] = i as u32;
         }
         inv
     } else {
-        sais_rec(&s1, num_names)
+        try_sais_rec(&s1, num_names)?
     };
 
     // 6. Final induced sort placing LMS suffixes in exact sorted order.
     sa.fill(EMPTY);
     {
-        let mut tails = bucket_tails(&counts);
+        let mut tails = bucket_tails(&counts)?;
         for &lms_idx in sa1.iter().rev() {
             let pos = lms_positions[lms_idx as usize] as usize;
             let c = s[pos] as usize;
@@ -271,8 +335,8 @@ fn sais_rec(s: &[u32], alphabet_size: usize) -> Vec<u32> {
             sa[tails[c]] = pos as u32;
         }
     }
-    induce_sort(&mut sa);
-    sa
+    induce_sort(&mut sa)?;
+    Ok(sa)
 }
 
 const WT_LEAF: u16 = u16::MAX;
@@ -302,11 +366,38 @@ struct WtNode {
     right: u16,
 }
 
+impl WtNode {
+    fn try_clone(&self) -> crate::Result<Self> {
+        Ok(Self {
+            lo: self.lo,
+            hi: self.hi,
+            len: self.len,
+            bits: try_clone_slice(&self.bits, "FM wavelet bits")?,
+            rank_prefix: try_clone_slice(&self.rank_prefix, "FM wavelet rank_prefix")?,
+            left: self.left,
+            right: self.right,
+        })
+    }
+}
+
 impl WaveletTree {
-    fn build(symbols: &[u8]) -> Self {
+    fn try_build(symbols: &[u8]) -> crate::Result<Self> {
         let mut nodes = Vec::new();
-        build_flat_node(&mut nodes, symbols, 0, 256);
-        Self { nodes }
+        try_build_flat_node(&mut nodes, symbols, 0, 256)?;
+        Ok(Self { nodes })
+    }
+
+    fn try_clone(&self) -> crate::Result<Self> {
+        let mut nodes = try_alloc_vec(self.nodes.len(), "FM wavelet nodes")?;
+        for node in &self.nodes {
+            nodes.push(node.try_clone()?);
+        }
+        Ok(Self { nodes })
+    }
+
+    #[cfg(test)]
+    fn build(symbols: &[u8]) -> Self {
+        Self::try_build(symbols).expect("wavelet tree allocation failed in test")
     }
 
     /// Count of symbol `c` in `[0, i)`.
@@ -463,14 +554,26 @@ fn validate_flat_wt_node(
     }
 }
 
-fn build_flat_node(nodes: &mut Vec<WtNode>, symbols: &[u8], lo: u16, hi: u16) -> u16 {
+fn try_build_flat_node(
+    nodes: &mut Vec<WtNode>,
+    symbols: &[u8],
+    lo: u16,
+    hi: u16,
+) -> crate::Result<u16> {
     if lo + 1 == hi || symbols.is_empty() {
-        return WT_LEAF; // single-symbol or empty range
+        return Ok(WT_LEAF); // single-symbol or empty range
     }
     let mid = (lo + hi) / 2;
-    let mut bits = vec![0u64; symbols.len().div_ceil(64)];
-    let mut left_syms = Vec::with_capacity(symbols.len() / 2);
-    let mut right_syms = Vec::with_capacity(symbols.len() / 2);
+    let mut left_count = 0usize;
+    for &s in symbols {
+        if u16::from(s) < mid {
+            left_count += 1;
+        }
+    }
+    let right_count = symbols.len() - left_count;
+    let mut bits = try_alloc_filled(0u64, symbols.len().div_ceil(64), "FM wavelet bits")?;
+    let mut left_syms = try_alloc_vec(left_count, "FM wavelet left split")?;
+    let mut right_syms = try_alloc_vec(right_count, "FM wavelet right split")?;
     for (i, &s) in symbols.iter().enumerate() {
         if u16::from(s) < mid {
             left_syms.push(s);
@@ -479,7 +582,17 @@ fn build_flat_node(nodes: &mut Vec<WtNode>, symbols: &[u8], lo: u16, hi: u16) ->
             bits[i / 64] |= 1u64 << (i % 64);
         }
     }
-    let rank_prefix = build_rank_prefix(&bits, symbols.len());
+    let rank_prefix = try_build_rank_prefix(&bits, symbols.len())?;
+    nodes
+        .try_reserve(1)
+        .map_err(|_| crate::MongrelError::ResourceLimitExceeded {
+            resource: "FM wavelet nodes",
+            requested: nodes
+                .len()
+                .saturating_add(1)
+                .saturating_mul(std::mem::size_of::<WtNode>()),
+            limit: FM_MAX_COMBINED_TEXT_LEN,
+        })?;
     let idx = nodes.len() as u16;
     nodes.push(WtNode {
         lo,
@@ -490,17 +603,17 @@ fn build_flat_node(nodes: &mut Vec<WtNode>, symbols: &[u8], lo: u16, hi: u16) ->
         left: WT_LEAF,
         right: WT_LEAF,
     });
-    let left = build_flat_node(nodes, &left_syms, lo, mid);
-    let right = build_flat_node(nodes, &right_syms, mid, hi);
+    let left = try_build_flat_node(nodes, &left_syms, lo, mid)?;
+    let right = try_build_flat_node(nodes, &right_syms, mid, hi)?;
     nodes[idx as usize].left = left;
     nodes[idx as usize].right = right;
-    idx
+    Ok(idx)
 }
 
 /// Prefix popcount at every `RANK_BLOCK_BITS` boundary, for O(1) `rank1`.
-fn build_rank_prefix(bits: &[u64], len: usize) -> Vec<u32> {
+fn try_build_rank_prefix(bits: &[u64], len: usize) -> crate::Result<Vec<u32>> {
     let n_blocks = len.div_ceil(RANK_BLOCK_BITS) + 1;
-    let mut prefix = Vec::with_capacity(n_blocks);
+    let mut prefix = try_alloc_vec(n_blocks, "FM wavelet rank_prefix")?;
     prefix.push(0);
     let mut acc = 0u32;
     let n_words = bits.len();
@@ -513,7 +626,11 @@ fn build_rank_prefix(bits: &[u64], len: usize) -> Vec<u32> {
         }
         prefix.push(acc);
     }
-    prefix
+    Ok(prefix)
+}
+
+fn build_rank_prefix(bits: &[u64], len: usize) -> Vec<u32> {
+    try_build_rank_prefix(bits, len).expect("rank_prefix allocation failed")
 }
 
 /// `rank1` in `O(1)`: block prefix + popcount of the ≤`RANK_BLOCK_WORDS` words
@@ -593,6 +710,22 @@ impl FmValidateError {
 }
 
 impl Built {
+    fn try_clone(&self) -> crate::Result<Self> {
+        Ok(Self {
+            doc_start: try_clone_slice(&self.doc_start, "FM built doc_start")?,
+            doc_rids: try_clone_slice(&self.doc_rids, "FM built doc_rids")?,
+            bwt: try_clone_slice(&self.bwt, "FM built bwt")?,
+            c: try_clone_slice(&self.c, "FM built C table")?,
+            wave: self.wave.try_clone()?,
+            sa_sample: try_clone_slice(&self.sa_sample, "FM built sa_sample")?,
+            n: self.n,
+            primary_row: self.primary_row,
+            term: self.term,
+            sep: self.sep,
+            sentinels_unique: self.sentinels_unique,
+        })
+    }
+
     fn validate(&self) -> bool {
         self.validate_inner(false).is_ok()
     }
@@ -1073,9 +1206,9 @@ impl PersistedFmSegment {
         Ok(arc)
     }
 
-    /// Decode for a checkpoint rewrite. Does not publish into `loaded`, so a
-    /// pinned reader of this same segment still pays the lazy validation.
-    fn decode_segment(&self) -> crate::Result<Arc<FmSegment>> {
+    /// Decode and verify a persisted segment into its snapshot without cloning
+    /// or publishing into `loaded` (used for checkpoint rewrites).
+    fn decode_verified_snapshot(&self) -> crate::Result<FmSegmentSnapshot> {
         let raw = self.section_file.read_section(&self.section_desc)?;
         let snap: FmSegmentSnapshot = crate::global_idx::decode_bounded(&raw).ok_or_else(|| {
             crate::MongrelError::InvalidArgument(
@@ -1088,11 +1221,46 @@ impl PersistedFmSegment {
                 "persisted FM segment payload metadata disagrees with manifest".into(),
             ));
         }
-        let seg = FmSegment::from_snapshot(snap).ok_or_else(|| {
-            crate::MongrelError::InvalidArgument(
-                "persisted FM segment failed structural/inverse-LF validation".into(),
-            )
-        })?;
+        match &snap {
+            FmSegmentSnapshot::Built(built) => {
+                if !built.sentinels_unique {
+                    return Err(crate::MongrelError::InvalidArgument(
+                        "persisted FM segment failed structural/inverse-LF validation".into(),
+                    ));
+                }
+                built
+                    .validate_inner(false)
+                    .map_err(FmValidateError::into_mongrel_error)?;
+            }
+            FmSegmentSnapshot::DocsOnly { docs } => {
+                if docs.is_empty()
+                    || docs.iter().any(|(_, rid)| rid.0 >= u64::MAX - 1)
+                    || has_two_unused_bytes(docs)
+                {
+                    return Err(crate::MongrelError::InvalidArgument(
+                        "persisted FM segment failed structural/inverse-LF validation".into(),
+                    ));
+                }
+            }
+        }
+        Ok(snap)
+    }
+
+    /// Decode for a checkpoint rewrite or lazy load. Does not publish into
+    /// `loaded`, so a pinned reader of this same segment still pays lazy validation.
+    fn decode_segment(&self) -> crate::Result<Arc<FmSegment>> {
+        let snap = self.decode_verified_snapshot()?;
+        let seg = match snap {
+            FmSegmentSnapshot::Built(built) => {
+                let approx_text_bytes = built.n.saturating_sub(1) as usize;
+                FmSegment {
+                    docs: None,
+                    approx_text_bytes,
+                    built: parking_lot::Mutex::new(Some(built)),
+                }
+            }
+            FmSegmentSnapshot::DocsOnly { docs } => FmSegment::from_docs(docs),
+        };
         Ok(Arc::new(seg))
     }
 
@@ -1320,7 +1488,7 @@ impl FrozenFmSegment {
     fn try_to_snapshot(&self) -> crate::Result<Option<FmSegmentSnapshot>> {
         match self {
             Self::Owned(seg) => seg.try_to_snapshot(),
-            Self::Persisted(p) => p.decode_segment()?.try_to_snapshot(),
+            Self::Persisted(p) => p.decode_verified_snapshot().map(Some),
         }
     }
 
@@ -1455,7 +1623,7 @@ impl FmSegment {
     /// segment was loaded query-ready from a checkpoint.
     pub(crate) fn try_docs(&self) -> crate::Result<Vec<(Vec<u8>, RowId)>> {
         if let Some(docs) = &self.docs {
-            return Ok(docs.clone());
+            return try_clone_docs(docs);
         }
         match self.built.lock().as_ref() {
             Some(built) => built.try_recover_docs(),
@@ -1489,17 +1657,20 @@ impl FmSegment {
         if let Some(docs) = &self.docs {
             checked_fm_combined_text_len(docs)?;
             if !has_two_unused_bytes(docs) {
-                return Ok(Some(FmSegmentSnapshot::DocsOnly { docs: docs.clone() }));
+                return Ok(Some(FmSegmentSnapshot::DocsOnly {
+                    docs: try_clone_docs(docs)?,
+                }));
             }
         }
         self.try_ensure_built()?;
-        let built = self.built.lock().clone();
-        let Some(built) = built else {
+        let built_guard = self.built.lock();
+        let Some(built) = built_guard.as_ref() else {
             return Ok(None);
         };
         if built.sentinels_unique {
-            Ok(Some(FmSegmentSnapshot::Built(built)))
+            Ok(Some(FmSegmentSnapshot::Built(built.try_clone()?)))
         } else {
+            drop(built_guard);
             Ok(Some(FmSegmentSnapshot::DocsOnly {
                 docs: self.try_docs()?,
             }))
@@ -1557,9 +1728,9 @@ impl FmSegment {
         let term = opt_term.unwrap_or(0) as u8;
         let sep = opt_sep.unwrap_or(1) as u8;
 
-        let mut text = Vec::with_capacity(total_bytes);
-        let mut doc_start = Vec::with_capacity(docs.len());
-        let mut doc_rids = Vec::with_capacity(docs.len());
+        let mut text = try_alloc_vec(total_bytes, "FM build text")?;
+        let mut doc_start = try_alloc_vec(docs.len(), "FM build doc_start")?;
+        let mut doc_rids = try_alloc_vec(docs.len(), "FM build doc_rids")?;
         for (t, rid) in docs {
             doc_start.push(text.len() as u32);
             doc_rids.push(*rid);
@@ -1570,10 +1741,10 @@ impl FmSegment {
         let n = text.len();
 
         // Linear-time O(N) SA-IS suffix array.
-        let sa = sais_bytes(&text);
+        let sa = try_sais_bytes(&text)?;
 
         // BWT: char preceding each suffix; terminator position → terminator.
-        let mut bwt = Vec::with_capacity(n);
+        let mut bwt = try_alloc_vec(n, "FM build bwt")?;
         let mut primary_row = 0u32;
         for (row, &suff_u32) in sa.iter().enumerate() {
             let suff = suff_u32 as usize;
@@ -1590,7 +1761,7 @@ impl FmSegment {
         for &b in &text {
             freq[b as usize] += 1;
         }
-        let mut c = vec![0u32; 256];
+        let mut c = try_alloc_filled(0u32, 256, "FM build C table")?;
         let mut acc = 0u32;
         for (slot, &count) in c.iter_mut().zip(freq.iter()) {
             *slot = acc;
@@ -1598,8 +1769,11 @@ impl FmSegment {
         }
 
         // Wavelet tree over BWT, and compact sampled SA at stride SA_SAMPLE_RATE.
-        let wave = WaveletTree::build(&bwt);
-        let sa_sample: Vec<u32> = (0..n).step_by(SA_SAMPLE_RATE).map(|i| sa[i]).collect();
+        let wave = WaveletTree::try_build(&bwt)?;
+        let mut sa_sample = try_alloc_vec(n.div_ceil(SA_SAMPLE_RATE), "FM build sa_sample")?;
+        for i in (0..n).step_by(SA_SAMPLE_RATE) {
+            sa_sample.push(sa[i]);
+        }
 
         Ok(Built {
             doc_start,
@@ -1787,14 +1961,14 @@ impl FmIndex {
                 .sum::<usize>()
     }
 
-    /// Fallible document dump propagating I/O, checksum, AEAD, or validation
-    /// errors on persisted segments cleanly.
+    /// Fallible document dump propagating I/O, checksum, AEAD, allocation, or
+    /// validation errors cleanly across frozen and active segments.
     pub fn try_docs(&self) -> crate::Result<Vec<(Vec<u8>, RowId)>> {
         let mut out = Vec::new();
         for segment in self.frozen.iter() {
-            out.extend(segment.try_docs()?);
+            try_extend_docs(&mut out, segment.try_docs()?)?;
         }
-        out.extend(self.active.docs());
+        try_extend_docs(&mut out, self.active.try_docs()?)?;
         Ok(out)
     }
 
@@ -1879,7 +2053,7 @@ impl FmIndex {
         let total = persisted_count + owned_nonempty + active_nonempty;
 
         if total <= crate::MAX_READ_GENERATION_LAYERS {
-            let mut segments = Vec::with_capacity(total);
+            let mut segments = try_alloc_vec(total, "FM snapshots")?;
             for layer in self.frozen.iter() {
                 if let Some(seg) = layer.try_to_snapshot()? {
                     segments.push(seg);
@@ -1892,7 +2066,7 @@ impl FmIndex {
         }
 
         if persisted_count < crate::MAX_READ_GENERATION_LAYERS {
-            let mut segments = Vec::with_capacity(persisted_count + 1);
+            let mut segments = try_alloc_vec(persisted_count + 1, "FM snapshots")?;
             let mut delta_docs = Vec::new();
             for layer in self.frozen.iter() {
                 match layer {
@@ -1902,12 +2076,12 @@ impl FmIndex {
                         }
                     }
                     FrozenFmSegment::Owned(seg) => {
-                        delta_docs.extend(seg.try_docs()?);
+                        try_extend_docs(&mut delta_docs, seg.try_docs()?)?;
                     }
                 }
             }
             if self.active.doc_count() > 0 {
-                delta_docs.extend(self.active.try_docs()?);
+                try_extend_docs(&mut delta_docs, self.active.try_docs()?)?;
             }
             if !delta_docs.is_empty() {
                 checked_fm_combined_text_len(&delta_docs)?;
@@ -1953,13 +2127,13 @@ impl FmIndex {
                     ));
                 }
             }
-            all_docs.extend(layer_docs);
+            try_extend_docs(&mut all_docs, layer_docs)?;
         }
         if self.active.doc_count() > 0 {
-            all_docs.extend(self.active.try_docs()?);
+            try_extend_docs(&mut all_docs, self.active.try_docs()?)?;
         }
         crate::catalog::inject_hook("fm.checkpoint_collapse.after_decode")?;
-        let mut segments = Vec::new();
+        let mut segments = try_alloc_vec(1, "FM snapshots")?;
         if !all_docs.is_empty() {
             checked_fm_combined_text_len(&all_docs)?;
             if let Some(seg) = FmSegment::from_docs(all_docs).try_to_snapshot()? {

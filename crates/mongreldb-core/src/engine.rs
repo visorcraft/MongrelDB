@@ -11486,6 +11486,9 @@ impl Table {
         authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::RetrieverHit>> {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         self.validate_retriever(retriever)?;
         self.retrieve_filtered(retriever, snapshot, None, None, authorization, context)
     }
@@ -11499,6 +11502,9 @@ impl Table {
         authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::RetrieverHit>> {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         self.require_select()?;
         self.validate_retriever_with_identity_gate(retriever, false)?;
         self.retrieve_filtered(retriever, snapshot, None, None, authorization, context)
@@ -11907,6 +11913,9 @@ impl Table {
         candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::RetrieverHit>> {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         if let crate::query::Retriever::Sparse { column_id, .. } = retriever {
             self.reject_raw_ann_if_model_bound(*column_id)?;
         }
@@ -13909,6 +13918,9 @@ impl Table {
         snapshot: Snapshot,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<std::collections::HashSet<RowId>> {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         let now = context.map_or_else(unix_nanos_now, |context| context.query_time_nanos());
         let mut read_ctx = SearchReadContext::new(self, snapshot, now);
         self.eligible_candidate_ids_with_ctx(candidates, column_id, context, &mut read_ctx)
@@ -13921,6 +13933,9 @@ impl Table {
         context: Option<&crate::query::AiExecutionContext>,
         read_ctx: &mut SearchReadContext<'_>,
     ) -> Result<std::collections::HashSet<RowId>> {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         let started = std::time::Instant::now();
         let mut eligible = std::collections::HashSet::with_capacity(candidates.len());
         for &row_id in candidates {
@@ -15104,6 +15119,9 @@ impl Table {
         candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Vec<crate::query::AnnRerankHit>> {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         use crate::query::{
             AnnCandidateDistance, AnnRerankHit, Retriever, RetrieverScore, VectorMetric,
             MAX_FINAL_LIMIT, MAX_RETRIEVER_K,
@@ -15357,6 +15375,9 @@ impl Table {
         Vec<crate::query::SetSimilarityHit>,
         crate::query::SetSimilarityTrace,
     )> {
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         use crate::query::{
             Retriever, RetrieverScore, SetSimilarityHit, MAX_FINAL_LIMIT, MAX_RETRIEVER_K,
             MAX_SET_MEMBERS,
@@ -15569,6 +15590,7 @@ impl Table {
         let Some(context) = context else {
             return self.values_for_rids_batch_at(row_ids, column_id, snapshot, now);
         };
+        let _exec_scope = crate::ExecutionControl::enter_opt(Some(context.control()));
         let mut values = Vec::with_capacity(row_ids.len());
         for chunk in row_ids.chunks(256) {
             context.checkpoint()?;
@@ -15597,7 +15619,9 @@ impl Table {
             let mutable = self.mutable_run.get_version_at(row_id, snapshot);
             let overlay = match (mem, mutable) {
                 (Some((_, a)), Some((_, b))) => Some(
-                    if Snapshot::version_is_newer(
+                    // Physical write order (`memtable` > `mutable_run`): exact
+                    // `(epoch, commit_ts)` ties MUST award victory to `mem`.
+                    if crate::epoch::version_supersedes(
                         a.committed_epoch,
                         a.commit_ts,
                         b.committed_epoch,
@@ -23870,25 +23894,55 @@ mod rebuild_indexes_determinism_tests {
             );
         }
         table.mutable_run.insert_many(mrun_rows);
-        // Place a Memtable tombstone for RowId(7) at the EXACT SAME Epoch(5).
+        // Place a Memtable tombstone for RowId(7) AND an equal-stamp live
+        // update for RowId(8) at the EXACT SAME Epoch(5).
         table.memtable.tombstone(RowId(7), Epoch(5));
+        table.memtable.upsert(
+            Row::new(RowId(8), Epoch(5))
+                .with_column(1, Value::Int64(8))
+                .with_column(2, Value::Int64(8888)),
+        );
 
         let snap = Snapshot::at(Epoch(5));
         let now = 0i64;
-        // 1. Point-probe branch (`1 * 24 < 41`): RowId(7) MUST be tombstoned!
-        let point = table
+        // 1. Point-probe branch (`2 * 24` vs `tier_size` — use single-rid probes
+        //    so `1 * 24 < 41` guarantees the point-probe branch):
+        let point_del = table
             .rows_for_rids_projected_at_time(&[7], snap, now, None, None)
             .unwrap();
         assert!(
-            point.is_empty(),
+            point_del.is_empty(),
             "exact-stamp Memtable tombstone must shadow MutableRun row on point-probe path"
         );
-        // 2. Streaming branch (`40 * 24 >= 41`): RowId(7) MUST also be tombstoned!
+        let point_upd = table
+            .rows_for_rids_projected_at_time(&[8], snap, now, None, None)
+            .unwrap();
+        assert_eq!(point_upd.len(), 1);
+        assert_eq!(
+            point_upd[0].columns.get(&2),
+            Some(&Value::Int64(8888)),
+            "exact-stamp Memtable live update must shadow MutableRun row on point-probe path"
+        );
+        // 2. Streaming branch (`40 * 24 >= 41`): RowId(7) tombstoned, RowId(8) updated!
         let all_rids: Vec<u64> = (1..=40).collect();
         let streamed = table
             .rows_for_rids_projected_at_time(&all_rids, snap, now, None, None)
             .unwrap();
         assert_eq!(streamed.len(), 39);
         assert!(streamed.iter().all(|r| r.row_id != RowId(7)));
+        let row8 = streamed
+            .iter()
+            .find(|r| r.row_id == RowId(8))
+            .expect("RowId(8) present in streamed results");
+        assert_eq!(row8.columns.get(&2), Some(&Value::Int64(8888)));
+        // 3. Single-column gather (`values_for_rids_at` and `values_for_rids_batch_at`,
+        //    Wave 2 v3 P0-01): exact-stamp Memtable tombstone & live update MUST
+        //    supersede MutableRun here too.
+        let vals_direct = table.values_for_rids_at(&[7, 8], 2, snap, now).unwrap();
+        assert_eq!(vals_direct, vec![(RowId(8), Value::Int64(8888))]);
+        let vals_batch = table
+            .values_for_rids_batch_at(&[7, 8], 2, snap, now)
+            .unwrap();
+        assert_eq!(vals_batch, vec![(RowId(8), Value::Int64(8888))]);
     }
 }

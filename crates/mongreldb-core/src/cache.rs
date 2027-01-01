@@ -653,7 +653,8 @@ impl DecodedPageCache {
                 return;
             }
         }
-        if let Some(old) = self.map.remove(&key) {
+        let old_entry = self.map.remove(&key);
+        if let Some(old) = &old_entry {
             self.used_bytes = self.used_bytes.saturating_sub(old.size);
             if old.protected {
                 self.protected_bytes = self.protected_bytes.saturating_sub(old.size);
@@ -678,6 +679,29 @@ impl DecodedPageCache {
             } else if !self.clock_step_protected_above_floor(protected_budget) {
                 break;
             }
+        }
+        // Wave 2 v3 P1-01: enforce strict shard capacity after protected-floor
+        // CLOCK stops. If the new entry still cannot fit without violating the
+        // protected reservation floor, refuse admission and restore any prior
+        // entry displaced at `key`.
+        if self.used_bytes.saturating_add(size) > self.capacity_bytes {
+            if let Some(old) = old_entry {
+                if self.used_bytes.saturating_add(old.size) <= self.capacity_bytes {
+                    let old_size = old.size;
+                    let old_protected = old.protected;
+                    self.map.insert(key, old);
+                    if old_protected {
+                        self.protected_ring.push(key);
+                        self.protected_bytes = self.protected_bytes.saturating_add(old_size);
+                    } else {
+                        self.ordinary_ring.push(key);
+                        self.ordinary_bytes = self.ordinary_bytes.saturating_add(old_size);
+                    }
+                    self.used_bytes = self.used_bytes.saturating_add(old_size);
+                }
+            }
+            self.sync_governor();
+            return;
         }
         self.map.insert(
             key,
@@ -946,7 +970,6 @@ impl<V: Clone> Drop for LeaderGuard<'_, V> {
 /// and threads never deadlock.
 pub struct SingleFlight<V: Clone> {
     shards: Vec<FlightShard<V>>,
-    #[cfg(test)]
     waiters_joined: std::sync::atomic::AtomicUsize,
 }
 
@@ -958,7 +981,6 @@ impl<V: Clone> SingleFlight<V> {
             .collect();
         Self {
             shards,
-            #[cfg(test)]
             waiters_joined: std::sync::atomic::AtomicUsize::new(0),
         }
     }
@@ -988,10 +1010,10 @@ impl<V: Clone> SingleFlight<V> {
                 None => crate::ExecutionControl::current_checkpoint().map_err(E::from),
             }
         };
+        check_control()?;
         if let Some(val) = try_cache_get() {
             return Ok((Some(val), false));
         }
-        check_control()?;
         let shard = &self.shards[self.idx(&key)];
         enum Role<V> {
             Leader(std::sync::Arc<FlightSlot<V>>),
@@ -1000,7 +1022,6 @@ impl<V: Clone> SingleFlight<V> {
         let role = {
             let mut map = shard.lock();
             if let Some(existing) = map.get(&key) {
-                #[cfg(test)]
                 self.waiters_joined.fetch_add(1, Ordering::AcqRel);
                 Role::Waiter(std::sync::Arc::clone(existing))
             } else {
@@ -1057,8 +1078,14 @@ impl<V: Clone> SingleFlight<V> {
                     state.clone()
                 };
                 match outcome {
-                    FlightState::Completed(val) => Ok((Some(val), true)),
-                    FlightState::Skipped => Ok((None, false)),
+                    FlightState::Completed(val) => {
+                        check_control()?;
+                        Ok((Some(val), true))
+                    }
+                    FlightState::Skipped => {
+                        check_control()?;
+                        Ok((None, false))
+                    }
                     FlightState::Failed => {
                         check_control()?;
                         if let Some(val) = peek_cache() {
@@ -1077,8 +1104,9 @@ impl<V: Clone> SingleFlight<V> {
         self.shards.iter().map(|s| s.lock().len()).sum()
     }
 
-    #[cfg(test)]
-    pub(crate) fn waiters_joined(&self) -> usize {
+    /// Total number of callers that have joined an existing in-flight slot as
+    /// waiters (used by deterministic concurrency diagnostics/tests).
+    pub fn waiters_joined(&self) -> usize {
         self.waiters_joined.load(Ordering::Acquire)
     }
 }
@@ -1743,6 +1771,51 @@ mod tests {
             "protected reservation floor must stay intact: {}",
             sole_cache.protected_used_bytes()
         );
+        assert!(sole_cache.used_bytes() <= cap);
+
+        // Wave 2 v3 P1-01: CLOCK second-chance on hot protected entry A (1600 B)
+        // + cold protected entry B (1200 B) with cap = 4096, floor = 1024.
+        // Evicting B leaves A (1600 B), so an ordinary 2800 B entry (1600+2800
+        // = 4400 > 4096) MUST NOT overrun `capacity_bytes`, and replacing an
+        // existing ordinary entry with an un-admittable 2800 B entry MUST
+        // preserve the old entry rather than silently dropping it!
+        let mut cap_cache = DecodedPageCache::new(cap);
+        let prot_a = [0xE1u8; 32];
+        let prot_b = [0xE2u8; 32];
+        let ord_keep = [0xE3u8; 32];
+        cap_cache.insert_with_priority(prot_a, make_col(1600), true);
+        cap_cache.insert_with_priority(prot_b, make_col(1200), true);
+        cap_cache.insert_with_priority(ord_keep, make_col(400), false);
+        assert!(
+            cap_cache.try_get(&prot_a).is_some(),
+            "mark prot_a hot for CLOCK"
+        );
+        cap_cache.insert_with_priority([0xE4u8; 32], make_col(2800), false);
+        assert!(
+            cap_cache.used_bytes() <= cap,
+            "cache used_bytes {} must NEVER exceed capacity {}",
+            cap_cache.used_bytes(),
+            cap
+        );
+        assert!(
+            cap_cache.protected_used_bytes() >= cap_cache.protected_budget_bytes(),
+            "protected floor {} must remain >= {}",
+            cap_cache.protected_used_bytes(),
+            cap_cache.protected_budget_bytes()
+        );
+        // Repeat replacement on an existing key `ord_keep` (500 B -> 2800 B):
+        // old entry MUST be restored when replacement cannot fit within cap.
+        let mut repl_cache = DecodedPageCache::new(cap);
+        repl_cache.insert_with_priority(prot_a, make_col(1600), true);
+        repl_cache.insert_with_priority(prot_b, make_col(1200), true);
+        repl_cache.insert_with_priority(ord_keep, make_col(500), false);
+        assert!(repl_cache.try_get(&prot_a).is_some());
+        repl_cache.insert_with_priority(ord_keep, make_col(2800), false);
+        assert!(repl_cache.used_bytes() <= cap);
+        assert!(
+            repl_cache.try_get(&ord_keep).is_some(),
+            "displaced existing key must be restored when replacement does not fit"
+        );
 
         // Governor reclamation evicts ordinary first, then protected when forced down to 0.
         let ord_before = cache.ordinary_bytes;
@@ -1774,9 +1847,39 @@ mod tests {
     fn single_flight_coalesces_deterministically_and_honors_cancel_error_and_panic() {
         use std::sync::atomic::AtomicUsize;
         use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        struct SignalOnDrop(Arc<(Mutex<bool>, Condvar)>);
+        impl SignalOnDrop {
+            fn new(flag: Arc<(Mutex<bool>, Condvar)>) -> Self {
+                Self(flag)
+            }
+            fn signal(&self) {
+                let (l, cv) = &*self.0;
+                *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                cv.notify_all();
+            }
+        }
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                self.signal();
+            }
+        }
+
+        let wait_flag = |flag: &Arc<(Mutex<bool>, Condvar)>, label: &str| {
+            let (l, cv) = &**flag;
+            let guard = l.lock().unwrap_or_else(|e| e.into_inner());
+            let (guard, timeout) = cv
+                .wait_timeout_while(guard, Duration::from_secs(10), |done| !*done)
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                *guard && !timeout.timed_out(),
+                "timed out after 10s waiting for {label}"
+            );
+        };
 
         let wait_until_waiters = |sf: &SingleFlight<Arc<Vec<u8>>>, target: usize| {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
             while sf.waiters_joined() < target {
                 assert!(
                     std::time::Instant::now() < deadline,
@@ -1787,12 +1890,13 @@ mod tests {
             }
         };
 
-        // 1. Deterministic 24-thread coalesce: leader holds on a condvar until
-        //    all 23 waiters are confirmed registered -> compute runs ONCE.
+        // 1. Deterministic 24-thread coalesce: leader holds on a bounded condvar
+        //    until all 23 waiters are confirmed registered -> compute runs ONCE.
         let sf = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
         let compute_calls = Arc::new(AtomicUsize::new(0));
         let coalesced_count = Arc::new(AtomicUsize::new(0));
         let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let release_guard = SignalOnDrop::new(Arc::clone(&release));
         let key = [0x42u8; 32];
         let handles: Vec<_> = (0..24)
             .map(|_| {
@@ -1810,10 +1914,11 @@ mod tests {
                             || {
                                 compute_calls.fetch_add(1, Ordering::SeqCst);
                                 let (lock, cvar) = &*release;
-                                let mut go = lock.lock().unwrap();
-                                while !*go {
-                                    go = cvar.wait(go).unwrap();
-                                }
+                                let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                let (guard, timeout) = cvar
+                                    .wait_timeout_while(guard, Duration::from_secs(10), |go| !*go)
+                                    .unwrap_or_else(|e| e.into_inner());
+                                assert!(*guard && !timeout.timed_out(), "leader release timed out");
                                 Ok(Some(Arc::new(vec![7u8; 64])))
                             },
                         )
@@ -1826,11 +1931,7 @@ mod tests {
             })
             .collect();
         wait_until_waiters(&sf, 23);
-        {
-            let (lock, cvar) = &*release;
-            *lock.lock().unwrap() = true;
-            cvar.notify_all();
-        }
+        drop(release_guard);
         for h in handles {
             assert_eq!(h.join().unwrap().as_slice(), &[7u8; 64]);
         }
@@ -1844,39 +1945,47 @@ mod tests {
         let cancel_key = [0x43u8; 32];
         let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
         let leader_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let leader_release_guard = SignalOnDrop::new(Arc::clone(&leader_release));
+        let leader_in_compute = Arc::new(AtomicBool::new(false));
         let leader_handle = {
             let sf = Arc::clone(&sf_cancel);
             let entered = Arc::clone(&leader_entered);
             let rel = Arc::clone(&leader_release);
+            let in_compute = Arc::clone(&leader_in_compute);
             std::thread::spawn(move || {
+                // Signals `entered` even if leader fails/panics before compute.
+                let _exit_signal = SignalOnDrop::new(Arc::clone(&entered));
                 sf.get_or_try_init::<crate::MongrelError>(
                     cancel_key,
                     None,
                     || None,
                     || None,
                     || {
+                        in_compute.store(true, Ordering::SeqCst);
                         {
                             let (l, cv) = &*entered;
-                            *l.lock().unwrap() = true;
+                            *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
                             cv.notify_all();
                         }
                         let (l, cv) = &*rel;
-                        let mut go = l.lock().unwrap();
-                        while !*go {
-                            go = cv.wait(go).unwrap();
-                        }
+                        let guard = l.lock().unwrap_or_else(|e| e.into_inner());
+                        let (guard, timeout) = cv
+                            .wait_timeout_while(guard, Duration::from_secs(10), |go| !*go)
+                            .unwrap_or_else(|e| e.into_inner());
+                        assert!(
+                            *guard && !timeout.timed_out(),
+                            "cancel leader release timeout"
+                        );
                         Ok(Some(Arc::new(vec![5u8; 32])))
                     },
                 )
             })
         };
-        {
-            let (l, cv) = &*leader_entered;
-            let mut started = l.lock().unwrap();
-            while !*started {
-                started = cv.wait(started).unwrap();
-            }
-        }
+        wait_flag(&leader_entered, "sf_cancel leader entry");
+        assert!(
+            leader_in_compute.load(Ordering::SeqCst),
+            "leader exited before entering single-flight compute"
+        );
         let explicit_ctrl = crate::ExecutionControl::new(None);
         let explicit_waiter = {
             let sf = Arc::clone(&sf_cancel);
@@ -1906,20 +2015,6 @@ mod tests {
                 )
             })
         };
-        let deadline_ctrl =
-            crate::ExecutionControl::with_timeout(std::time::Duration::from_millis(20));
-        let deadline_waiter = {
-            let sf = Arc::clone(&sf_cancel);
-            std::thread::spawn(move || {
-                sf.get_or_try_init::<crate::MongrelError>(
-                    cancel_key,
-                    Some(&deadline_ctrl),
-                    || None,
-                    || None,
-                    || unreachable!("waiter should not become leader"),
-                )
-            })
-        };
         let healthy_waiter = {
             let sf = Arc::clone(&sf_cancel);
             std::thread::spawn(move || {
@@ -1929,6 +2024,24 @@ mod tests {
                     || None,
                     || None,
                     || unreachable!("healthy waiter should coalesce"),
+                )
+            })
+        };
+        // Wave 2 v3 P2-02: register the 3 non-deadline waiters deterministically
+        // first, then create `deadline_ctrl` INSIDE the deadline worker thread
+        // so thread-scheduling latency can never expire the timer pre-entry.
+        wait_until_waiters(&sf_cancel, 3);
+        let deadline_waiter = {
+            let sf = Arc::clone(&sf_cancel);
+            std::thread::spawn(move || {
+                let deadline_ctrl =
+                    crate::ExecutionControl::with_timeout(Duration::from_millis(80));
+                sf.get_or_try_init::<crate::MongrelError>(
+                    cancel_key,
+                    Some(&deadline_ctrl),
+                    || None,
+                    || None,
+                    || unreachable!("waiter should not become leader"),
                 )
             })
         };
@@ -1948,11 +2061,7 @@ mod tests {
             Err(crate::MongrelError::DeadlineExceeded)
         ));
         // Leader and healthy waiter STILL succeed cleanly!
-        {
-            let (l, cv) = &*leader_release;
-            *l.lock().unwrap() = true;
-            cv.notify_all();
-        }
+        drop(leader_release_guard);
         assert_eq!(
             leader_handle.join().unwrap().unwrap().0.unwrap().as_slice(),
             &[5u8; 32]
@@ -1965,6 +2074,7 @@ mod tests {
         // 3. Deterministic leader error: 7 waiters register before leader fails.
         let sf_err = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
         let err_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let err_release_guard = SignalOnDrop::new(Arc::clone(&err_release));
         let err_key = [0x99u8; 32];
         let err_handles: Vec<_> = (0..8)
             .map(|_| {
@@ -1978,10 +2088,11 @@ mod tests {
                         || None,
                         || {
                             let (l, cv) = &*rel;
-                            let mut go = l.lock().unwrap();
-                            while !*go {
-                                go = cv.wait(go).unwrap();
-                            }
+                            let guard = l.lock().unwrap_or_else(|e| e.into_inner());
+                            let (guard, timeout) = cv
+                                .wait_timeout_while(guard, Duration::from_secs(10), |go| !*go)
+                                .unwrap_or_else(|e| e.into_inner());
+                            assert!(*guard && !timeout.timed_out(), "err leader release timeout");
                             Err(crate::MongrelError::InvalidArgument("corrupt page".into()))
                         },
                     )
@@ -1989,11 +2100,7 @@ mod tests {
             })
             .collect();
         wait_until_waiters(&sf_err, 7);
-        {
-            let (l, cv) = &*err_release;
-            *l.lock().unwrap() = true;
-            cv.notify_all();
-        }
+        drop(err_release_guard);
         for h in err_handles {
             assert!(matches!(
                 h.join().unwrap(),
@@ -2008,11 +2115,15 @@ mod tests {
         let panic_key = [0x77u8; 32];
         let panic_entered = Arc::new((Mutex::new(false), Condvar::new()));
         let panic_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let panic_release_guard = SignalOnDrop::new(Arc::clone(&panic_release));
+        let panic_in_compute = Arc::new(AtomicBool::new(false));
         let leader = {
             let sf = Arc::clone(&sf_panic);
             let entered = Arc::clone(&panic_entered);
             let rel = Arc::clone(&panic_release);
+            let in_compute = Arc::clone(&panic_in_compute);
             std::thread::spawn(move || {
+                let _exit_signal = SignalOnDrop::new(Arc::clone(&entered));
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     let _ = sf.get_or_try_init::<crate::MongrelError>(
                         panic_key,
@@ -2020,29 +2131,32 @@ mod tests {
                         || None,
                         || None,
                         || {
+                            in_compute.store(true, Ordering::SeqCst);
                             {
                                 let (l, cv) = &*entered;
-                                *l.lock().unwrap() = true;
+                                *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
                                 cv.notify_all();
                             }
                             let (l, cv) = &*rel;
-                            let mut go = l.lock().unwrap();
-                            while !*go {
-                                go = cv.wait(go).unwrap();
-                            }
+                            let guard = l.lock().unwrap_or_else(|e| e.into_inner());
+                            let (guard, timeout) = cv
+                                .wait_timeout_while(guard, Duration::from_secs(10), |go| !*go)
+                                .unwrap_or_else(|e| e.into_inner());
+                            assert!(
+                                *guard && !timeout.timed_out(),
+                                "panic leader release timeout"
+                            );
                             panic!("simulated leader panic");
                         },
                     );
                 }))
             })
         };
-        {
-            let (l, cv) = &*panic_entered;
-            let mut started = l.lock().unwrap();
-            while !*started {
-                started = cv.wait(started).unwrap();
-            }
-        }
+        wait_flag(&panic_entered, "sf_panic leader entry");
+        assert!(
+            panic_in_compute.load(Ordering::SeqCst),
+            "panic leader exited before entering compute"
+        );
         let waiter = {
             let sf = Arc::clone(&sf_panic);
             std::thread::spawn(move || {
@@ -2056,11 +2170,7 @@ mod tests {
             })
         };
         wait_until_waiters(&sf_panic, 1);
-        {
-            let (l, cv) = &*panic_release;
-            *l.lock().unwrap() = true;
-            cv.notify_all();
-        }
+        drop(panic_release_guard);
         let waiter_res = waiter.join().unwrap().expect("waiter recovers after panic");
         assert_eq!(waiter_res.0.unwrap().as_slice(), &[9u8; 16]);
         assert!(leader.join().unwrap().is_err(), "leader panic observed");
@@ -2070,6 +2180,7 @@ mod tests {
         let sf_skip = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
         let skip_key = [0x55u8; 32];
         let skip_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let skip_release_guard = SignalOnDrop::new(Arc::clone(&skip_release));
         let skip_handles: Vec<_> = (0..4)
             .map(|_| {
                 let sf = Arc::clone(&sf_skip);
@@ -2082,10 +2193,14 @@ mod tests {
                         || None,
                         || {
                             let (l, cv) = &*rel;
-                            let mut go = l.lock().unwrap();
-                            while !*go {
-                                go = cv.wait(go).unwrap();
-                            }
+                            let guard = l.lock().unwrap_or_else(|e| e.into_inner());
+                            let (guard, timeout) = cv
+                                .wait_timeout_while(guard, Duration::from_secs(10), |go| !*go)
+                                .unwrap_or_else(|e| e.into_inner());
+                            assert!(
+                                *guard && !timeout.timed_out(),
+                                "skip leader release timeout"
+                            );
                             Ok(None)
                         },
                     )
@@ -2093,14 +2208,101 @@ mod tests {
             })
             .collect();
         wait_until_waiters(&sf_skip, 3);
-        {
-            let (l, cv) = &*skip_release;
-            *l.lock().unwrap() = true;
-            cv.notify_all();
-        }
+        drop(skip_release_guard);
         for h in skip_handles {
             assert!(matches!(h.join().unwrap(), Ok((None, false))));
         }
         assert_eq!(sf_skip.inflight_len(), 0);
+
+        // 6. Wave 2 v3 P1-04: cancelled ExecutionControl MUST return
+        //    `Err(Cancelled)` even on an immediate warm cache hit OR when
+        //    cancelled concurrently with `Completed` / `Skipped` wake.
+        let sf_cancelled = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
+        let pre_ctrl = crate::ExecutionControl::new(None);
+        pre_ctrl.cancel(crate::CancellationReason::ClientRequest);
+        let warm_hit_explicit = sf_cancelled.get_or_try_init::<crate::MongrelError>(
+            [0x61u8; 32],
+            Some(&pre_ctrl),
+            || Some(Arc::new(vec![1u8; 8])),
+            || None,
+            || unreachable!("pre-cancelled hit must not compute"),
+        );
+        assert!(matches!(
+            warm_hit_explicit,
+            Err(crate::MongrelError::Cancelled)
+        ));
+        {
+            let _scope = crate::ExecutionControl::enter_opt(Some(&pre_ctrl));
+            let warm_hit_tls = sf_cancelled.get_or_try_init::<crate::MongrelError>(
+                [0x62u8; 32],
+                None,
+                || Some(Arc::new(vec![2u8; 8])),
+                || None,
+                || unreachable!("pre-cancelled TLS hit must not compute"),
+            );
+            assert!(matches!(warm_hit_tls, Err(crate::MongrelError::Cancelled)));
+        }
+        // Cancel waiter right before leader finishes with `Completed` and `Skipped`.
+        for (tag, return_some) in [(0x63u8, true), (0x64u8, false)] {
+            let sf_race = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
+            let race_key = [tag; 32];
+            let entered = Arc::new((Mutex::new(false), Condvar::new()));
+            let rel = Arc::new((Mutex::new(false), Condvar::new()));
+            let rel_guard = SignalOnDrop::new(Arc::clone(&rel));
+            let leader = {
+                let sf = Arc::clone(&sf_race);
+                let entered = Arc::clone(&entered);
+                let rel = Arc::clone(&rel);
+                std::thread::spawn(move || {
+                    let _exit = SignalOnDrop::new(Arc::clone(&entered));
+                    sf.get_or_try_init::<crate::MongrelError>(
+                        race_key,
+                        None,
+                        || None,
+                        || None,
+                        || {
+                            {
+                                let (l, cv) = &*entered;
+                                *l.lock().unwrap_or_else(|e| e.into_inner()) = true;
+                                cv.notify_all();
+                            }
+                            let (l, cv) = &*rel;
+                            let guard = l.lock().unwrap_or_else(|e| e.into_inner());
+                            let (guard, timeout) = cv
+                                .wait_timeout_while(guard, Duration::from_secs(10), |go| !*go)
+                                .unwrap_or_else(|e| e.into_inner());
+                            assert!(*guard && !timeout.timed_out());
+                            Ok(return_some.then(|| Arc::new(vec![tag; 8])))
+                        },
+                    )
+                })
+            };
+            wait_flag(&entered, "p1-04 race leader");
+            let w_ctrl = crate::ExecutionControl::new(None);
+            let waiter = {
+                let sf = Arc::clone(&sf_race);
+                let ctrl = w_ctrl.clone();
+                std::thread::spawn(move || {
+                    sf.get_or_try_init::<crate::MongrelError>(
+                        race_key,
+                        Some(&ctrl),
+                        || None,
+                        || None,
+                        || unreachable!("waiter should not compute"),
+                    )
+                })
+            };
+            wait_until_waiters(&sf_race, 1);
+            // Cancel and immediately complete the leader so even if the waiter
+            // wakes on `Completed`/`Skipped` instead of the 5ms poll, it MUST
+            // observe `Err(Cancelled)` rather than returning `Ok`.
+            w_ctrl.cancel(crate::CancellationReason::ClientRequest);
+            drop(rel_guard);
+            assert!(matches!(
+                waiter.join().unwrap(),
+                Err(crate::MongrelError::Cancelled)
+            ));
+            let _ = leader.join().unwrap().unwrap();
+        }
     }
 }
