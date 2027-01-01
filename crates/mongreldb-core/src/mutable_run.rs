@@ -403,6 +403,14 @@ impl<'a> MutableRunVisibleVersionCursor<'a> {
         &mut self,
         control: &crate::ExecutionControl,
     ) -> crate::Result<Option<(RowId, Epoch, &'a Row)>> {
+        self.next_controlled_with_context(control, None)
+    }
+
+    pub(crate) fn next_controlled_with_context(
+        &mut self,
+        control: &crate::ExecutionControl,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> crate::Result<Option<(RowId, Epoch, &'a Row)>> {
         if let Some(current) = self.current.take() {
             return Ok(Some(current));
         }
@@ -418,6 +426,9 @@ impl<'a> MutableRunVisibleVersionCursor<'a> {
             total_examined += 1;
             if total_examined.is_multiple_of(256) {
                 control.checkpoint()?;
+            }
+            if let Some(ctx) = context {
+                ctx.consume(1)?;
             }
             if let Some(((next_rid, _), next_row)) = self.sources[index].next() {
                 self.heap.push(PmaHead {
@@ -440,6 +451,9 @@ impl<'a> MutableRunVisibleVersionCursor<'a> {
                 total_examined += 1;
                 if total_examined.is_multiple_of(256) {
                     control.checkpoint()?;
+                }
+                if let Some(ctx) = context {
+                    ctx.consume(1)?;
                 }
                 if let Some(((next_rid, _), next_row)) = self.sources[head.index].next() {
                     self.heap.push(PmaHead {

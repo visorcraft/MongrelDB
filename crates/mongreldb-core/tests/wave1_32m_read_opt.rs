@@ -5452,6 +5452,87 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
             Some("eligible_candidates_exhausted"),
             "empty historical snapshot with newer storage rows must report eligible_candidates_exhausted"
         );
+
+        // Historical snapshot with ONLY NULL-embedding live rows + cap == 0
+        // MUST report `eligible_candidates_exhausted` (NOT `candidate_cap`),
+        // because no eligible ANN vector exists at that snapshot!
+        let ndir = tempdir().unwrap();
+        let mut ntbl = Table::create(
+            ndir.path(),
+            dense_hybrid_schema(2, false, AnnQuantization::Dense, None),
+            1,
+        )
+        .unwrap();
+        for i in 1..=5i64 {
+            ntbl.put(vec![
+                (1, Value::Int64(i)),
+                (2, Value::Int64(1)),
+                (3, Value::Null),
+                (4, Value::Null), // NULL embedding!
+                (5, Value::Null),
+                (6, Value::Bytes(b"null_vec".to_vec())),
+                (7, Value::Bytes(b"u".to_vec())),
+            ])
+            .unwrap();
+        }
+        ntbl.commit().unwrap();
+        let null_hist_snap = ntbl.snapshot();
+        // Add 200 newer rows AFTER `null_hist_snap` and flush to `.sr` so
+        // `null_hist_snap` is historical and has many invisible versions!
+        for i in 6..=205i64 {
+            ntbl.put(vec![
+                (1, Value::Int64(i)),
+                (2, Value::Int64(1)),
+                (3, Value::Null),
+                (4, Value::Embedding(vec![1.0, 0.0])),
+                (5, Value::Null),
+                (6, Value::Bytes(b"newer".to_vec())),
+                (7, Value::Bytes(b"u".to_vec())),
+            ])
+            .unwrap();
+        }
+        ntbl.commit().unwrap();
+        ntbl.force_flush().unwrap();
+
+        let (null_hits, null_trace) = QueryTrace::capture(|| {
+            ntbl.search_at_with_candidate_authorization_and_context(
+                &unfiltered_req,
+                null_hist_snap,
+                None,
+                Some(&cap0),
+            )
+            .unwrap()
+        });
+        assert!(null_hits.is_empty());
+        assert!(
+            !null_trace.candidate_cap_hit,
+            "NULL-vector-only historical snapshot must NOT report candidate_cap_hit"
+        );
+        assert!(
+            !null_trace.ann_candidate_cap_hit,
+            "NULL-vector-only historical snapshot must NOT report ann_candidate_cap_hit"
+        );
+        assert_eq!(
+            null_trace.underfill_reason,
+            Some("eligible_candidates_exhausted"),
+            "NULL-vector-only historical snapshot must report eligible_candidates_exhausted, got {:?}",
+            null_trace.underfill_reason
+        );
+
+        // Tight work budget (`max_work_units = 5`) with `cap == 0` over 200
+        // invisible versions in `.sr` MUST fail with `WorkBudgetExceeded`
+        // instead of scanning unbounded invisible versions!
+        let tight_cap0 = AiExecutionContext::with_limits(std::time::Duration::from_secs(30), 5, 0);
+        let budget_res = ntbl.search_at_with_candidate_authorization_and_context(
+            &unfiltered_req,
+            null_hist_snap,
+            None,
+            Some(&tight_cap0),
+        );
+        assert!(
+            matches!(budget_res, Err(MongrelError::WorkBudgetExceeded)),
+            "cap == 0 streaming visibility probe must honor AiExecutionContext work budget, got {budget_res:?}"
+        );
     }
 
     // Empty table (both non-clustered ordinary AND clustered `needs_visible`)

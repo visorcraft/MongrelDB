@@ -650,22 +650,26 @@ impl<'a> StreamingVisibleRowIds<'a> {
         table: &'a Table,
         snapshot: Snapshot,
         control: &crate::ExecutionControl,
+        context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<Self> {
         let mut runs = Vec::with_capacity(table.run_refs.len());
         for rr in &table.run_refs {
             control.checkpoint()?;
+            if let Some(ctx) = context {
+                ctx.consume(1)?;
+            }
             let reader = table.open_reader(rr.run_id)?;
             let mut cursor = RunVisibleVersionCursor::new(reader, snapshot)?;
-            let head = cursor.next_visible_version(control)?;
+            let head = cursor.next_visible_version_with_context(control, context)?;
             runs.push((cursor, head));
         }
         let mut mutable_iter = table.mutable_run.newest_visible_iter(&snapshot);
         let mutable_head = mutable_iter
-            .next_controlled(control)?
+            .next_controlled_with_context(control, context)?
             .map(|(_, _, row)| row);
         let mut memtable_iter = table.memtable.newest_visible_iter(&snapshot);
         let memtable_head = memtable_iter
-            .next_controlled(control)?
+            .next_controlled_with_context(control, context)?
             .map(|(_, _, row)| row);
         Ok(Self {
             runs,
@@ -719,7 +723,7 @@ impl<'a> StreamingVisibleRowIds<'a> {
                 if let Some(v) = *head {
                     if v.row_id == rid {
                         consider(&mut best, v.committed_epoch, v.commit_ts, v.deleted);
-                        *head = cursor.next_visible_version(control)?;
+                        *head = cursor.next_visible_version_with_context(control, context)?;
                     }
                 }
             }
@@ -728,7 +732,7 @@ impl<'a> StreamingVisibleRowIds<'a> {
                     consider(&mut best, r.committed_epoch, r.commit_ts, r.deleted);
                     self.mutable_head = self
                         .mutable_iter
-                        .next_controlled(control)?
+                        .next_controlled_with_context(control, context)?
                         .map(|(_, _, row)| row);
                 }
             }
@@ -737,7 +741,7 @@ impl<'a> StreamingVisibleRowIds<'a> {
                     consider(&mut best, r.committed_epoch, r.commit_ts, r.deleted);
                     self.memtable_head = self
                         .memtable_iter
-                        .next_controlled(control)?
+                        .next_controlled_with_context(control, context)?
                         .map(|(_, _, row)| row);
                 }
             }
@@ -746,11 +750,11 @@ impl<'a> StreamingVisibleRowIds<'a> {
                     out.push(rid);
                 } else {
                     skipped_tombstones += 1;
+                    if let Some(ctx) = context {
+                        ctx.consume(1)?;
+                    }
                     if skipped_tombstones.is_multiple_of(256) {
                         control.checkpoint()?;
-                        if let Some(ctx) = context {
-                            ctx.consume(1)?;
-                        }
                     }
                 }
             }
@@ -12655,46 +12659,6 @@ impl Table {
                         let cap_base = index.len().max(est);
                         let cap = ann_candidate_cap(cap_base, context);
                         crate::trace::QueryTrace::record(|trace| trace.candidate_cap = cap);
-                        if cap == 0 {
-                            if *k > 0 {
-                                let has_storage_rows =
-                                    self.run_refs.iter().any(|r| r.row_count > 0)
-                                        || !self.memtable.is_empty()
-                                        || !self.mutable_run.is_empty();
-                                let has_visible_row = if is_historical {
-                                    if snapshot.epoch.0 == 0 || !has_storage_rows {
-                                        false
-                                    } else {
-                                        let default_control = crate::ExecutionControl::new(None);
-                                        let control =
-                                            context.map_or(&default_control, |ctx| ctx.control());
-                                        let mut stream =
-                                            StreamingVisibleRowIds::new(self, snapshot, control)?;
-                                        let mut probe = Vec::with_capacity(1);
-                                        stream.next_batch(&mut probe, 1, control, context)?
-                                    }
-                                } else if self.live_count > 0 {
-                                    true
-                                } else if self.has_pending_mutations() && has_storage_rows {
-                                    let default_control = crate::ExecutionControl::new(None);
-                                    let control =
-                                        context.map_or(&default_control, |ctx| ctx.control());
-                                    let mut stream =
-                                        StreamingVisibleRowIds::new(self, snapshot, control)?;
-                                    let mut probe = Vec::with_capacity(1);
-                                    stream.next_batch(&mut probe, 1, control, context)?
-                                } else {
-                                    false
-                                };
-                                if has_visible_row {
-                                    crate::trace::QueryTrace::record(|trace| {
-                                        trace.candidate_cap_hit = true;
-                                        trace.ann_candidate_cap_hit = true;
-                                    });
-                                }
-                            }
-                            break 'ann Vec::new();
-                        }
                         if *k == 0 {
                             break 'ann Vec::new();
                         }
@@ -12702,6 +12666,26 @@ impl Table {
                             context.checkpoint()?;
                             context.consume(est.min(cap.saturating_add(1)))?;
                         }
+                        if cap == 0 {
+                            let has_storage_rows = self.run_refs.iter().any(|r| r.row_count > 0)
+                                || !self.memtable.is_empty()
+                                || !self.mutable_run.is_empty();
+                            let provably_empty = !has_storage_rows
+                                || (is_historical && snapshot.epoch.0 == 0)
+                                || (!is_historical
+                                    && self.live_count == 0
+                                    && !self.has_pending_mutations());
+                            if provably_empty {
+                                break 'ann Vec::new();
+                            }
+                        }
+                        // When `cap == 0 && *k > 0` on a non-empty table, flow
+                        // into the same budgeted `StreamingVisibleRowIds` +
+                        // `process_chunk` pipeline (batch size 1) so TTL, RLS,
+                        // partial-predicate, non-NULL embedding eligibility,
+                        // and `AiExecutionContext` work budgets are enforced
+                        // uniformly; `cap_limited` flips on the first truly
+                        // eligible vector and stops immediately with 0 hits.
                         (cap, (*k).min(cap), None)
                     } else {
                         if needs_visible {
@@ -12748,16 +12732,7 @@ impl Table {
                         let cap = ann_candidate_cap(cap_base, context);
                         crate::trace::QueryTrace::record(|trace| trace.candidate_cap = cap);
                         let effective_k = (*k).min(candidates.len());
-                        if cap == 0 {
-                            if effective_k > 0 && cap_base > 0 {
-                                crate::trace::QueryTrace::record(|trace| {
-                                    trace.candidate_cap_hit = true;
-                                    trace.ann_candidate_cap_hit = true;
-                                });
-                            }
-                            break 'ann Vec::new();
-                        }
-                        if effective_k == 0 {
+                        if effective_k == 0 || cap_base == 0 {
                             break 'ann Vec::new();
                         }
                         (cap, effective_k.min(cap), Some(candidates))
@@ -12921,12 +12896,16 @@ impl Table {
                                 indexed_chunk.truncate(remaining_cap);
                             }
                             scored_seen = scored_seen.saturating_add(indexed_chunk.len());
-                            index.score_subset_with_context(
-                                query,
-                                &indexed_chunk,
-                                indexed_chunk.len(),
-                                context,
-                            )?
+                            if indexed_chunk.is_empty() {
+                                Vec::new()
+                            } else {
+                                index.score_subset_with_context(
+                                    query,
+                                    &indexed_chunk,
+                                    indexed_chunk.len(),
+                                    context,
+                                )?
+                            }
                         };
 
                         top_scored.extend(chunk_scored);
@@ -12950,8 +12929,9 @@ impl Table {
                         Ok(cap_limited)
                     };
 
+                    let batch_size = if cap == 0 { 1 } else { HIST_ANN_BATCH };
                     if let Some(candidates) = filtered_candidates {
-                        for chunk in candidates.chunks(HIST_ANN_BATCH) {
+                        for chunk in candidates.chunks(batch_size) {
                             if process_chunk(chunk, read_ctx)? {
                                 break;
                             }
@@ -12959,9 +12939,10 @@ impl Table {
                     } else {
                         let default_control = crate::ExecutionControl::new(None);
                         let control = context.map_or(&default_control, |ctx| ctx.control());
-                        let mut stream = StreamingVisibleRowIds::new(self, snapshot, control)?;
-                        let mut batch = Vec::with_capacity(HIST_ANN_BATCH);
-                        while stream.next_batch(&mut batch, HIST_ANN_BATCH, control, context)? {
+                        let mut stream =
+                            StreamingVisibleRowIds::new(self, snapshot, control, context)?;
+                        let mut batch = Vec::with_capacity(batch_size);
+                        while stream.next_batch(&mut batch, batch_size, control, context)? {
                             if process_chunk(&batch, read_ctx)? {
                                 break;
                             }

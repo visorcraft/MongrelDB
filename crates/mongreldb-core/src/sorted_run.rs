@@ -2460,7 +2460,11 @@ impl RunVisibleVersionCursor {
         Ok(false)
     }
 
-    fn next_raw(&mut self, control: &crate::ExecutionControl) -> Result<Option<RunVisibleVersion>> {
+    fn next_raw(
+        &mut self,
+        control: &crate::ExecutionControl,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Option<RunVisibleVersion>> {
         if self.within_page >= self.row_ids.len() {
             if !self.row_ids.is_empty() {
                 self.page_seq += 1;
@@ -2469,12 +2473,18 @@ impl RunVisibleVersionCursor {
                 self.deleted.clear();
                 self.commit_ts.clear();
             }
+            if let Some(ctx) = context {
+                ctx.consume(1)?;
+            }
             if !self.load_system_page(control)? {
                 return Ok(None);
             }
         }
         if self.within_page.is_multiple_of(256) {
             control.checkpoint()?;
+        }
+        if let Some(ctx) = context {
+            ctx.consume(1)?;
         }
         let position = self.within_page;
         self.within_page += 1;
@@ -2493,10 +2503,18 @@ impl RunVisibleVersionCursor {
         &mut self,
         control: &crate::ExecutionControl,
     ) -> Result<Option<RunVisibleVersion>> {
+        self.next_visible_version_with_context(control, None)
+    }
+
+    pub(crate) fn next_visible_version_with_context(
+        &mut self,
+        control: &crate::ExecutionControl,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Option<RunVisibleVersion>> {
         loop {
             let first = match self.lookahead.take() {
                 Some(version) => version,
-                None => match self.next_raw(control)? {
+                None => match self.next_raw(control, context)? {
                     Some(version) => version,
                     None => return Ok(None),
                 },
@@ -2510,7 +2528,7 @@ impl RunVisibleVersionCursor {
                 .snapshot
                 .observes_row(first.committed_epoch, first.commit_ts)
                 .then_some(first);
-            while let Some(candidate) = self.next_raw(control)? {
+            while let Some(candidate) = self.next_raw(control, context)? {
                 if candidate.row_id != row_id {
                     self.lookahead = Some(candidate);
                     break;

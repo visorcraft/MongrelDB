@@ -250,7 +250,15 @@ impl<'a> MemtableVisibleVersionCursor<'a> {
         &mut self,
         control: &crate::ExecutionControl,
     ) -> crate::Result<Option<(RowId, Epoch, Cow<'a, Row>)>> {
-        self.advance_impl(Some(control))
+        self.advance_impl(Some(control), None)
+    }
+
+    pub(crate) fn next_controlled_with_context(
+        &mut self,
+        control: &crate::ExecutionControl,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> crate::Result<Option<(RowId, Epoch, Cow<'a, Row>)>> {
+        self.advance_impl(Some(control), context)
     }
 
     /// Aggregate Bε-tree cursor statistics across every segment source
@@ -293,8 +301,15 @@ impl<'a> MemtableVisibleVersionCursor<'a> {
         });
     }
 
-    fn prime(&mut self, control: Option<&crate::ExecutionControl>) -> crate::Result<()> {
+    fn prime(
+        &mut self,
+        control: Option<&crate::ExecutionControl>,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> crate::Result<()> {
         for index in 0..self.segments.len() {
+            if let Some(ctx) = context {
+                ctx.consume(1)?;
+            }
             if let Some(row) = self.segment_next(index, control)? {
                 self.push_head(index, row);
             }
@@ -305,12 +320,13 @@ impl<'a> MemtableVisibleVersionCursor<'a> {
     fn advance_impl(
         &mut self,
         control: Option<&crate::ExecutionControl>,
+        context: Option<&crate::query::AiExecutionContext>,
     ) -> crate::Result<Option<(RowId, Epoch, Cow<'a, Row>)>> {
         if self.finished {
             return Ok(None);
         }
         if !self.primed {
-            self.prime(control)?;
+            self.prime(control, context)?;
             self.primed = true;
         }
         self.last_examined = 0;
@@ -326,6 +342,9 @@ impl<'a> MemtableVisibleVersionCursor<'a> {
                 return Ok(None);
             };
             self.last_examined += 1;
+            if let Some(ctx) = context {
+                ctx.consume(1)?;
+            }
             // Advance the source the popped head came from.
             if let Some(next) = self.segment_next(index as usize, control)? {
                 self.push_head(index as usize, next);
@@ -347,6 +366,9 @@ impl<'a> MemtableVisibleVersionCursor<'a> {
                 }
                 let head = self.heap.pop().unwrap();
                 self.last_examined += 1;
+                if let Some(ctx) = context {
+                    ctx.consume(1)?;
+                }
                 if let Some(next) = self.segment_next(head.index as usize, control)? {
                     self.push_head(head.index as usize, next);
                 }
@@ -383,7 +405,7 @@ impl<'a> Iterator for MemtableVisibleVersionCursor<'a> {
     type Item = (RowId, Epoch, Cow<'a, Row>);
 
     fn next(&mut self) -> Option<Self::Item> {
-        match self.advance_impl(None) {
+        match self.advance_impl(None, None) {
             Ok(item) => item,
             Err(_) => unreachable!("the no-cancellation path cannot fail"),
         }
