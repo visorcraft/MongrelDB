@@ -1159,11 +1159,11 @@ fn overlay_encrypted_stats(
 }
 
 /// Stable content-address of an immutable run page (the cache key): SHA-256 of
-/// `(table_id, run_id, column_id, page_seq)`. Runs are immutable, so this
-/// identity is also the page's content address — a rewritten page lives in a
-/// different run (different id) and so gets a different key without any
-/// invalidation sweep. `table_id` namespaces the shared cache across tables in
-/// a `Database` so two tables' identically-numbered runs never collide.
+/// `(table_id, run_id, column_id, page_seq)`. Used for standalone unit tests;
+/// live [`RunReader`] cache/single-flight keys call
+/// [`page_cache_key_with_identity`] to bind the verified immutable run
+/// identity as well (Wave 2 P0-02).
+#[cfg(test)]
 pub(crate) fn page_cache_key(
     table_id: u64,
     run_id: u128,
@@ -1173,6 +1173,31 @@ pub(crate) fn page_cache_key(
     let mut h = Sha256::new();
     h.update(table_id.to_be_bytes());
     h.update(run_id.to_be_bytes());
+    h.update(column_id.to_be_bytes());
+    h.update((page_seq as u64).to_be_bytes());
+    let out = h.finalize();
+    let mut k = [0u8; 32];
+    k.copy_from_slice(&out);
+    k
+}
+
+/// Content-addressed page cache & single-flight key bound to the verified
+/// immutable run file identity (`content_hash`, flags, encryption nonce
+/// prefix, footer/descriptor offsets, and on-disk file metadata). Replacing a
+/// `.sr` file with a different checksum-valid file under the same `(table_id,
+/// run_id)` yields a disjoint key space so caches and in-flight single-flight
+/// slots can never serve stale plaintext from a previous run identity.
+pub(crate) fn page_cache_key_with_identity(
+    table_id: u64,
+    run_id: u128,
+    run_cache_identity: &[u8; 32],
+    column_id: u16,
+    page_seq: usize,
+) -> [u8; 32] {
+    let mut h = Sha256::new();
+    h.update(table_id.to_be_bytes());
+    h.update(run_id.to_be_bytes());
+    h.update(run_cache_identity);
     h.update(column_id.to_be_bytes());
     h.update((page_seq as u64).to_be_bytes());
     let out = h.finalize();
@@ -2332,17 +2357,25 @@ pub struct RunReader {
     cipher: Option<Arc<dyn Cipher>>,
     /// Per-run nonce prefix (overlaid per page with column_id + page_seq).
     nonce_prefix: [u8; 12],
+    /// Verified immutable file/crypto identity digest mixed into every raw,
+    /// decoded, embedding, and single-flight cache key (Wave 2 P0-02).
+    run_cache_identity: [u8; 32],
     col_cache: HashMap<u16, Vec<Value>>,
     /// Memory-only, shared across readers of immutable run pages.
     pub(crate) embedding_pages: Option<Arc<crate::cache::Sharded<crate::cache::PageCache>>>,
+    /// Shared single-flight coalescer for cold compressed embedding pages.
+    pub(crate) embedding_inflight: Option<Arc<crate::cache::SingleFlight<bytes::Bytes>>>,
     /// Shared, MVCC content-addressed page cache (Phase 9.2). Caches raw page
     /// bytes (ciphertext when encrypted) so all readers share decoded/decrypted
     /// pages. `None` only in standalone tests.
     page_cache: Option<Arc<crate::cache::Sharded<crate::cache::PageCache>>>,
     /// Shared decoded-page cache (Phase 15.4): the post-decompress/decrypt typed
-    /// page, so a repeat scan skips decode. Keyed by `(run_id, column_id,
-    /// page_seq)` identity; `None` in standalone tests.
+    /// page, so a repeat scan skips decode. Keyed by verified run identity +
+    /// `(table_id, run_id, column_id, page_seq)`; `None` in standalone tests.
     decoded_cache: Option<Arc<crate::cache::Sharded<crate::cache::DecodedPageCache>>>,
+    /// Shared single-flight coalescer for cold decoded native pages.
+    pub(crate) decoded_inflight:
+        Option<Arc<crate::cache::SingleFlight<Arc<columnar::NativeColumn>>>>,
     /// Uniform-epoch overlay (see [`RUN_FLAG_UNIFORM_EPOCH`]). When `Some`, every
     /// row's commit epoch is taken to be this value instead of the placeholder
     /// stored in the `_epoch` column. Set by [`Self::set_uniform_epoch`].
@@ -2650,10 +2683,13 @@ impl RunReader {
             table_id: self.table_id,
             cipher: self.cipher.as_ref().map(Arc::clone),
             nonce_prefix: self.nonce_prefix,
+            run_cache_identity: self.run_cache_identity,
             col_cache: HashMap::new(),
             embedding_pages: self.embedding_pages.as_ref().map(Arc::clone),
+            embedding_inflight: self.embedding_inflight.as_ref().map(Arc::clone),
             page_cache: self.page_cache.as_ref().map(Arc::clone),
             decoded_cache: self.decoded_cache.as_ref().map(Arc::clone),
+            decoded_inflight: self.decoded_inflight.as_ref().map(Arc::clone),
             epoch_override: self.epoch_override,
         }
     }
@@ -2793,10 +2829,37 @@ impl RunReader {
         // (Per-column `MADV_WILLNEED` read-ahead is issued from
         // `column_native_shared` — see Phase 15.2 — so a global advice policy is
         // not set here; that would degrade concurrent point lookups.)
+        let run_cache_identity = {
+            let mut h = Sha256::new();
+            h.update(header.content_hash);
+            h.update([header.flags]);
+            h.update(header.footer_offset.to_be_bytes());
+            h.update(header.encryption_descriptor_offset.to_be_bytes());
+            h.update(nonce_prefix);
+            if let Ok(vid) = VerifiedRunIdentity::from_file(&header, &file) {
+                h.update(vid.len.to_be_bytes());
+                h.update(vid.modified_secs.to_be_bytes());
+                h.update(vid.modified_nanos.to_be_bytes());
+                #[cfg(unix)]
+                {
+                    h.update(vid.dev.to_be_bytes());
+                    h.update(vid.ino.to_be_bytes());
+                    h.update(vid.ctime_secs.to_be_bytes());
+                    h.update(vid.ctime_nanos.to_be_bytes());
+                }
+            }
+            let out = h.finalize();
+            let mut id = [0u8; 32];
+            id.copy_from_slice(&out);
+            id
+        };
         let mmap = unsafe { memmap2::MmapOptions::new().map(&file) }
             .ok()
             .map(Arc::new);
         let _ = path;
+        let decoded_inflight = decoded_cache
+            .as_ref()
+            .map(|_| Arc::new(crate::cache::SingleFlight::new(crate::cache::CACHE_SHARDS)));
         Ok(Self {
             file: Arc::new(parking_lot::Mutex::new(file)),
             mmap,
@@ -2806,12 +2869,28 @@ impl RunReader {
             table_id,
             cipher: cipher.map(Arc::<dyn Cipher>::from),
             nonce_prefix,
+            run_cache_identity,
             col_cache: HashMap::new(),
             embedding_pages: None,
+            embedding_inflight: None,
             epoch_override: None,
             page_cache,
             decoded_cache,
+            decoded_inflight,
         })
+    }
+
+    /// Cache and single-flight key bound to this reader's verified immutable
+    /// run identity (Wave 2 P0-02).
+    #[inline]
+    pub(crate) fn page_cache_key_for_run(&self, column_id: u16, page_seq: usize) -> [u8; 32] {
+        page_cache_key_with_identity(
+            self.table_id,
+            self.header.run_id,
+            &self.run_cache_identity,
+            column_id,
+            page_seq,
+        )
     }
 
     pub fn header(&self) -> &RunHeader {
@@ -3517,7 +3596,7 @@ impl RunReader {
         // Shared cache: serve raw on-disk (ciphertext when encrypted) bytes if
         // present. Unencrypted hits return the shared `Bytes` handle directly
         // without copying.
-        let key = page_cache_key(self.table_id, self.header.run_id, column_id, page_seq);
+        let key = self.page_cache_key_for_run(column_id, page_seq);
         if let Some(cache) = &self.page_cache {
             if let Some(bytes) = cache.lock(&key).get(
                 &key,
@@ -3634,7 +3713,7 @@ impl RunReader {
         let encrypted = ch.flags & ColumnPageHeader::PAGE_ENCRYPTED != 0;
         // Non-blocking probe of the shared cache: never block the rayon pool on
         // a contended lock. On a hit, avoid the mmap slice + copy entirely.
-        let key = page_cache_key(self.table_id, self.header.run_id, column_id, page_seq);
+        let key = self.page_cache_key_for_run(column_id, page_seq);
         if let Some(cache) = &self.page_cache {
             if let Some(guard) = cache.try_lock(&key) {
                 if let Some(bytes) = guard.try_get(
@@ -4285,13 +4364,18 @@ impl RunReader {
                     }
                 }
             }
-            let key = page_cache_key(self.table_id, self.header.run_id, column_id, page_seq);
-            let raw_opt = if let Some(cache) = self.embedding_pages.clone() {
-                let (val, coalesced) = cache.single_flight().get_or_try_init::<MongrelError>(
+            let key = self.page_cache_key_for_run(column_id, page_seq);
+            let raw_opt = if let (Some(cache), Some(inflight)) = (
+                self.embedding_pages.clone(),
+                self.embedding_inflight.clone(),
+            ) {
+                let (val, coalesced) = inflight.get_or_try_init::<MongrelError>(
                     key,
+                    None,
                     || cache.lock(&key).get(&key, Snapshot::unbounded()),
                     || cache.lock(&key).peek(&key, Snapshot::unbounded()),
                     || {
+                        crate::catalog::inject_hook("page.singleflight.leader_entered")?;
                         let page = self.read_page(column_id, page_seq)?;
                         let Some(raw) =
                             columnar::decompress_plain_embedding_page(dim, &page, page_rows)?
@@ -4314,6 +4398,22 @@ impl RunReader {
                     });
                 }
                 val
+            } else if let Some(cache) = self.embedding_pages.clone() {
+                if let Some(hit) = cache.lock(&key).get(&key, Snapshot::unbounded()) {
+                    Some(hit)
+                } else {
+                    let page = self.read_page(column_id, page_seq)?;
+                    let raw = columnar::decompress_plain_embedding_page(dim, &page, page_rows)?
+                        .map(bytes::Bytes::from);
+                    if let Some(ref b) = raw {
+                        cache.lock(&key).insert(crate::page::CachedPage {
+                            content_hash: key,
+                            committed_epoch: Epoch(0),
+                            bytes: b.clone(),
+                        });
+                    }
+                    raw
+                }
             } else {
                 let page = self.read_page(column_id, page_seq)?;
                 columnar::decompress_plain_embedding_page(dim, &page, page_rows)?
@@ -4730,7 +4830,8 @@ impl RunReader {
         nrows: usize,
         run_id: u128,
     ) -> Result<(columnar::NativeColumn, Option<[u8; 32]>)> {
-        let key = page_cache_key(self.table_id, run_id, column_id, seq);
+        let key = self.page_cache_key_for_run(column_id, seq);
+        let _ = run_id;
         if let Some(cache) = &self.decoded_cache {
             if let Some(g) = cache.try_lock(&key) {
                 if let Some(hit) = g.try_get(&key) {
@@ -4760,14 +4861,18 @@ impl RunReader {
         seq: usize,
         nrows: usize,
     ) -> Result<std::sync::Arc<columnar::NativeColumn>> {
-        let key = page_cache_key(self.table_id, self.header.run_id, column_id, seq);
-        if let Some(cache) = self.decoded_cache.clone() {
+        let key = self.page_cache_key_for_run(column_id, seq);
+        if let (Some(cache), Some(inflight)) =
+            (self.decoded_cache.clone(), self.decoded_inflight.clone())
+        {
             let protected = is_system_column_id(column_id);
-            let (col_opt, coalesced) = cache.single_flight().get_or_try_init::<MongrelError>(
+            let (col_opt, coalesced) = inflight.get_or_try_init::<MongrelError>(
                 key,
+                None,
                 || cache.lock(&key).try_get(&key),
                 || cache.lock(&key).peek(&key),
                 || {
+                    crate::catalog::inject_hook("page.singleflight.leader_entered")?;
                     let raw = self.read_page(column_id, seq)?;
                     let col =
                         std::sync::Arc::new(columnar::decode_page_native(ty.clone(), &raw, nrows)?);
@@ -4786,6 +4891,16 @@ impl RunReader {
             if let Some(col) = col_opt {
                 return Ok(col);
             }
+        } else if let Some(cache) = self.decoded_cache.clone() {
+            if let Some(hit) = cache.lock(&key).try_get(&key) {
+                return Ok(hit);
+            }
+            let raw = self.read_page(column_id, seq)?;
+            let col = std::sync::Arc::new(columnar::decode_page_native(ty, &raw, nrows)?);
+            cache
+                .lock(&key)
+                .insert_with_priority(key, col.clone(), is_system_column_id(column_id));
+            return Ok(col);
         }
         let raw = self.read_page(column_id, seq)?;
         Ok(std::sync::Arc::new(columnar::decode_page_native(
@@ -7117,7 +7232,7 @@ mod tests {
         let dec1 = enc_reader.read_page(2, 0).unwrap();
         assert!(matches!(dec1, PageBytes::Owned(_)));
         // Cached entry must be ciphertext (different from decrypted plaintext!).
-        let key = page_cache_key(1, 102, 2, 0);
+        let key = enc_reader.page_cache_key_for_run(2, 0);
         let cached_raw = big_cache
             .lock(&key)
             .get(&key, Snapshot::unbounded())
@@ -7144,5 +7259,117 @@ mod tests {
             enc_reader.read_page(2, 0).is_err(),
             "tampered encrypted page must fail closed"
         );
+    }
+
+    #[test]
+    fn replaced_run_file_under_same_run_id_uses_disjoint_cache_keys() {
+        // Wave 2 P0-02: replacing an immutable `.sr` file with a different
+        // checksum-valid run carrying the EXACT same `(table_id, run_id)` must
+        // derive a disjoint cache/single-flight key so shared decoded/embedding/
+        // raw caches never serve stale data from the replaced file identity.
+        let dir = tempdir().unwrap();
+        let kek = Arc::new(crate::encryption::Kek::from_raw_key(&[0x5A; 32], &[0x44; 16]).unwrap());
+        let shared_raw = Arc::new(crate::cache::Sharded::new(1, || {
+            crate::cache::PageCache::new(1 << 20)
+        }));
+        let shared_decoded = Arc::new(crate::cache::Sharded::new(1, || {
+            crate::cache::DecodedPageCache::new(1 << 20)
+        }));
+        let shared_decoded_sf =
+            Arc::new(crate::cache::SingleFlight::new(crate::cache::CACHE_SHARDS));
+
+        for encrypted in [false, true] {
+            let mut schema = Schema {
+                schema_id: 1,
+                columns: vec![
+                    ColumnDef {
+                        id: 1,
+                        name: "id".into(),
+                        ty: TypeId::Int64,
+                        flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                        default_value: None,
+                        embedding_source: None,
+                    },
+                    ColumnDef {
+                        id: 2,
+                        name: "body".into(),
+                        ty: TypeId::Bytes,
+                        flags: if encrypted {
+                            ColumnFlags::empty().with(ColumnFlags::ENCRYPTED)
+                        } else {
+                            ColumnFlags::empty()
+                        },
+                        default_value: None,
+                        embedding_source: None,
+                    },
+                ],
+                ..Schema::default()
+            };
+            if encrypted {
+                schema.columns[0].flags = schema.columns[0].flags.with(ColumnFlags::ENCRYPTED);
+            }
+            let path = dir.path().join(format!("same_id_{encrypted}.sr"));
+            let row_v1 = vec![Row::new(RowId(1), Epoch(1))
+                .with_column(1, Value::Int64(1))
+                .with_column(2, Value::Bytes(b"first-run-secret-v1".to_vec()))];
+            let row_v2 = vec![Row::new(RowId(1), Epoch(1))
+                .with_column(1, Value::Int64(1))
+                .with_column(2, Value::Bytes(b"second-run-fresh-v2".to_vec()))];
+
+            let kek_opt = encrypted.then(|| Arc::clone(&kek));
+            let write_run = |rows: &[Row]| {
+                let mut w = RunWriter::new(&schema, 777, Epoch(1), 0).with_plain();
+                if let Some(ref k) = kek_opt {
+                    w = w.with_encryption(k.as_ref(), Vec::new());
+                }
+                w.write(&path, rows).unwrap();
+            };
+            write_run(&row_v1);
+            let mut r1 = RunReader::open_with_cache(
+                &path,
+                schema.clone(),
+                kek_opt.clone(),
+                Some(Arc::clone(&shared_raw)),
+                Some(Arc::clone(&shared_decoded)),
+                42,
+                None,
+                Some(777),
+            )
+            .unwrap();
+            r1.decoded_inflight = Some(Arc::clone(&shared_decoded_sf));
+            let k1 = r1.page_cache_key_for_run(2, 0);
+            let got1 = r1.get_version(RowId(1), Epoch(1)).unwrap().unwrap().1;
+            assert_eq!(
+                got1.columns.get(&2),
+                Some(&Value::Bytes(b"first-run-secret-v1".to_vec()))
+            );
+
+            // Replace the file in place with a different valid run using the
+            // exact same `(table_id = 42, run_id = 777)`.
+            std::fs::remove_file(&path).unwrap();
+            write_run(&row_v2);
+            let mut r2 = RunReader::open_with_cache(
+                &path,
+                schema,
+                kek_opt,
+                Some(Arc::clone(&shared_raw)),
+                Some(Arc::clone(&shared_decoded)),
+                42,
+                None,
+                Some(777),
+            )
+            .unwrap();
+            r2.decoded_inflight = Some(Arc::clone(&shared_decoded_sf));
+            let k2 = r2.page_cache_key_for_run(2, 0);
+            assert_ne!(
+                k1, k2,
+                "encrypted={encrypted}: replaced run under same run_id must produce disjoint cache key"
+            );
+            let got2 = r2.get_version(RowId(1), Epoch(1)).unwrap().unwrap().1;
+            assert_eq!(
+                got2.columns.get(&2),
+                Some(&Value::Bytes(b"second-run-fresh-v2".to_vec()))
+            );
+        }
     }
 }

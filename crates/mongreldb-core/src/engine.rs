@@ -2013,7 +2013,9 @@ pub struct Table {
     /// Shared decoded-page cache (Phase 15.4): the post-decompress/decrypt typed
     /// page, so repeat scans skip decode. Keyed by `(run_id, column_id, page)`.
     decoded_cache: Arc<crate::cache::Sharded<crate::cache::DecodedPageCache>>,
+    decoded_inflight: Arc<crate::cache::SingleFlight<Arc<crate::columnar::NativeColumn>>>,
     embedding_pages: Arc<crate::cache::Sharded<crate::cache::PageCache>>,
+    embedding_inflight: Arc<crate::cache::SingleFlight<bytes::Bytes>>,
     /// `run_id`s whose on-disk footer checksum has already been verified by a
     /// `RunReader` construction in this process. `.sr` runs are immutable once
     /// written, so re-hashing an already-verified run's full body on every
@@ -3665,7 +3667,9 @@ pub(crate) struct SharedCtx {
     pub epoch: Arc<EpochAuthority>,
     pub page_cache: Arc<crate::cache::Sharded<crate::cache::PageCache>>,
     pub decoded_cache: Arc<crate::cache::Sharded<crate::cache::DecodedPageCache>>,
+    pub decoded_inflight: Arc<crate::cache::SingleFlight<Arc<crate::columnar::NativeColumn>>>,
     pub embedding_pages: Arc<crate::cache::Sharded<crate::cache::PageCache>>,
+    pub embedding_inflight: Arc<crate::cache::SingleFlight<bytes::Bytes>>,
     pub snapshots: Arc<crate::retention::SnapshotRegistry>,
     pub kek: Option<Arc<Kek>>,
     /// Serializes the commit critical section across all tables sharing this
@@ -3760,15 +3764,21 @@ impl SharedCtx {
         let embedding_pages = Arc::new(crate::cache::Sharded::new(1, || {
             crate::cache::PageCache::new(EMBEDDING_CACHE_CAPACITY)
         }));
+        let embedding_inflight =
+            Arc::new(crate::cache::SingleFlight::new(crate::cache::CACHE_SHARDS));
         let decoded_cache = Arc::new(crate::cache::Sharded::new(1, || {
             crate::cache::DecodedPageCache::new(DECODED_CACHE_CAPACITY)
         }));
+        let decoded_inflight =
+            Arc::new(crate::cache::SingleFlight::new(crate::cache::CACHE_SHARDS));
         Self {
             root_guard: None,
             epoch: Arc::new(EpochAuthority::new(0)),
             page_cache,
             decoded_cache,
+            decoded_inflight,
             embedding_pages,
+            embedding_inflight,
             snapshots: Arc::new(crate::retention::SnapshotRegistry::new()),
             kek,
             commit_lock: Arc::new(parking_lot::Mutex::new(())),
@@ -4242,7 +4252,9 @@ impl Table {
             flushed_epoch: 0,
             page_cache: ctx.page_cache,
             decoded_cache: ctx.decoded_cache,
+            decoded_inflight: ctx.decoded_inflight,
             embedding_pages: ctx.embedding_pages,
+            embedding_inflight: ctx.embedding_inflight,
             verified_runs: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             run_readers: Arc::new(parking_lot::Mutex::new(HashMap::new())),
             run_max_commit_ts: Arc::new(parking_lot::Mutex::new(HashMap::new())),
@@ -4634,7 +4646,9 @@ impl Table {
             flushed_epoch: manifest.flushed_epoch,
             page_cache: ctx.page_cache,
             decoded_cache: ctx.decoded_cache,
+            decoded_inflight: ctx.decoded_inflight,
             embedding_pages: ctx.embedding_pages,
+            embedding_inflight: ctx.embedding_inflight,
             verified_runs: Arc::new(parking_lot::Mutex::new(
                 preverified_runs
                     .iter()
@@ -14194,6 +14208,9 @@ impl Table {
             ComponentScore, Condition, Fusion, SearchHit, MAX_HARD_CONDITIONS,
             MAX_PROJECTION_COLUMNS, MAX_RETRIEVERS, MAX_RETRIEVER_WEIGHT,
         };
+        let _exec_scope = crate::ExecutionControl::enter_opt(
+            context.map(crate::query::AiExecutionContext::control),
+        );
         let total_started = std::time::Instant::now();
         let rank_offset = after.map_or(0, |after| after.returned_count);
         if request.limit == 0 {
@@ -15705,6 +15722,7 @@ impl Table {
         if rids.is_empty() {
             return Ok(Vec::new());
         }
+        let _exec_scope = crate::ExecutionControl::enter_opt(control);
         use std::collections::HashMap;
         // Include TTL column internally during run hydration if TTL is active
         // and the caller's projection omitted it, then drop it after expiry check.
@@ -15759,7 +15777,7 @@ impl Table {
                     .map(crate::be_tree::OverlayRowRef::Borrowed);
                 let newest = match (mem, mrun) {
                     (Some(mr), Some(rr)) => Some(
-                        if Snapshot::version_is_newer(
+                        if crate::epoch::version_supersedes(
                             mr.committed_epoch(),
                             mr.commit_ts(),
                             rr.committed_epoch(),
@@ -20421,6 +20439,13 @@ impl Table {
             .map_or(0, crate::index::FmIndex::persisted_layer_count)
     }
 
+    #[doc(hidden)]
+    pub fn fm_persisted_loaded_count(&self, column_id: u16) -> usize {
+        self.fm
+            .get(&column_id)
+            .map_or(0, crate::index::FmIndex::persisted_loaded_count)
+    }
+
     pub(crate) fn set_catalog_name(&mut self, name: String) {
         self.name = name;
     }
@@ -21199,6 +21224,8 @@ impl Table {
             )?,
         };
         reader.embedding_pages = Some(self.embedding_pages.clone());
+        reader.embedding_inflight = Some(self.embedding_inflight.clone());
+        reader.decoded_inflight = Some(self.decoded_inflight.clone());
         // Overlay the real commit epoch for uniform-epoch (large-txn spill) runs:
         // their stored `_epoch` is a placeholder; the manifest RunRef carries the
         // assigned epoch. A no-op for ordinary runs.
@@ -23799,5 +23826,69 @@ mod rebuild_indexes_determinism_tests {
         assert!(!rows_new
             .iter()
             .any(|r| matches!(r.columns.get(&1), Some(Value::Int64(60 | 70)))));
+    }
+
+    #[test]
+    fn exact_stamp_cross_tier_tombstone_supersedes_live_mutable_run_in_point_and_stream_paths() {
+        // Wave 2 P0-01: when a live MutableRun version and a Memtable tombstone
+        // share the EXACT same `(epoch, commit_ts)`, BOTH the point-probe path
+        // (`rids.len() * 24 < tier_size`) and the streaming overlay path MUST
+        // let the newer Memtable tombstone supersede the MutableRun row.
+        let dir = tempdir().unwrap();
+        let schema = Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "v".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            ..Schema::default()
+        };
+        let mut table = Table::create(dir.path(), schema, 1).unwrap();
+        // Seed 40 live rows in MutableRun so `tier_size >= 40 > 1 * 24`,
+        // forcing a single-rid lookup down the point-probe branch while a
+        // 40-rid lookup takes the streaming branch.
+        let mut mrun_rows = Vec::new();
+        for id in 1..=40u64 {
+            mrun_rows.push(
+                Row::new(RowId(id), Epoch(5))
+                    .with_column(1, Value::Int64(id as i64))
+                    .with_column(2, Value::Int64((id * 10) as i64)),
+            );
+        }
+        table.mutable_run.insert_many(mrun_rows);
+        // Place a Memtable tombstone for RowId(7) at the EXACT SAME Epoch(5).
+        table.memtable.tombstone(RowId(7), Epoch(5));
+
+        let snap = Snapshot::at(Epoch(5));
+        let now = 0i64;
+        // 1. Point-probe branch (`1 * 24 < 41`): RowId(7) MUST be tombstoned!
+        let point = table
+            .rows_for_rids_projected_at_time(&[7], snap, now, None, None)
+            .unwrap();
+        assert!(
+            point.is_empty(),
+            "exact-stamp Memtable tombstone must shadow MutableRun row on point-probe path"
+        );
+        // 2. Streaming branch (`40 * 24 >= 41`): RowId(7) MUST also be tombstoned!
+        let all_rids: Vec<u64> = (1..=40).collect();
+        let streamed = table
+            .rows_for_rids_projected_at_time(&all_rids, snap, now, None, None)
+            .unwrap();
+        assert_eq!(streamed.len(), 39);
+        assert!(streamed.iter().all(|r| r.row_id != RowId(7)));
     }
 }

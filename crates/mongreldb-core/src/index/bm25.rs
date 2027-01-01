@@ -968,4 +968,37 @@ mod tests {
             .unwrap();
         assert!(hist.is_empty());
     }
+
+    #[test]
+    fn sustained_oversized_bm25_seals_stay_bounded_under_hard_cap() {
+        let mut index = Bm25Index::new();
+        let stamp = |n| VersionStamp {
+            epoch: Epoch(n),
+            commit_ts: None,
+        };
+        let huge_base = crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES * 2;
+        for i in 0..huge_base as u64 {
+            index.insert_version(RowId(i + 1), stamp(1), Some(b"base"));
+        }
+        index.seal();
+        let base_ptr = index.frozen_layer_ptr(0).expect("huge base present");
+
+        let chunk = (crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES / 2) + 64;
+        let mut next_id = huge_base as u64 + 1;
+        for step in 0..40u64 {
+            for j in 0..chunk {
+                let text = if j == 0 {
+                    b"oversizedsentinel".as_slice()
+                } else {
+                    b"filler".as_slice()
+                };
+                index.insert_version(RowId(next_id), stamp(step + 2), Some(text));
+                next_id += 1;
+            }
+            index.seal();
+            assert!(index.frozen_layer_count() < crate::HARD_MAX_FROZEN_LAYERS);
+            assert_eq!(index.frozen_layer_ptr(0), Some(base_ptr));
+        }
+        assert_eq!(index.search("oversizedsentinel", 50).len(), 40);
+    }
 }

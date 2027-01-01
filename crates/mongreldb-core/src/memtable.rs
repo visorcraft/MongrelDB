@@ -1448,4 +1448,36 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn sustained_oversized_memtable_seals_stay_bounded_under_hard_cap() {
+        let mut m = Memtable::new();
+        // Seed a >1.5 MiB base layer, then 40 consecutive ~600 KiB seals
+        // (`> FOREGROUND_DELTA_MERGE_MAX_BYTES / 2`).
+        let big = vec![0x11u8; 64 * 1024];
+        for i in 0..24u64 {
+            m.upsert(Row::new(RowId(i + 1), Epoch(1)).with_column(1, Value::Bytes(big.clone())));
+        }
+        m.seal();
+        let base_ptr = m.frozen_layer_ptr(0).expect("huge base present");
+
+        let mut rid = 1_000u64;
+        for step in 0..40u64 {
+            for _ in 0..10 {
+                m.upsert(
+                    Row::new(RowId(rid), Epoch(step + 2)).with_column(1, Value::Bytes(big.clone())),
+                );
+                rid += 1;
+            }
+            m.seal();
+            assert!(
+                m.frozen_layer_count() < crate::HARD_MAX_FROZEN_LAYERS,
+                "step {step}: memtable frozen layers {} exceeded hard cap",
+                m.frozen_layer_count()
+            );
+            assert_eq!(m.frozen_layer_ptr(0), Some(base_ptr));
+        }
+        assert!(m.get(RowId(1), Epoch(100)).is_some());
+        assert!(m.get(RowId(rid - 1), Epoch(100)).is_some());
+    }
 }

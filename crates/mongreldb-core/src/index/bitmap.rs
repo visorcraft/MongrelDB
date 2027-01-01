@@ -783,4 +783,43 @@ mod tests {
             assert_eq!(restored.get_row_id_set(&key).into_sorted_vec(), expected);
         }
     }
+
+    #[test]
+    fn sustained_oversized_seals_stay_bounded_under_hard_cap() {
+        // Wave 2 P1-03: 40 consecutive oversized seals (`> max_merge_work / 2`
+        // entries each) must NEVER grow frozen layers without bound, while
+        // keeping an even larger frozen[0] base shared untouched.
+        let mut idx = BitmapIndex::new();
+        let huge_base = crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES * 2;
+        for i in 0..huge_base as u64 {
+            idx.insert(b"base".to_vec(), RowId(i + 1));
+        }
+        idx.seal();
+        let base_ptr = idx.frozen_layer_ptr(0).expect("huge base present");
+
+        let chunk = (crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES / 2) + 128;
+        let mut next_id = huge_base as u64 + 1;
+        for step in 0..40u64 {
+            let key = format!("ov_{step:02}").into_bytes();
+            for _ in 0..chunk {
+                idx.insert(key.clone(), RowId(next_id));
+                next_id += 1;
+            }
+            idx.seal();
+            assert!(
+                idx.frozen_layer_count() < crate::HARD_MAX_FROZEN_LAYERS,
+                "step {step}: frozen layers {} exceeded hard cap {}",
+                idx.frozen_layer_count(),
+                crate::HARD_MAX_FROZEN_LAYERS
+            );
+            assert_eq!(
+                idx.frozen_layer_ptr(0),
+                Some(base_ptr),
+                "step {step}: huge frozen[0] base stays shared when smaller pairs merge"
+            );
+        }
+        assert_eq!(idx.get(b"base").len() as usize, huge_base);
+        assert_eq!(idx.get(b"ov_00").len() as usize, chunk);
+        assert_eq!(idx.get(b"ov_39").len() as usize, chunk);
+    }
 }

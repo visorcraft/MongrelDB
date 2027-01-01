@@ -8,8 +8,10 @@
 //!   decoded-cache metadata partition (plaintext & encrypted DBs)
 //! - P1.6: single-pass linear inverse-LF FM recovery on v8 persisted segments
 
+use mongreldb_core::database::TableGuard;
 use mongreldb_core::query::{
-    Condition, Fusion, NamedRetriever, Query, Rerank, Retriever, SearchRequest, VectorMetric,
+    AiExecutionContext, Condition, Fusion, NamedRetriever, Query, Rerank, Retriever, SearchRequest,
+    VectorMetric,
 };
 use mongreldb_core::schema::{
     AnnOptions, AnnQuantization, ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema,
@@ -17,9 +19,15 @@ use mongreldb_core::schema::{
 };
 use mongreldb_core::security::{PolicyCommand, RowPolicy, SecurityCatalog, SecurityExpr};
 use mongreldb_core::trace::QueryTrace;
-use mongreldb_core::{CheckpointOptions, Database, OpenOptions, Permission, RunCompression, Value};
-use std::sync::{Arc, Barrier};
+use mongreldb_core::{
+    CheckpointOptions, Database, MongrelError, OpenOptions, Permission, RunCompression, Value,
+};
+use mongreldb_fault::{Action, ScopedGuard};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use tempfile::tempdir;
+
+static FAULT_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn pk_flags() -> ColumnFlags {
     ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY)
@@ -669,7 +677,29 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
         "live RLS policy MUST be enforced on cached generation"
     );
 
-    // 8. Truncate (staged + committed) invalidates cache and yields 0 hits.
+    // 8. Wave 2 P1-01: destructuring `TableGuard::CopyOnWrite` WITHOUT invoking
+    //    `DerefMut` MUST STILL invalidate `scored_gen_cache` on `handle.lock()`.
+    {
+        let (_, warm) = QueryTrace::capture(|| {
+            db.search_for_principal_with_context("docs", &req, alice.as_ref(), None)
+                .unwrap()
+        });
+        assert!(warm.scored_generation_cache_hit);
+        let guard = handle.lock();
+        if let TableGuard::CopyOnWrite { table, .. } = guard {
+            let _ = table.table_id();
+        }
+        let (_, after_raw_lock) = QueryTrace::capture(|| {
+            db.search_for_principal_with_context("docs", &req, alice.as_ref(), None)
+                .unwrap()
+        });
+        assert!(
+            !after_raw_lock.scored_generation_cache_hit,
+            "acquiring TableHandle::lock() must eagerly invalidate scored_gen_cache even without DerefMut"
+        );
+    }
+
+    // 9. Truncate (staged + committed) invalidates cache and yields 0 hits.
     {
         let mut guard = handle.lock();
         guard.truncate().unwrap();
@@ -681,10 +711,72 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
     });
     assert!(!post_trunc_trace.scored_generation_cache_hit);
     assert!(post_trunc_hits.is_empty());
+
+    // 10. Wave 2 P1-02: direct `TableHandle::read_generation_with_context` on
+    //     a database-mounted handle MUST pin both the database snapshot and
+    //     active runs against `drop_table` + `gc` until the generation drops.
+    let drop_dir = tempdir().unwrap();
+    let drop_db = Database::create(drop_dir.path()).unwrap();
+    drop_db
+        .create_table("ephemeral", wave2_hybrid_schema(4))
+        .unwrap();
+    drop_db
+        .bulk_load(
+            "ephemeral",
+            vec![
+                make_row(
+                    1,
+                    1,
+                    None,
+                    unit_vec(4, 0),
+                    &[(1, 1.0)],
+                    b"keep_a".to_vec(),
+                    b"u",
+                ),
+                make_row(
+                    2,
+                    1,
+                    None,
+                    unit_vec(4, 1),
+                    &[(1, 1.0)],
+                    b"keep_b".to_vec(),
+                    b"u",
+                ),
+            ],
+        )
+        .unwrap();
+    drop_db
+        .checkpoint_with_options(CheckpointOptions::default())
+        .unwrap();
+    let eph_handle = drop_db.table("ephemeral").unwrap();
+    let eph_tid = eph_handle.read().table_id();
+    let eph_dir = drop_dir.path().join("tables").join(eph_tid.to_string());
+    assert!(eph_dir.exists());
+
+    // Prime cache AND test a direct cached checkout surviving `drop_table` + `gc`.
+    let (prime_gen, _prime_snap) = eph_handle.read_generation_with_context(None).unwrap();
+    drop(prime_gen);
+    let (live_gen, live_snap) = eph_handle.read_generation_with_context(None).unwrap();
+    drop_db.drop_table("ephemeral").unwrap();
+    let _ = drop_db.gc().unwrap();
+    assert!(
+        eph_dir.exists(),
+        "dropped table dir must NOT be deleted while direct TableHandle::read_generation_with_context is alive"
+    );
+    let survived = live_gen.visible_rows(live_snap).unwrap();
+    assert_eq!(survived.len(), 2);
+    drop(live_gen);
+    // Run GC now that the generation dropped: dropped table dir MUST be reclaimed!
+    let _ = drop_db.gc().unwrap();
+    assert!(
+        !eph_dir.exists(),
+        "dropped table dir must be reclaimed once TableReadGeneration drops"
+    );
 }
 
 #[test]
 fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed() {
+    let _fault_permit = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     for encrypted in [false, true] {
         let dir = tempdir().unwrap();
         let passphrase = "wave2-single-flight-strong-passphrase";
@@ -715,8 +807,11 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
             .unwrap();
         }
 
-        // Reopen completely cold (empty decoded_cache & embedding_pages) and
-        // release 24 concurrent threads on the exact same cold pages.
+        // Reopen completely cold (empty decoded_cache & embedding_pages).
+        // Use a deterministic fault-hook gate on `page.singleflight.leader_entered`
+        // (Wave 2 P2-02: zero sleeps!) to hold the first cold page leader while
+        // a timed-out waiter proves deadline cancellation (Wave 2 P1-04) and 15
+        // concurrent healthy readers coalesce deterministically.
         let db = Arc::new(if encrypted {
             Database::open_encrypted_with_options(dir.path(), passphrase, OpenOptions::default())
                 .unwrap()
@@ -741,55 +836,129 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
             limit: 8,
         };
 
-        let barrier = Arc::new(Barrier::new(24));
-        let mut handles = Vec::with_capacity(24);
-        for _ in 0..24 {
+        let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let leader_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let leader_hits = Arc::new(AtomicUsize::new(0));
+        let entered_cb = Arc::clone(&leader_entered);
+        let release_cb = Arc::clone(&leader_release);
+        let hits_cb = Arc::clone(&leader_hits);
+        let _sf_guard = ScopedGuard::new(
+            "page.singleflight.leader_entered",
+            Action::Callback(Arc::new(move |_| {
+                if hits_cb.fetch_add(1, Ordering::SeqCst) == 0 {
+                    {
+                        let (l, cv) = &*entered_cb;
+                        *l.lock().unwrap() = true;
+                        cv.notify_all();
+                    }
+                    let (l, cv) = &*release_cb;
+                    let mut go = l.lock().unwrap();
+                    while !*go {
+                        go = cv.wait(go).unwrap();
+                    }
+                }
+            })),
+        );
+
+        // Launch leader thread first so it parks deterministically on the first
+        // cold page decode.
+        let leader_handle = {
             let db_ref = Arc::clone(&db);
-            let b = Arc::clone(&barrier);
             let req_c = req.clone();
-            handles.push(std::thread::spawn(move || {
+            std::thread::spawn(move || {
+                let (hits, trace) = QueryTrace::capture(|| {
+                    db_ref.search_for_current_principal("docs", &req_c).unwrap()
+                });
+                (hits, trace.singleflight_coalesced_decodes)
+            })
+        };
+        {
+            let (l, cv) = &*leader_entered;
+            let mut started = l.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+
+        // Launch 15 healthy concurrent waiters + 1 deadline-limited waiter while
+        // the leader is deterministically parked inside single-flight decode!
+        let waiter_barrier = Arc::new(Barrier::new(16));
+        let mut waiter_handles = Vec::with_capacity(15);
+        for _ in 0..15 {
+            let db_ref = Arc::clone(&db);
+            let b = Arc::clone(&waiter_barrier);
+            let req_c = req.clone();
+            waiter_handles.push(std::thread::spawn(move || {
                 b.wait();
                 let (hits, trace) = QueryTrace::capture(|| {
                     db_ref.search_for_current_principal("docs", &req_c).unwrap()
                 });
-                assert_eq!(hits.len(), 8);
-                let sig: Vec<(i64, Vec<u8>, usize)> = hits
-                    .into_iter()
-                    .map(|h| {
-                        let Value::Int64(id) = h.cells[0].1 else {
-                            panic!("expected id");
-                        };
-                        let Value::Embedding(vec) = &h.cells[1].1 else {
-                            panic!("expected embedding");
-                        };
-                        let Value::Bytes(body) = &h.cells[2].1 else {
-                            panic!("expected body");
-                        };
-                        assert_eq!(vec.len(), 64);
-                        assert!(body.starts_with(format!("cold_sf_row_{id:04} ").as_bytes()));
-                        (id, body[..24].to_vec(), vec.len())
-                    })
-                    .collect();
-                (sig, trace.singleflight_coalesced_decodes)
+                (hits, trace.singleflight_coalesced_decodes)
             }));
         }
-        let mut results = Vec::with_capacity(24);
-        let mut total_coalesced = 0usize;
-        for h in handles {
-            let (sig, coalesced) = h.join().unwrap();
-            total_coalesced += coalesced;
-            results.push(sig);
+        let deadline_waiter = {
+            let db_ref = Arc::clone(&db);
+            let b = Arc::clone(&waiter_barrier);
+            let req_c = req.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                let short_ctx =
+                    AiExecutionContext::with_timeout(std::time::Duration::from_millis(25), 100_000);
+                db_ref.search_for_principal_with_context("docs", &req_c, None, Some(&short_ctx))
+            })
+        };
+
+        // Wait for the deadline-limited waiter to abort with `DeadlineExceeded`
+        // BEFORE releasing the leader (proving both P1-04 cancellation while
+        // waiting AND that the 15 healthy waiters had time to enter single-flight).
+        let dl_res = deadline_waiter.join().unwrap();
+        assert!(
+            matches!(dl_res, Err(MongrelError::DeadlineExceeded)),
+            "encrypted={encrypted}: deadline-limited waiter must exit with DeadlineExceeded while leader holds, got {dl_res:?}"
+        );
+
+        // Release the leader: leader + all 15 healthy waiters complete cleanly.
+        {
+            let (l, cv) = &*leader_release;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
         }
-        for sig in &results[1..] {
+        let extract_sig = |hits: Vec<mongreldb_core::query::SearchHit>| {
+            assert_eq!(hits.len(), 8);
+            hits.into_iter()
+                .map(|h| {
+                    let Value::Int64(id) = h.cells[0].1 else {
+                        panic!("expected id");
+                    };
+                    let Value::Embedding(vec) = &h.cells[1].1 else {
+                        panic!("expected embedding");
+                    };
+                    let Value::Bytes(body) = &h.cells[2].1 else {
+                        panic!("expected body");
+                    };
+                    assert_eq!(vec.len(), 64);
+                    assert!(body.starts_with(format!("cold_sf_row_{id:04} ").as_bytes()));
+                    (id, body[..24].to_vec(), vec.len())
+                })
+                .collect::<Vec<_>>()
+        };
+        let (leader_hits_vec, leader_coalesced) = leader_handle.join().unwrap();
+        let first_sig = extract_sig(leader_hits_vec);
+        let mut total_coalesced = leader_coalesced;
+        for h in waiter_handles {
+            let (hits, coalesced) = h.join().unwrap();
             assert_eq!(
-                sig, &results[0],
-                "all 24 concurrent readers must see identical results"
+                extract_sig(hits),
+                first_sig,
+                "all concurrent readers must see identical results"
             );
+            total_coalesced += coalesced;
         }
         assert!(
-            total_coalesced > 0,
-            "encrypted={encrypted}: expected at least one single-flight coalesced cold page decode across 24 threads"
+            total_coalesced >= 15,
+            "encrypted={encrypted}: expected deterministic single-flight coalescing across held waiters, got {total_coalesced}"
         );
+        drop(_sf_guard);
         drop(db);
 
         // Tamper test on encrypted DB: corrupt a byte in the `.sr` page payload
@@ -852,35 +1021,61 @@ fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed()
 
 #[test]
 fn p1_6_persisted_fm_single_pass_recovery_and_checkpoint_collapse_parity() {
+    let _fault_permit = FAULT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().unwrap();
-    {
-        let db = Database::create(dir.path()).unwrap();
-        db.create_table("docs", wave2_hybrid_schema(4)).unwrap();
-        let rows: Vec<_> = (1..=120i64)
-            .map(|id| {
-                make_row(
-                    id,
-                    1,
-                    None,
-                    unit_vec(4, id as usize),
-                    &[(1, 1.0)],
-                    format!("fm_base_token_{id:03}_alpha").into_bytes(),
-                    b"u",
-                )
-            })
-            .collect();
-        db.bulk_load("docs", rows).unwrap();
+
+    // Wave 2 P2-03: seed 8 genuine persisted FM base segments via 8
+    // write -> checkpoint -> reopen cycles so the subsequent checkpoint MUST
+    // enter the 8-base FM collapse branch (matching `wave1_fault_barriers`).
+    for seg in 1..=8i64 {
+        let db = if seg == 1 {
+            let db = Database::create(dir.path()).unwrap();
+            db.create_table("docs", wave2_hybrid_schema(4)).unwrap();
+            db
+        } else {
+            Database::open(dir.path()).unwrap()
+        };
+        let handle = db.table("docs").unwrap();
+        let mut guard = handle.lock();
+        guard
+            .put(make_row(
+                seg,
+                1,
+                None,
+                unit_vec(4, seg as usize),
+                &[(1, 1.0)],
+                format!("fm_base_seg_{seg:02}_alpha").into_bytes(),
+                b"u",
+            ))
+            .unwrap();
+        guard.commit().unwrap();
+        drop(guard);
         db.checkpoint_with_options(CheckpointOptions::default())
             .unwrap();
     }
 
-    // Reopen cold (v8 persisted FM segment), perform multiple small writes and
-    // seals, then checkpoint again (exercising single-pass linear inverse-LF
-    // recovery without wavelet-tree rank calls), reopen, and verify exact hits!
+    // Reopen cold with 8 lazy persisted FM segments, verify `loaded` is cold
+    // (0), append 12 delta rows across read-generation seals, checkpoint
+    // through the 8-base collapse branch (asserting `fm.checkpoint_collapse.after_decode`
+    // fires AND `loaded` stays 0!), then reopen and verify exact base + delta hits.
     {
         let db = Database::open(dir.path()).unwrap();
+        {
+            let handle = db.table("docs").unwrap();
+            let guard = handle.read();
+            assert_eq!(
+                guard.fm_persisted_layer_count(8),
+                8,
+                "reopened table must hold 8 lazy persisted FM segments before collapse"
+            );
+            assert_eq!(
+                guard.fm_persisted_loaded_count(8),
+                0,
+                "persisted FM segments must start lazily unloaded"
+            );
+        }
         let handle = db.table("docs").unwrap();
-        for extra in 121..=140i64 {
+        for extra in 101..=112i64 {
             let mut guard = handle.lock();
             guard
                 .put(make_row(
@@ -894,29 +1089,55 @@ fn p1_6_persisted_fm_single_pass_recovery_and_checkpoint_collapse_parity() {
                 ))
                 .unwrap();
             guard.commit().unwrap();
+            let _ = guard.publish_read_generation().unwrap();
         }
+        let collapse_entered = Arc::new(AtomicUsize::new(0));
+        let ce = Arc::clone(&collapse_entered);
+        let _collapse_guard = ScopedGuard::new(
+            "fm.checkpoint_collapse.after_decode",
+            Action::Callback(Arc::new(move |_| {
+                ce.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        // Capture a read generation pinned BEFORE checkpoint so we can also
+        // confirm the pre-checkpoint persisted FM segments' `loaded` stays 0!
+        let (pinned_gen, _) = handle.read_generation_with_context(None).unwrap();
         db.checkpoint_with_options(CheckpointOptions::default())
             .unwrap();
+        assert_eq!(
+            collapse_entered.load(Ordering::SeqCst),
+            1,
+            "checkpoint MUST enter the 8-base FM collapse branch"
+        );
+        assert_eq!(
+            pinned_gen.fm_persisted_loaded_count(8),
+            0,
+            "single-pass persisted FM recovery during collapse must NEVER warm `loaded`"
+        );
+        drop(pinned_gen);
     }
 
     let db = Database::open(dir.path()).unwrap();
-    let q_base = Query::new().and(Condition::FmContains {
-        column_id: 8,
-        pattern: b"fm_base_token_042_alpha".to_vec(),
-    });
-    let r_base = db
-        .query_for_current_principal("docs", &q_base, None)
-        .unwrap();
-    assert_eq!(r_base.len(), 1);
-    assert_eq!(r_base[0].columns.get(&1), Some(&Value::Int64(42)));
-
-    let q_delta = Query::new().and(Condition::FmContains {
-        column_id: 8,
-        pattern: b"fm_delta_token_137_beta".to_vec(),
-    });
-    let r_delta = db
-        .query_for_current_principal("docs", &q_delta, None)
-        .unwrap();
-    assert_eq!(r_delta.len(), 1);
-    assert_eq!(r_delta[0].columns.get(&1), Some(&Value::Int64(137)));
+    for seg in 1..=8i64 {
+        let q_base = Query::new().and(Condition::FmContains {
+            column_id: 8,
+            pattern: format!("fm_base_seg_{seg:02}_alpha").into_bytes(),
+        });
+        let r_base = db
+            .query_for_current_principal("docs", &q_base, None)
+            .unwrap();
+        assert_eq!(r_base.len(), 1);
+        assert_eq!(r_base[0].columns.get(&1), Some(&Value::Int64(seg)));
+    }
+    for extra in [101i64, 107, 112] {
+        let q_delta = Query::new().and(Condition::FmContains {
+            column_id: 8,
+            pattern: format!("fm_delta_token_{extra:03}_beta").into_bytes(),
+        });
+        let r_delta = db
+            .query_for_current_principal("docs", &q_delta, None)
+            .unwrap();
+        assert_eq!(r_delta.len(), 1);
+        assert_eq!(r_delta[0].columns.get(&1), Some(&Value::Int64(extra)));
+    }
 }

@@ -1444,10 +1444,31 @@ impl ScoredGenCache {
 }
 
 #[derive(Clone)]
+struct DatabaseMountPins {
+    snapshots: Arc<SnapshotRegistry>,
+    backup_pins: Arc<Mutex<HashMap<(u64, u128), usize>>>,
+}
+
+impl DatabaseMountPins {
+    fn pin_runs(&self, runs: &[(u64, u128)]) -> RunPins {
+        let mut pins = self.backup_pins.lock();
+        for run in runs {
+            *pins.entry(*run).or_insert(0) += 1;
+        }
+        drop(pins);
+        RunPins {
+            pins: Arc::clone(&self.backup_pins),
+            runs: runs.to_vec(),
+        }
+    }
+}
+
+#[derive(Clone)]
 pub struct TableHandle {
     inner: TableHandleInner,
     generation_metrics: Arc<TableGenerationMetrics>,
     scored_gen_cache: Arc<ScoredGenCache>,
+    mount_pins: Option<DatabaseMountPins>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1478,6 +1499,8 @@ impl TableGenerationMetrics {
         self: &Arc<Self>,
         table: Arc<Table>,
         pin: crate::retention::PinGuard,
+        snapshot_guard: Option<crate::retention::OwnedSnapshotGuard>,
+        run_pins: Option<RunPins>,
     ) -> Arc<TableReadGeneration> {
         let active = self.active_read_generations.fetch_add(1, Ordering::Relaxed) + 1;
         self.max_live_read_generations
@@ -1485,6 +1508,8 @@ impl TableGenerationMetrics {
         Arc::new(TableReadGeneration {
             table,
             _pin: pin,
+            _snapshot_guard: snapshot_guard,
+            _run_pins: run_pins,
             metrics: Arc::clone(self),
         })
     }
@@ -1505,6 +1530,8 @@ impl TableGenerationMetrics {
 pub struct TableReadGeneration {
     table: Arc<Table>,
     _pin: crate::retention::PinGuard,
+    _snapshot_guard: Option<crate::retention::OwnedSnapshotGuard>,
+    _run_pins: Option<RunPins>,
     metrics: Arc<TableGenerationMetrics>,
 }
 
@@ -1562,6 +1589,16 @@ impl TableHandle {
             inner: TableHandleInner::CopyOnWrite(Arc::new(RwLock::new(Arc::new(table)))),
             generation_metrics: Arc::new(TableGenerationMetrics::default()),
             scored_gen_cache: Arc::new(ScoredGenCache::default()),
+            mount_pins: None,
+        }
+    }
+
+    fn new_mounted(table: Table, mount_pins: DatabaseMountPins) -> Self {
+        Self {
+            inner: TableHandleInner::CopyOnWrite(Arc::new(RwLock::new(Arc::new(table)))),
+            generation_metrics: Arc::new(TableGenerationMetrics::default()),
+            scored_gen_cache: Arc::new(ScoredGenCache::default()),
+            mount_pins: Some(mount_pins),
         }
     }
 
@@ -1593,7 +1630,10 @@ impl TableHandle {
         }
     }
 
-    pub fn lock(&self) -> TableGuard<'_> {
+    /// Acquire an exclusive table lock without eagerly invalidating
+    /// `scored_gen_cache` (used ONLY on the read-generation double-check path
+    /// where the caller probes `&*table` before deciding whether to publish).
+    fn lock_for_generation(&self) -> TableGuard<'_> {
         let started = std::time::Instant::now();
         let guard = match &self.inner {
             TableHandleInner::CopyOnWrite(table) => TableGuard::CopyOnWrite {
@@ -1613,7 +1653,7 @@ impl TableHandle {
         guard
     }
 
-    fn try_lock_for(&self, timeout: std::time::Duration) -> Option<TableGuard<'_>> {
+    fn try_lock_for_generation(&self, timeout: std::time::Duration) -> Option<TableGuard<'_>> {
         let started = std::time::Instant::now();
         let guard = match &self.inner {
             TableHandleInner::CopyOnWrite(table) => {
@@ -1639,6 +1679,21 @@ impl TableHandle {
         guard
     }
 
+    pub fn lock(&self) -> TableGuard<'_> {
+        let guard = self.lock_for_generation();
+        // Wave 2 P1-01: invalidate immediately on exclusive lock acquisition
+        // so destructuring `TableGuard::CopyOnWrite { mut table, .. }` and
+        // mutating without `DerefMut` can never leave a stale cached template.
+        self.scored_gen_cache.invalidate();
+        guard
+    }
+
+    fn try_lock_for(&self, timeout: std::time::Duration) -> Option<TableGuard<'_>> {
+        let guard = self.try_lock_for_generation(timeout)?;
+        self.scored_gen_cache.invalidate();
+        Some(guard)
+    }
+
     pub fn ptr_eq(&self, other: &Self) -> bool {
         match (&self.inner, &other.inner) {
             (TableHandleInner::CopyOnWrite(left), TableHandleInner::CopyOnWrite(right)) => {
@@ -1657,6 +1712,10 @@ impl TableHandle {
     ) -> Result<(Arc<TableReadGeneration>, Snapshot)> {
         // Wave 2 P1.2 fast path: reuse a cached immutable scored generation
         // under a short shared read lock without sealing or cloning `Table`.
+        // Wave 2 P1-02: for database-mounted handles, register BOTH the
+        // database `OwnedSnapshotGuard` and `RunPins` before releasing the
+        // table lock so `drop_table` + `gc` cannot delete the table directory
+        // or active run files under a live checked-out generation.
         let cacheable_handle = matches!(self.inner, TableHandleInner::CopyOnWrite(_));
         if cacheable_handle && self.scored_gen_cache.has_cached.load(Ordering::Acquire) {
             let table = if let Some(context) = context {
@@ -1675,8 +1734,13 @@ impl TableHandle {
             };
             if table.is_clean_for_cached_read_generation() {
                 let stamp = table.scored_generation_stamp();
-                if let Some((cached_table, _run_keys)) = self.scored_gen_cache.get_matching(stamp) {
+                if let Some((cached_table, run_keys)) = self.scored_gen_cache.get_matching(stamp) {
                     let snapshot = table.snapshot();
+                    let snapshot_guard = self
+                        .mount_pins
+                        .as_ref()
+                        .map(|m| m.snapshots.register_owned(snapshot.epoch));
+                    let run_pins = self.mount_pins.as_ref().map(|m| m.pin_runs(&run_keys));
                     let pin = Arc::clone(table.pin_registry())
                         .pin(crate::retention::PinSource::ReadGeneration, snapshot.epoch);
                     self.generation_metrics
@@ -1686,7 +1750,12 @@ impl TableHandle {
                         trace.scored_generation_cache_hit = true;
                     });
                     return Ok((
-                        self.generation_metrics.activate(cached_table, pin),
+                        self.generation_metrics.activate(
+                            cached_table,
+                            pin,
+                            snapshot_guard,
+                            run_pins,
+                        ),
                         snapshot,
                     ));
                 }
@@ -1700,18 +1769,23 @@ impl TableHandle {
                     .remaining_duration()
                     .unwrap_or(std::time::Duration::from_millis(5))
                     .min(std::time::Duration::from_millis(5));
-                if let Some(table) = self.try_lock_for(wait) {
+                if let Some(table) = self.try_lock_for_generation(wait) {
                     break table;
                 }
             }
         } else {
-            self.lock()
+            self.lock_for_generation()
         };
         // Double-checked cache hit under exclusive lock (without `DerefMut`!).
         if cacheable_handle && table.is_clean_for_cached_read_generation() {
             let stamp = table.scored_generation_stamp();
-            if let Some((cached_table, _run_keys)) = self.scored_gen_cache.get_matching(stamp) {
+            if let Some((cached_table, run_keys)) = self.scored_gen_cache.get_matching(stamp) {
                 let snapshot = table.snapshot();
+                let snapshot_guard = self
+                    .mount_pins
+                    .as_ref()
+                    .map(|m| m.snapshots.register_owned(snapshot.epoch));
+                let run_pins = self.mount_pins.as_ref().map(|m| m.pin_runs(&run_keys));
                 let pin = Arc::clone(table.pin_registry())
                     .pin(crate::retention::PinSource::ReadGeneration, snapshot.epoch);
                 self.generation_metrics
@@ -1721,7 +1795,8 @@ impl TableHandle {
                     trace.scored_generation_cache_hit = true;
                 });
                 return Ok((
-                    self.generation_metrics.activate(cached_table, pin),
+                    self.generation_metrics
+                        .activate(cached_table, pin, snapshot_guard, run_pins),
                     snapshot,
                 ));
             }
@@ -1731,22 +1806,31 @@ impl TableHandle {
             .fetch_add(1, Ordering::Relaxed);
         let template = Arc::new(table.clone_read_generation_template()?);
         let snapshot = table.snapshot();
+        let table_id = table.table_id();
+        let run_keys: Arc<[(u64, u128)]> = table
+            .active_run_ids()
+            .map(|run_id| (table_id, run_id))
+            .collect::<Vec<_>>()
+            .into();
         if cacheable_handle && table.is_clean_for_cached_read_generation() {
-            let table_id = table.table_id();
-            let run_keys: Arc<[(u64, u128)]> = table
-                .active_run_ids()
-                .map(|run_id| (table_id, run_id))
-                .collect::<Vec<_>>()
-                .into();
             self.scored_gen_cache.store(CachedScoredGeneration {
                 stamp: table.scored_generation_stamp(),
                 table: Arc::clone(&template),
-                run_keys,
+                run_keys: Arc::clone(&run_keys),
             });
         }
+        let snapshot_guard = self
+            .mount_pins
+            .as_ref()
+            .map(|m| m.snapshots.register_owned(snapshot.epoch));
+        let run_pins = self.mount_pins.as_ref().map(|m| m.pin_runs(&run_keys));
         let pin = Arc::clone(table.pin_registry())
             .pin(crate::retention::PinSource::ReadGeneration, snapshot.epoch);
-        Ok((self.generation_metrics.activate(template, pin), snapshot))
+        Ok((
+            self.generation_metrics
+                .activate(template, pin, snapshot_guard, run_pins),
+            snapshot,
+        ))
     }
 
     pub fn generation_stats(&self) -> TableGenerationStats {
@@ -1772,6 +1856,7 @@ impl From<Arc<Mutex<Table>>> for TableHandle {
             inner: TableHandleInner::Direct(table),
             generation_metrics: Arc::new(TableGenerationMetrics::default()),
             scored_gen_cache: Arc::new(ScoredGenCache::default()),
+            mount_pins: None,
         }
     }
 }
@@ -2170,7 +2255,9 @@ pub struct DatabaseCore {
     memory_governor: crate::memory::MemoryGovernor,
     page_cache: Arc<crate::cache::Sharded<crate::cache::PageCache>>,
     decoded_cache: Arc<crate::cache::Sharded<crate::cache::DecodedPageCache>>,
+    decoded_inflight: Arc<crate::cache::SingleFlight<Arc<crate::columnar::NativeColumn>>>,
     embedding_pages: Arc<crate::cache::Sharded<crate::cache::PageCache>>,
+    embedding_inflight: Arc<crate::cache::SingleFlight<bytes::Bytes>>,
     /// S1E-004: the node-level spill manager, rooted at `<db-root>/temp/spill`
     /// and sealed with the database meta DEK when encryption is enabled. Its
     /// startup sweep ran during open; per-query sessions draw from it.
@@ -4290,6 +4377,8 @@ impl Database {
                 )
         }));
         memory_governor.register_reclaimable(&decoded_cache);
+        let decoded_inflight =
+            Arc::new(crate::cache::SingleFlight::new(crate::cache::CACHE_SHARDS));
         // One shard fits a full embedding page. Decoded plaintext must never spill.
         let embedding_pages = Arc::new(crate::cache::Sharded::new(1, || {
             crate::cache::PageCache::new(crate::engine::EMBEDDING_CACHE_CAPACITY).with_governor(
@@ -4298,6 +4387,9 @@ impl Database {
             )
         }));
         memory_governor.register_reclaimable(&embedding_pages);
+        let embedding_inflight =
+            Arc::new(crate::cache::SingleFlight::new(crate::cache::CACHE_SHARDS));
+        let backup_pins = Arc::new(Mutex::new(HashMap::new()));
         let commit_lock = Arc::new(Mutex::new(()));
         let shared_wal = Arc::new(Mutex::new(if existing {
             let (_, layout) =
@@ -4414,7 +4506,9 @@ impl Database {
                 epoch: Arc::clone(&epoch),
                 page_cache: Arc::clone(&page_cache),
                 decoded_cache: Arc::clone(&decoded_cache),
+                decoded_inflight: Arc::clone(&decoded_inflight),
                 embedding_pages: Arc::clone(&embedding_pages),
+                embedding_inflight: Arc::clone(&embedding_inflight),
                 snapshots: Arc::clone(&snapshots),
                 kek: kek.clone(),
                 commit_lock: Arc::clone(&commit_lock),
@@ -4434,7 +4528,16 @@ impl Database {
                 preverified_runs: preverified_runs.remove(&entry.table_id).unwrap_or_default(),
             };
             let t = Table::open_in(&tdir, ctx)?;
-            tables.insert(entry.table_id, TableHandle::new(t));
+            tables.insert(
+                entry.table_id,
+                TableHandle::new_mounted(
+                    t,
+                    DatabaseMountPins {
+                        snapshots: Arc::clone(&snapshots),
+                        backup_pins: Arc::clone(&backup_pins),
+                    },
+                ),
+            );
         }
         if let Some(t) = t_mount {
             crate::trace::OpenProfile::record(|p| {
@@ -4523,7 +4626,9 @@ impl Database {
             memory_governor,
             page_cache,
             decoded_cache,
+            decoded_inflight,
             embedding_pages,
+            embedding_inflight,
             spill_manager,
             resource_groups: crate::resource::ResourceGroupRegistry::with_defaults(),
             embedding_providers: crate::embedding::EmbeddingProviderRegistry::new(),
@@ -4551,7 +4656,7 @@ impl Database {
             active_spills: Arc::new(crate::retention::ActiveSpills::new()),
             replication_barrier: parking_lot::RwLock::new(()),
             replication_wal_retention_segments: AtomicUsize::new(0),
-            backup_pins: Arc::new(Mutex::new(HashMap::new())),
+            backup_pins,
             spill_hook: Mutex::new(None),
             security_commit_hook: Mutex::new(None),
             catalog_commit_hook: Mutex::new(None),
@@ -5740,7 +5845,9 @@ impl Database {
             epoch: Arc::clone(&self.epoch),
             page_cache: Arc::clone(&self.page_cache),
             decoded_cache: Arc::clone(&self.decoded_cache),
+            decoded_inflight: Arc::clone(&self.decoded_inflight),
             embedding_pages: Arc::clone(&self.embedding_pages),
+            embedding_inflight: Arc::clone(&self.embedding_inflight),
             snapshots: Arc::clone(&self.snapshots),
             kek: self.kek.clone(),
             commit_lock: Arc::clone(&self.commit_lock),
@@ -5760,9 +5867,16 @@ impl Database {
             preverified_runs: HashMap::new(),
         };
         let table = Table::create_in(&tdir, entry.schema.clone(), entry.table_id, ctx)?;
-        self.tables
-            .write()
-            .insert(entry.table_id, TableHandle::new(table));
+        self.tables.write().insert(
+            entry.table_id,
+            TableHandle::new_mounted(
+                table,
+                DatabaseMountPins {
+                    snapshots: Arc::clone(&self.snapshots),
+                    backup_pins: Arc::clone(&self.backup_pins),
+                },
+            ),
+        );
         Ok(())
     }
 
@@ -7098,7 +7212,10 @@ impl Database {
                     let pin = Arc::clone(table.pin_registry())
                         .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
                     let run_pins = self.pin_runs(&run_keys);
-                    let generation = handle.generation_metrics.activate(cached_table, pin);
+                    let generation =
+                        handle
+                            .generation_metrics
+                            .activate(cached_table, pin, None, None);
                     handle
                         .generation_metrics
                         .cached_read_generation_hits
@@ -7118,12 +7235,12 @@ impl Database {
                     .remaining_duration()
                     .unwrap_or(std::time::Duration::from_millis(5))
                     .min(std::time::Duration::from_millis(5));
-                if let Some(table) = handle.try_lock_for(wait) {
+                if let Some(table) = handle.try_lock_for_generation(wait) {
                     break table;
                 }
             }
         } else {
-            handle.lock()
+            handle.lock_for_generation()
         };
         // Double-checked cache hit under exclusive lock (uses `Deref`, never
         // `DerefMut`, so concurrent cold missers reuse the first publisher's
@@ -7150,7 +7267,9 @@ impl Database {
                 let pin = Arc::clone(table.pin_registry())
                     .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
                 let run_pins = self.pin_runs(&run_keys);
-                let generation = handle.generation_metrics.activate(cached_table, pin);
+                let generation = handle
+                    .generation_metrics
+                    .activate(cached_table, pin, None, None);
                 handle
                     .generation_metrics
                     .cached_read_generation_hits
@@ -7199,7 +7318,9 @@ impl Database {
         }
         let pin = Arc::clone(table.pin_registry())
             .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
-        let generation = handle.generation_metrics.activate(template, pin);
+        let generation = handle
+            .generation_metrics
+            .activate(template, pin, None, None);
         let run_pins = self.pin_runs(&run_keys);
         Ok((generation, snapshot, snapshot_guard, run_pins))
     }
@@ -7316,6 +7437,7 @@ impl Database {
         snapshot_override: Option<Snapshot>,
     ) -> Result<Vec<crate::memtable::Row>> {
         control.checkpoint()?;
+        let _exec_scope = crate::ExecutionControl::enter_opt(Some(control));
         let context = crate::query::AiExecutionContext::with_control(
             control.clone(),
             usize::MAX,
@@ -15465,7 +15587,9 @@ impl Database {
             epoch: Arc::clone(&self.epoch),
             page_cache: Arc::clone(&self.page_cache),
             decoded_cache: Arc::clone(&self.decoded_cache),
+            decoded_inflight: Arc::clone(&self.decoded_inflight),
             embedding_pages: Arc::clone(&self.embedding_pages),
+            embedding_inflight: Arc::clone(&self.embedding_inflight),
             snapshots: Arc::clone(&self.snapshots),
             kek: self.kek.clone(),
             commit_lock: Arc::clone(&self.commit_lock),
@@ -15539,9 +15663,16 @@ impl Database {
 
         // Publish the mounted table and catalog in memory even if the catalog
         // checkpoint fails after the WAL commit.
-        self.tables
-            .write()
-            .insert(table_id, TableHandle::new(table));
+        self.tables.write().insert(
+            table_id,
+            TableHandle::new_mounted(
+                table,
+                DatabaseMountPins {
+                    snapshots: Arc::clone(&self.snapshots),
+                    backup_pins: Arc::clone(&self.backup_pins),
+                },
+            ),
+        );
         let checkpoint = self.checkpoint_catalog_after_durable(next_catalog);
         self.finish_durable_publish(epoch, &mut _epoch_guard, &receipt, checkpoint)?;
         Ok(table_id)

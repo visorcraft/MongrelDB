@@ -248,4 +248,32 @@ mod tests {
         }
         assert_eq!(h.entries(), reference.into_iter().collect::<Vec<_>>());
     }
+
+    #[test]
+    fn sustained_oversized_hot_seals_stay_bounded_under_hard_cap() {
+        let mut h = HotIndex::new();
+        let huge_base = crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES * 2;
+        for i in 0..huge_base as u64 {
+            h.insert(i.to_be_bytes().to_vec(), RowId(i + 1));
+        }
+        h.seal();
+        let base_ptr = h.frozen_layer_ptr(0).expect("huge base present");
+
+        let chunk = (crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES / 2) + 64;
+        let mut next_key = huge_base as u64 + 1;
+        for _step in 0..40u64 {
+            for _ in 0..chunk {
+                h.insert(next_key.to_be_bytes().to_vec(), RowId(next_key));
+                next_key += 1;
+            }
+            h.seal();
+            assert!(h.frozen_layer_count() < crate::HARD_MAX_FROZEN_LAYERS);
+            assert_eq!(h.frozen_layer_ptr(0), Some(base_ptr));
+        }
+        assert_eq!(h.get(&0u64.to_be_bytes()), Some(RowId(1)));
+        assert_eq!(
+            h.get(&(next_key - 1).to_be_bytes()),
+            Some(RowId(next_key - 1))
+        );
+    }
 }

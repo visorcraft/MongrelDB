@@ -98,6 +98,12 @@ pub(crate) const FOREGROUND_DELTA_MERGE_MAX_BYTES: usize = 1024 * 1024;
 /// (`O(N log N)` cumulative copy amplification across repeated tiny seals).
 const TIERED_DELTA_MERGE_RATIO: usize = 2;
 
+/// Hard cap for frozen read-generation layers across all non-FM/non-Sparse
+/// tiered structures (`Bitmap`, `Hot`, `MinHash`, `Bm25`, `Memtable`,
+/// `MutableRun`, `ReversePkMap`, `AnnIndex`) so sustained oversized seals
+/// never grow layer count without bound (Wave 2 P1.3).
+pub(crate) const HARD_MAX_FROZEN_LAYERS: usize = 32;
+
 /// Select a contiguous `[start, end)` range inside `sizes` (representing
 /// immutable frozen layers in oldest-to-newest order) to consolidate in the
 /// foreground without deep-cloning a large immutable base layer.
@@ -108,6 +114,10 @@ const TIERED_DELTA_MERGE_RATIO: usize = 2;
 ///   large leading base layer(s) `Arc`-shared untouched and merges ONLY the
 ///   bounded geometric suffix `[start..end]` (`end - start >= 2`, `sum <=
 ///   max_merge_work`).
+/// - If no bounded suffix fits and `sizes.len() >= HARD_MAX_FROZEN_LAYERS`,
+///   merges the adjacent pair `(best_i, best_i + 2)` with minimum combined
+///   size (breaking ties toward newer layers so the oldest large base stays
+///   `Arc`-shared untouched) so layer count remains strictly bounded.
 pub(crate) fn select_tiered_suffix_merge_range(
     sizes: &[usize],
     max_merge_work: usize,
@@ -123,22 +133,36 @@ pub(crate) fn select_tiered_suffix_merge_range(
     let end = n;
     let mut start = end - 1;
     let mut suffix = sizes[start];
-    if suffix > max_merge_work {
-        return None;
-    }
-    while start > 0 {
-        let prev = sizes[start - 1];
-        let next_total = suffix.saturating_add(prev);
-        if next_total > max_merge_work {
-            break;
+    if suffix <= max_merge_work {
+        while start > 0 {
+            let prev = sizes[start - 1];
+            let next_total = suffix.saturating_add(prev);
+            if next_total > max_merge_work {
+                break;
+            }
+            if prev > suffix.max(1).saturating_mul(TIERED_DELTA_MERGE_RATIO) {
+                break;
+            }
+            start -= 1;
+            suffix = next_total;
         }
-        if prev > suffix.max(1).saturating_mul(TIERED_DELTA_MERGE_RATIO) {
-            break;
+        if end - start >= 2 {
+            return Some((start, end));
         }
-        start -= 1;
-        suffix = next_total;
     }
-    (end - start >= 2).then_some((start, end))
+    if n >= HARD_MAX_FROZEN_LAYERS {
+        let mut best_i = n - 2;
+        let mut best_sum = usize::MAX;
+        for i in 0..(n - 1) {
+            let pair_sum = sizes[i].saturating_add(sizes[i + 1]);
+            if pair_sum <= best_sum {
+                best_sum = pair_sum;
+                best_i = i;
+            }
+        }
+        return Some((best_i, best_i + 2));
+    }
+    None
 }
 
 pub use crate::core::{DatabaseFileIdentity, LifecycleController, LifecycleState, OperationGuard};

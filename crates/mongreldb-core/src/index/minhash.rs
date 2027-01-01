@@ -775,4 +775,35 @@ mod tests {
             assert!(hits.contains(&RowId(100_000 + step)));
         }
     }
+
+    #[test]
+    fn sustained_oversized_minhash_seals_stay_bounded_under_hard_cap() {
+        let mut idx = MinHashIndex::with_options(4, 2);
+        let huge_base = crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES * 2;
+        for i in 0..huge_base as u64 {
+            let tokens = [i.wrapping_mul(31), i.wrapping_mul(17).wrapping_add(7)];
+            idx.insert(&tokens, RowId(i + 1));
+        }
+        idx.seal();
+        let base_ptr = idx.frozen_layer_ptr(0).expect("huge base present");
+
+        let chunk = (crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES / 2) + 64;
+        let mut next_id = huge_base as u64 + 1;
+        let q = set(&["hardcap_a", "hardcap_b"]);
+        for _step in 0..40u64 {
+            for j in 0..chunk {
+                if j == 0 {
+                    idx.insert(&q, RowId(next_id));
+                } else {
+                    idx.insert(&[next_id, next_id.wrapping_add(3)], RowId(next_id));
+                }
+                next_id += 1;
+            }
+            idx.seal();
+            assert!(idx.frozen_layer_count() < crate::HARD_MAX_FROZEN_LAYERS);
+            assert_eq!(idx.frozen_layer_ptr(0), Some(base_ptr));
+        }
+        assert_eq!(idx.entries().len(), huge_base + 40 * chunk);
+        assert_eq!(idx.candidate_row_ids(&q).len(), 40);
+    }
 }

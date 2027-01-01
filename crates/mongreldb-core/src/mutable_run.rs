@@ -967,4 +967,34 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn sustained_oversized_mutable_run_seals_stay_bounded_under_hard_cap() {
+        let mut mr = MutableRun::new();
+        let big = vec![0x22u8; 64 * 1024];
+        let base_rows: Vec<Row> = (0..24u64)
+            .map(|i| Row::new(RowId(i + 1), Epoch(1)).with_column(1, Value::Bytes(big.clone())))
+            .collect();
+        mr.insert_many(base_rows);
+        mr.seal();
+        let base_ptr = mr.frozen_layer_ptr(0).expect("huge base present");
+
+        let mut rid = 1_000u64;
+        for step in 0..40u64 {
+            let batch: Vec<Row> = (0..10)
+                .map(|_| {
+                    let r = Row::new(RowId(rid), Epoch(step + 2))
+                        .with_column(1, Value::Bytes(big.clone()));
+                    rid += 1;
+                    r
+                })
+                .collect();
+            mr.insert_many(batch);
+            mr.seal();
+            assert!(mr.frozen_layer_count() < crate::HARD_MAX_FROZEN_LAYERS);
+            assert_eq!(mr.frozen_layer_ptr(0), Some(base_ptr));
+        }
+        assert!(mr.get_version(RowId(1), Epoch(100)).is_some());
+        assert!(mr.get_version(RowId(rid - 1), Epoch(100)).is_some());
+    }
 }

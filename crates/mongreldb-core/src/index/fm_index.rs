@@ -564,74 +564,118 @@ pub(crate) struct Built {
 
 type RecoveredFmDocs = Vec<(Vec<u8>, RowId)>;
 
+enum FmValidateError {
+    Corrupt,
+    AllocationLimit {
+        resource: &'static str,
+        requested: usize,
+        limit: usize,
+    },
+}
+
+impl FmValidateError {
+    fn into_mongrel_error(self) -> crate::MongrelError {
+        match self {
+            Self::Corrupt => crate::MongrelError::InvalidArgument(
+                "persisted FM segment failed structural/inverse-LF validation".into(),
+            ),
+            Self::AllocationLimit {
+                resource,
+                requested,
+                limit,
+            } => crate::MongrelError::ResourceLimitExceeded {
+                resource,
+                requested,
+                limit,
+            },
+        }
+    }
+}
+
 impl Built {
     fn validate(&self) -> bool {
-        self.validate_inner(false).is_some()
+        self.validate_inner(false).is_ok()
     }
 
     /// Validate structural + full inverse-LF invariants and recover raw
     /// `(doc_bytes, RowId)` documents in ONE linear O(N) pass (Wave 2 P1.6),
-    /// with zero wavelet-tree `rank()` calls and zero doc retention on normal
-    /// `locate()` reads.
-    fn validate_and_recover_docs(&self) -> Option<RecoveredFmDocs> {
-        self.validate_inner(true).flatten()
+    /// with fallible `try_reserve_exact` allocations, zero wavelet-tree
+    /// `rank()` calls, and zero doc retention on normal `locate()` reads.
+    fn try_validate_and_recover_docs(&self) -> crate::Result<RecoveredFmDocs> {
+        self.validate_inner(true)
+            .map_err(FmValidateError::into_mongrel_error)?
+            .ok_or_else(|| {
+                crate::MongrelError::InvalidArgument(
+                    "persisted FM segment failed structural/inverse-LF validation".into(),
+                )
+            })
     }
 
-    fn validate_inner(&self, recover_docs: bool) -> Option<Option<RecoveredFmDocs>> {
+    #[cfg(test)]
+    fn validate_and_recover_docs(&self) -> Option<RecoveredFmDocs> {
+        self.try_validate_and_recover_docs().ok()
+    }
+
+    fn validate_inner(
+        &self,
+        recover_docs: bool,
+    ) -> std::result::Result<Option<RecoveredFmDocs>, FmValidateError> {
         let profiling = crate::trace::OpenProfile::capturing();
         let t_struct = profiling.then(std::time::Instant::now);
         if !self.sentinels_unique {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         let n = self.n as usize;
         if !(2..=FM_MAX_COMBINED_TEXT_LEN).contains(&n)
             || self.c.len() != 256
             || self.bwt.len() != n
         {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         if self.doc_start.is_empty() || self.doc_start.len() != self.doc_rids.len() {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         if self.doc_start[0] != 0
             || !self.doc_start.windows(2).all(|w| w[0] < w[1])
             || (*self.doc_start.last().unwrap() as usize) + 1 >= n
         {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         if self.sa_sample.len() != n.div_ceil(SA_SAMPLE_RATE) {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         if self.sa_sample.iter().any(|&pos| (pos as usize) >= n) {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         if (self.primary_row as usize) >= n {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         // Recompute exact symbol frequencies and cumulative table `c` from `bwt`.
         let mut freq = [0u32; 256];
         for &b in &self.bwt {
-            freq[b as usize] = freq[b as usize].checked_add(1)?;
+            freq[b as usize] = freq[b as usize]
+                .checked_add(1)
+                .ok_or(FmValidateError::Corrupt)?;
         }
         let mut acc = 0u32;
         for (s, &count) in freq.iter().enumerate() {
             if self.c[s] != acc {
-                return None;
+                return Err(FmValidateError::Corrupt);
             }
-            acc = acc.checked_add(count)?;
+            acc = acc.checked_add(count).ok_or(FmValidateError::Corrupt)?;
         }
         if acc as usize != n {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         if self.sentinels_unique
             && (self.term == self.sep
                 || freq[self.term as usize] != 1
                 || freq[self.sep as usize] as usize != self.doc_start.len())
         {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         if !self.wave.validate_against_bwt(&self.bwt) {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         if let Some(t) = t_struct {
             crate::trace::OpenProfile::record(|p| {
@@ -645,7 +689,12 @@ impl Built {
         // wavelet tree of `self.bwt` (with verified `rank_prefix` tables),
         // `c[bwt[r]] + wave.rank(bwt[r], r)` equals the linear-pass LF array.
         let mut lf = Vec::new();
-        lf.try_reserve_exact(n).ok()?;
+        lf.try_reserve_exact(n)
+            .map_err(|_| FmValidateError::AllocationLimit {
+                resource: "FM inverse-LF table",
+                requested: n.saturating_mul(std::mem::size_of::<u32>()),
+                limit: FM_MAX_COMBINED_TEXT_LEN,
+            })?;
         let mut next_pos = [0u32; 256];
         next_pos.copy_from_slice(&self.c);
         for &ch in &self.bwt {
@@ -655,11 +704,22 @@ impl Built {
         }
         let visited_bytes = n.div_ceil(8);
         let mut visited = Vec::new();
-        visited.try_reserve_exact(visited_bytes).ok()?;
+        visited
+            .try_reserve_exact(visited_bytes)
+            .map_err(|_| FmValidateError::AllocationLimit {
+                resource: "FM inverse-LF visited bitmap",
+                requested: visited_bytes,
+                limit: FM_MAX_COMBINED_TEXT_LEN,
+            })?;
         visited.resize(visited_bytes, 0u8);
         let mut text = if recover_docs {
             let mut buf = Vec::new();
-            buf.try_reserve_exact(n).ok()?;
+            buf.try_reserve_exact(n)
+                .map_err(|_| FmValidateError::AllocationLimit {
+                    resource: "FM recovery text buffer",
+                    requested: n,
+                    limit: FM_MAX_COMBINED_TEXT_LEN,
+                })?;
             buf.resize(n, 0u8);
             Some(buf)
         } else {
@@ -673,12 +733,12 @@ impl Built {
         let mut expected_sep_pos: Option<usize> = Some(n - 2);
         for pos in (0..n).rev() {
             if r >= n {
-                return None;
+                return Err(FmValidateError::Corrupt);
             }
             let byte = &mut visited[r / 8];
             let bit = 1u8 << (r % 8);
             if (*byte & bit) != 0 {
-                return None;
+                return Err(FmValidateError::Corrupt);
             }
             *byte |= bit;
 
@@ -686,22 +746,22 @@ impl Built {
             if r.is_multiple_of(SA_SAMPLE_RATE)
                 && self.sa_sample[r / SA_SAMPLE_RATE] as usize != expected_sa
             {
-                return None;
+                return Err(FmValidateError::Corrupt);
             }
 
             let ch = self.bwt[r];
             if self.sentinels_unique {
                 if pos == n - 1 {
                     if ch != self.term {
-                        return None;
+                        return Err(FmValidateError::Corrupt);
                     }
                 } else {
                     if ch == self.term {
-                        return None;
+                        return Err(FmValidateError::Corrupt);
                     }
                     if expected_sep_pos == Some(pos) {
                         if ch != self.sep {
-                            return None;
+                            return Err(FmValidateError::Corrupt);
                         }
                         sep_idx -= 1;
                         expected_sep_pos = if sep_idx > 0 {
@@ -710,7 +770,7 @@ impl Built {
                             None
                         };
                     } else if ch == self.sep {
-                        return None;
+                        return Err(FmValidateError::Corrupt);
                     }
                 }
             }
@@ -720,15 +780,15 @@ impl Built {
 
             let next_r = lf[r] as usize;
             if next_r >= n {
-                return None;
+                return Err(FmValidateError::Corrupt);
             }
             r = next_r;
         }
         if r != self.primary_row as usize {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         if self.sentinels_unique && sep_idx != 0 {
-            return None;
+            return Err(FmValidateError::Corrupt);
         }
         if let Some(t) = t_invlf {
             crate::trace::OpenProfile::record(|p| {
@@ -737,13 +797,44 @@ impl Built {
                     .saturating_add(t.elapsed().as_nanos() as u64);
             });
         }
-        Some(text.map(|buf| self.recover_docs_from_text(&buf)))
+        drop(visited);
+        drop(lf);
+        match text {
+            Some(buf) => self
+                .try_recover_docs_from_text(&buf)
+                .map(Some)
+                .map_err(|err| match err {
+                    crate::MongrelError::ResourceLimitExceeded {
+                        resource,
+                        requested,
+                        limit,
+                    } => FmValidateError::AllocationLimit {
+                        resource,
+                        requested,
+                        limit,
+                    },
+                    _ => FmValidateError::Corrupt,
+                }),
+            None => Ok(None),
+        }
     }
 
-    fn recover_docs_from_text(&self, text: &[u8]) -> Vec<(Vec<u8>, RowId)> {
+    fn try_recover_docs_from_text(&self, text: &[u8]) -> crate::Result<RecoveredFmDocs> {
         let n = self.n as usize;
         let doc_count = self.doc_rids.len();
-        let mut docs = Vec::with_capacity(doc_count);
+        if doc_count > n {
+            return Err(crate::MongrelError::InvalidArgument(
+                "FM segment doc_count exceeds text length".into(),
+            ));
+        }
+        let mut docs: RecoveredFmDocs = Vec::new();
+        docs.try_reserve_exact(doc_count).map_err(|_| {
+            crate::MongrelError::ResourceLimitExceeded {
+                resource: "FM recovered document table",
+                requested: doc_count.saturating_mul(std::mem::size_of::<(Vec<u8>, RowId)>()),
+                limit: FM_MAX_COMBINED_TEXT_LEN,
+            }
+        })?;
         for i in 0..doc_count {
             let start = self.doc_start[i] as usize;
             let end_with_sep = if i + 1 < doc_count {
@@ -752,35 +843,75 @@ impl Built {
                 n.saturating_sub(1)
             };
             let end = end_with_sep.saturating_sub(1).max(start).min(n);
-            docs.push((text[start..end].to_vec(), self.doc_rids[i]));
+            let slice = &text[start..end];
+            let mut doc_bytes = Vec::new();
+            doc_bytes.try_reserve_exact(slice.len()).map_err(|_| {
+                crate::MongrelError::ResourceLimitExceeded {
+                    resource: "FM recovered document payload",
+                    requested: slice.len(),
+                    limit: FM_MAX_COMBINED_TEXT_LEN,
+                }
+            })?;
+            doc_bytes.extend_from_slice(slice);
+            docs.push((doc_bytes, self.doc_rids[i]));
         }
-        docs
+        Ok(docs)
     }
 
     /// Reconstruct `(doc_bytes, RowId)` from an already-validated BWT via a
-    /// linear O(N) LF-table pass (zero per-byte wavelet-tree `rank()` calls).
-    fn recover_docs(&self) -> Vec<(Vec<u8>, RowId)> {
+    /// fallible linear O(N) LF-table pass (`try_reserve_exact` everywhere, zero
+    /// per-byte wavelet-tree `rank()` calls).
+    fn try_recover_docs(&self) -> crate::Result<RecoveredFmDocs> {
         let n = self.n as usize;
         let doc_count = self.doc_rids.len();
         if doc_count == 0 || n == 0 || self.bwt.len() != n || self.c.len() != 256 {
-            return Vec::new();
+            return Ok(Vec::new());
+        }
+        if n > FM_MAX_COMBINED_TEXT_LEN || (self.primary_row as usize) >= n {
+            return Err(crate::MongrelError::InvalidArgument(
+                "FM segment bounds invalid during document recovery".into(),
+            ));
         }
         let mut next_pos = [0u32; 256];
         next_pos.copy_from_slice(&self.c);
-        let mut lf = Vec::with_capacity(n);
+        let mut lf = Vec::new();
+        lf.try_reserve_exact(n)
+            .map_err(|_| crate::MongrelError::ResourceLimitExceeded {
+                resource: "FM recovery LF table",
+                requested: n.saturating_mul(std::mem::size_of::<u32>()),
+                limit: FM_MAX_COMBINED_TEXT_LEN,
+            })?;
         for &ch in &self.bwt {
             let p = &mut next_pos[ch as usize];
             lf.push(*p);
             *p += 1;
         }
-        let mut text = vec![0u8; n];
+        let mut text = Vec::new();
+        text.try_reserve_exact(n)
+            .map_err(|_| crate::MongrelError::ResourceLimitExceeded {
+                resource: "FM recovery text buffer",
+                requested: n,
+                limit: FM_MAX_COMBINED_TEXT_LEN,
+            })?;
+        text.resize(n, 0u8);
         let mut r = self.primary_row as usize;
         for pos in (0..n).rev() {
+            if r >= n {
+                return Err(crate::MongrelError::InvalidArgument(
+                    "FM inverse-LF pointer out of bounds during recovery".into(),
+                ));
+            }
             let ch = self.bwt[r];
             text[pos] = ch;
             r = lf[r] as usize;
         }
-        self.recover_docs_from_text(&text)
+        drop(lf);
+        self.try_recover_docs_from_text(&text)
+    }
+
+    fn recover_docs(&self) -> RecoveredFmDocs {
+        self.try_recover_docs()
+            .unwrap_or_else(|e| panic!("FM document recovery failed: {e}"))
     }
 }
 
@@ -965,12 +1096,11 @@ impl PersistedFmSegment {
         Ok(Arc::new(seg))
     }
 
-    /// Read, validate, and recover raw documents in a single linear inverse-LF
-    /// pass (Wave 2 P1.6) without caching raw docs or warming `loaded`.
+    /// Read, verify on-disk section integrity, and recover raw documents in a
+    /// single linear inverse-LF pass (Wave 2 P1.6) without caching raw docs or
+    /// warming `loaded`. Always reads and validates the persisted section from
+    /// disk even if `loaded` was previously warmed by `locate()` (Wave 2 P1-05).
     fn decode_and_recover_docs(&self) -> crate::Result<Vec<(Vec<u8>, RowId)>> {
-        if let Some(seg) = self.loaded.get() {
-            return Ok(seg.docs());
-        }
         let raw = self.section_file.read_section(&self.section_desc)?;
         let snap: FmSegmentSnapshot = crate::global_idx::decode_bounded(&raw).ok_or_else(|| {
             crate::MongrelError::InvalidArgument(
@@ -984,11 +1114,7 @@ impl PersistedFmSegment {
             ));
         }
         match snap {
-            FmSegmentSnapshot::Built(built) => built.validate_and_recover_docs().ok_or_else(|| {
-                crate::MongrelError::InvalidArgument(
-                    "persisted FM segment failed structural/inverse-LF validation".into(),
-                )
-            }),
+            FmSegmentSnapshot::Built(built) => built.try_validate_and_recover_docs(),
             FmSegmentSnapshot::DocsOnly { docs } => {
                 if docs.is_empty()
                     || docs.iter().any(|(_, rid)| rid.0 >= u64::MAX - 1)
@@ -1186,7 +1312,7 @@ impl FrozenFmSegment {
 
     fn try_docs(&self) -> crate::Result<Vec<(Vec<u8>, RowId)>> {
         match self {
-            Self::Owned(seg) => Ok(seg.docs()),
+            Self::Owned(seg) => seg.try_docs(),
             Self::Persisted(p) => p.decode_and_recover_docs(),
         }
     }
@@ -1324,17 +1450,24 @@ impl FmSegment {
         self.approx_text_bytes
     }
 
+    /// Fallibly snapshot the source `(text, row_id)` documents, recovering
+    /// them from the BWT with fallible `try_reserve_exact` allocations if this
+    /// segment was loaded query-ready from a checkpoint.
+    pub(crate) fn try_docs(&self) -> crate::Result<Vec<(Vec<u8>, RowId)>> {
+        if let Some(docs) = &self.docs {
+            return Ok(docs.clone());
+        }
+        match self.built.lock().as_ref() {
+            Some(built) => built.try_recover_docs(),
+            None => Ok(Vec::new()),
+        }
+    }
+
     /// Snapshot the source `(text, row_id)` documents (recovering them from
     /// the BWT if this segment was loaded query-ready from a checkpoint).
     pub fn docs(&self) -> Vec<(Vec<u8>, RowId)> {
-        if let Some(docs) = &self.docs {
-            return docs.clone();
-        }
-        self.built
-            .lock()
-            .as_ref()
-            .map(Built::recover_docs)
-            .unwrap_or_default()
+        self.try_docs()
+            .unwrap_or_else(|e| panic!("FM document recovery failed: {e}"))
     }
 
     /// Rebuild from a document list. The build is deferred to the first query.
@@ -1367,7 +1500,9 @@ impl FmSegment {
         if built.sentinels_unique {
             Ok(Some(FmSegmentSnapshot::Built(built)))
         } else {
-            Ok(Some(FmSegmentSnapshot::DocsOnly { docs: self.docs() }))
+            Ok(Some(FmSegmentSnapshot::DocsOnly {
+                docs: self.try_docs()?,
+            }))
         }
     }
 
@@ -1767,12 +1902,12 @@ impl FmIndex {
                         }
                     }
                     FrozenFmSegment::Owned(seg) => {
-                        delta_docs.extend(seg.docs());
+                        delta_docs.extend(seg.try_docs()?);
                     }
                 }
             }
             if self.active.doc_count() > 0 {
-                delta_docs.extend(self.active.docs());
+                delta_docs.extend(self.active.try_docs()?);
             }
             if !delta_docs.is_empty() {
                 checked_fm_combined_text_len(&delta_docs)?;
@@ -1799,7 +1934,7 @@ impl FmIndex {
         for layer in self.frozen.iter() {
             let layer_docs = match layer {
                 FrozenFmSegment::Persisted(p) => p.decode_and_recover_docs()?,
-                FrozenFmSegment::Owned(seg) => seg.docs(),
+                FrozenFmSegment::Owned(seg) => seg.try_docs()?,
             };
             for (text, _) in &layer_docs {
                 let doc_bytes = text.len().checked_add(1).ok_or_else(|| {
@@ -1821,7 +1956,7 @@ impl FmIndex {
             all_docs.extend(layer_docs);
         }
         if self.active.doc_count() > 0 {
-            all_docs.extend(self.active.docs());
+            all_docs.extend(self.active.try_docs()?);
         }
         crate::catalog::inject_hook("fm.checkpoint_collapse.after_decode")?;
         let mut segments = Vec::new();
@@ -2008,6 +2143,15 @@ impl FmIndex {
     #[doc(hidden)]
     pub fn persisted_layer_count(&self) -> usize {
         self.frozen.iter().filter(|s| s.is_persisted()).count()
+    }
+
+    /// Number of persisted v8 FM segments whose lazy `loaded` cache has been
+    /// initialized in memory (0 while segments remain lazily un-materialized).
+    pub fn persisted_loaded_count(&self) -> usize {
+        self.frozen
+            .iter()
+            .filter(|s| matches!(s, FrozenFmSegment::Persisted(p) if p.loaded.get().is_some()))
+            .count()
     }
 
     #[cfg(test)]
@@ -3042,6 +3186,109 @@ mod tests {
             let mut bad_bwt = built.clone();
             bad_bwt.bwt[0] = bad_bwt.bwt[0].wrapping_add(1);
             assert!(bad_bwt.validate_and_recover_docs().is_none());
+
+            // 4. Fallible `try_recover_docs` rejects invalid bounds cleanly with Err
+            //    instead of panicking/aborting (Wave 2 P0-03).
+            let mut bad_primary = built.clone();
+            bad_primary.primary_row = bad_primary.n;
+            assert!(bad_primary.try_recover_docs().is_err());
         }
+    }
+
+    #[test]
+    fn persisted_fm_warm_locate_still_verifies_disk_on_checkpoint_collapse() {
+        // Wave 2 P1-05: warming `PersistedFmSegment::loaded` via `locate()`
+        // MUST NOT bypass persisted-section disk/checksum/structural
+        // verification when `try_docs()` or checkpoint collapse runs.
+        use crate::global_idx::{self, IndexSnapshot};
+        use crate::index::HotIndex;
+        use crate::schema::{
+            ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema, TypeId,
+        };
+        use std::collections::HashMap;
+
+        let dir = tempfile::tempdir().unwrap();
+        let schema = Schema {
+            schema_id: 9,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "body".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![IndexDef {
+                name: "fm_body".into(),
+                column_id: 2,
+                kind: IndexKind::FmIndex,
+                predicate: None,
+                options: IndexOptions::default(),
+            }],
+            colocation: Vec::new(),
+            constraints: Default::default(),
+            clustered: false,
+        };
+
+        let mut base = FmIndex::new();
+        base.insert(b"hello warm persisted fm world".to_vec(), RowId(1));
+        let mut fm_map = HashMap::new();
+        fm_map.insert(2u16, base);
+        let hot = HotIndex::new();
+        let bitmap = HashMap::new();
+        let ann = HashMap::new();
+        let sparse = HashMap::new();
+        let minhash = HashMap::new();
+        let learned_range = HashMap::new();
+        global_idx::write_atomic_with_schema(
+            dir.path(),
+            11,
+            schema.schema_id,
+            1,
+            IndexSnapshot {
+                hot: &hot,
+                bitmap: &bitmap,
+                ann: &ann,
+                fm: &fm_map,
+                sparse: &sparse,
+                minhash: &minhash,
+                learned_range: &learned_range,
+            },
+            None,
+        )
+        .unwrap();
+
+        let loaded = global_idx::read(dir.path(), 11, &schema, None)
+            .unwrap()
+            .expect("v8 checkpoint must load");
+        let fm = loaded.fm.get(&2).expect("fm column 2 present");
+
+        // Warm `loaded` via `try_locate()`.
+        assert_eq!(fm.try_locate(b"persisted").unwrap(), vec![RowId(1)]);
+        assert_eq!(fm.persisted_loaded_count(), 1);
+        assert_eq!(fm.persisted_init_invocations(), 1);
+
+        // Corrupt the on-disk global.idx section bytes AFTER warming `loaded`.
+        let idx_path = dir.path().join("_idx").join("global.idx");
+        let mut bytes = std::fs::read(&idx_path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&idx_path, bytes).unwrap();
+
+        // `try_docs()` MUST fail closed on the corrupted persisted section!
+        assert!(
+            fm.try_docs().is_err(),
+            "warm loaded segment must NOT bypass on-disk section integrity check on recovery"
+        );
     }
 }

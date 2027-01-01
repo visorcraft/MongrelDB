@@ -462,7 +462,7 @@ fn decode_hex_key(hex: &str) -> Option<[u8; 32]> {
 /// [`PageCache`] above holds raw (ciphertext) page bytes; this second layer
 /// caches the post-decompress, post-decrypt typed page so a repeat scan skips
 /// decode entirely. Pages are immutable per `(run_id, column_id, page_seq)`
-/// identity (keyed via [`crate::sorted_run::page_cache_key`]), so there is no
+/// identity (keyed via [`crate::sorted_run::page_cache_key_with_identity`]), so there is no
 /// MVCC/invalidation concern — runs never change, and a rewritten page lives in
 /// a different run (different id) and simply misses here.
 ///
@@ -479,7 +479,7 @@ struct DecodedEntry {
 /// page so repeat lookups and scans skip decode entirely.
 ///
 /// Pages are immutable per `(table_id, run_id, column_id, page_seq)` identity
-/// (keyed via [`crate::sorted_run::page_cache_key`]), so there is no
+/// (keyed via [`crate::sorted_run::page_cache_key_with_identity`]), so there is no
 /// MVCC/invalidation concern — runs never change, and rewritten pages live in
 /// different runs and simply miss here.
 ///
@@ -623,13 +623,32 @@ impl DecodedPageCache {
             return;
         }
         let existing_meta = self.map.get(&key).map(|e| (e.size, e.protected));
+        let protected_budget = self.protected_budget_bytes();
         if !protected {
             let protected_after_replace = match existing_meta {
                 Some((old_size, true)) => self.protected_bytes.saturating_sub(old_size),
                 _ => self.protected_bytes,
             };
-            let shielded = protected_after_replace.min(self.protected_budget_bytes());
-            let max_ordinary = self.capacity_bytes.saturating_sub(shielded);
+            // Compute the minimum protected byte floor that MUST remain intact
+            // after trimming any excess protected entries above
+            // `protected_budget` (Wave 2 P2-01: never allow a whole-page
+            // eviction to wipe a sole oversized SYS_* metadata page to 0).
+            let mut min_kept_protected = protected_after_replace;
+            if min_kept_protected > protected_budget {
+                let mut rem = min_kept_protected;
+                for pk in &self.protected_ring {
+                    if pk == &key {
+                        continue;
+                    }
+                    if let Some(entry) = self.map.get(pk) {
+                        if rem.saturating_sub(entry.size) >= protected_budget {
+                            rem = rem.saturating_sub(entry.size);
+                        }
+                    }
+                }
+                min_kept_protected = rem;
+            }
+            let max_ordinary = self.capacity_bytes.saturating_sub(min_kept_protected);
             if size > max_ordinary {
                 return;
             }
@@ -648,16 +667,15 @@ impl DecodedPageCache {
                 Self::remove_key_from_ring(&mut self.ordinary_ring, &mut self.ordinary_hand, &key);
             }
         }
-        let protected_budget = self.protected_budget_bytes();
         while self.used_bytes.saturating_add(size) > self.capacity_bytes {
             if self.clock_step_ordinary() {
                 continue;
             }
-            if protected || self.protected_bytes > protected_budget {
+            if protected {
                 if !self.clock_step_protected() {
                     break;
                 }
-            } else {
+            } else if !self.clock_step_protected_above_floor(protected_budget) {
                 break;
             }
         }
@@ -751,6 +769,65 @@ impl DecodedPageCache {
         )
     }
 
+    /// Evict one protected entry ONLY when doing so keeps `protected_bytes >=
+    /// floor_bytes` (so ordinary payload pages can never wipe a sole oversized
+    /// `SYS_*` visibility page down to 0 bytes).
+    fn clock_step_protected_above_floor(&mut self, floor_bytes: u64) -> bool {
+        if self.protected_ring.is_empty() || self.protected_bytes <= floor_bytes {
+            return false;
+        }
+        let len = self.protected_ring.len();
+        let mut fallback_idx: Option<usize> = None;
+        for _ in 0..len.saturating_mul(2) {
+            let idx = self.protected_hand % self.protected_ring.len();
+            let key = self.protected_ring[idx];
+            let Some(entry) = self.map.get(&key) else {
+                self.protected_ring.swap_remove(idx);
+                self.protected_hand = if self.protected_ring.is_empty() {
+                    0
+                } else {
+                    idx % self.protected_ring.len()
+                };
+                return true;
+            };
+            if self.protected_bytes.saturating_sub(entry.size) < floor_bytes {
+                self.protected_hand = (idx + 1) % self.protected_ring.len();
+                continue;
+            }
+            if entry.ref_bit.swap(false, Ordering::Relaxed) {
+                fallback_idx.get_or_insert(idx);
+                self.protected_hand = (idx + 1) % self.protected_ring.len();
+                continue;
+            }
+            let key = self.protected_ring.swap_remove(idx);
+            if let Some(removed) = self.map.remove(&key) {
+                self.protected_bytes = self.protected_bytes.saturating_sub(removed.size);
+                self.used_bytes = self.used_bytes.saturating_sub(removed.size);
+            }
+            self.protected_hand = if self.protected_ring.is_empty() {
+                0
+            } else {
+                idx % self.protected_ring.len()
+            };
+            return true;
+        }
+        if let Some(idx) = fallback_idx {
+            let idx = idx % self.protected_ring.len();
+            let key = self.protected_ring.swap_remove(idx);
+            if let Some(removed) = self.map.remove(&key) {
+                self.protected_bytes = self.protected_bytes.saturating_sub(removed.size);
+                self.used_bytes = self.used_bytes.saturating_sub(removed.size);
+            }
+            self.protected_hand = if self.protected_ring.is_empty() {
+                0
+            } else {
+                idx % self.protected_ring.len()
+            };
+            return true;
+        }
+        false
+    }
+
     /// Reclaim one entry for governor pressure: ordinary payload entries are
     /// shed first, falling back to protected metadata only when ordinary is
     /// empty so governor caps remain strictly enforceable.
@@ -797,20 +874,6 @@ impl DecodedPageCache {
     pub fn used_bytes(&self) -> u64 {
         self.used_bytes
     }
-}
-
-/// Associated cached value type enabling lock-free single-flight coalescing on
-/// [`Sharded<T>`].
-pub trait ShardedCacheValue {
-    type Value: Clone + Send + Sync + 'static;
-}
-
-impl ShardedCacheValue for PageCache {
-    type Value = bytes::Bytes;
-}
-
-impl ShardedCacheValue for DecodedPageCache {
-    type Value = std::sync::Arc<crate::columnar::NativeColumn>;
 }
 
 #[derive(Clone)]
@@ -872,16 +935,19 @@ impl<V: Clone> Drop for LeaderGuard<'_, V> {
     }
 }
 
-/// Sharded, panic-safe, deadlock-free single-flight coalescer for immutable
-/// cold page decodes (Wave 2 P1.4).
+/// Sharded, panic-safe, cancellation-aware single-flight coalescer for
+/// immutable cold page decodes (Wave 2 P1.4).
 ///
 /// Only one leader thread runs `compute` per in-flight key; concurrent cold
-/// misses wait on a `Condvar` and receive a clone of the leader's decoded
-/// value (`coalesced = true`). If the leader returns `Err` or unwinds on panic,
-/// every waiter wakes immediately and runs one independent fallback so errors
-/// are never swallowed and threads never deadlock.
+/// misses wait on a `Condvar` (polling caller cancellation/deadlines every
+/// 5 ms) and receive a clone of the leader's decoded value (`coalesced = true`).
+/// If the leader returns `Err` or unwinds on panic, every waiter wakes
+/// immediately and runs one independent fallback so errors are never swallowed
+/// and threads never deadlock.
 pub struct SingleFlight<V: Clone> {
     shards: Vec<FlightShard<V>>,
+    #[cfg(test)]
+    waiters_joined: std::sync::atomic::AtomicUsize,
 }
 
 impl<V: Clone> SingleFlight<V> {
@@ -890,7 +956,11 @@ impl<V: Clone> SingleFlight<V> {
         let shards = (0..count)
             .map(|_| parking_lot::Mutex::new(HashMap::new()))
             .collect();
-        Self { shards }
+        Self {
+            shards,
+            #[cfg(test)]
+            waiters_joined: std::sync::atomic::AtomicUsize::new(0),
+        }
     }
 
     fn idx(&self, key: &[u8; 32]) -> usize {
@@ -900,16 +970,28 @@ impl<V: Clone> SingleFlight<V> {
 
     /// Return `(value, coalesced)` where `coalesced == true` iff this caller
     /// waited on another thread's in-flight decode and reused its output.
-    pub fn get_or_try_init<E>(
+    ///
+    /// Waiters honor both an explicit `control` and any thread-local active
+    /// [`crate::ExecutionControl`] scope, exiting within `<= 5 ms` on
+    /// cancellation or deadline expiration without disturbing the leader.
+    pub fn get_or_try_init<E: From<crate::MongrelError>>(
         &self,
         key: [u8; 32],
+        control: Option<&crate::ExecutionControl>,
         mut try_cache_get: impl FnMut() -> Option<V>,
         mut peek_cache: impl FnMut() -> Option<V>,
         mut compute: impl FnMut() -> Result<Option<V>, E>,
     ) -> Result<(Option<V>, bool), E> {
+        let check_control = || -> Result<(), E> {
+            match control {
+                Some(c) => c.checkpoint().map_err(E::from),
+                None => crate::ExecutionControl::current_checkpoint().map_err(E::from),
+            }
+        };
         if let Some(val) = try_cache_get() {
             return Ok((Some(val), false));
         }
+        check_control()?;
         let shard = &self.shards[self.idx(&key)];
         enum Role<V> {
             Leader(std::sync::Arc<FlightSlot<V>>),
@@ -918,6 +1000,8 @@ impl<V: Clone> SingleFlight<V> {
         let role = {
             let mut map = shard.lock();
             if let Some(existing) = map.get(&key) {
+                #[cfg(test)]
+                self.waiters_joined.fetch_add(1, Ordering::AcqRel);
                 Role::Waiter(std::sync::Arc::clone(existing))
             } else {
                 let slot = std::sync::Arc::new(FlightSlot {
@@ -959,7 +1043,16 @@ impl<V: Clone> SingleFlight<V> {
                 let outcome = {
                     let mut state = slot.state.lock();
                     while matches!(*state, FlightState::InProgress) {
-                        slot.cvar.wait(&mut state);
+                        check_control()?;
+                        let wait = control
+                            .and_then(crate::ExecutionControl::remaining_duration)
+                            .or_else(crate::ExecutionControl::current_remaining_duration)
+                            .unwrap_or(std::time::Duration::from_millis(5))
+                            .min(std::time::Duration::from_millis(5));
+                        if wait.is_zero() {
+                            check_control()?;
+                        }
+                        slot.cvar.wait_for(&mut state, wait);
                     }
                     state.clone()
                 };
@@ -967,6 +1060,7 @@ impl<V: Clone> SingleFlight<V> {
                     FlightState::Completed(val) => Ok((Some(val), true)),
                     FlightState::Skipped => Ok((None, false)),
                     FlightState::Failed => {
+                        check_control()?;
                         if let Some(val) = peek_cache() {
                             return Ok((Some(val), false));
                         }
@@ -982,15 +1076,19 @@ impl<V: Clone> SingleFlight<V> {
     pub(crate) fn inflight_len(&self) -> usize {
         self.shards.iter().map(|s| s.lock().len()).sum()
     }
+
+    #[cfg(test)]
+    pub(crate) fn waiters_joined(&self) -> usize {
+        self.waiters_joined.load(Ordering::Acquire)
+    }
 }
 
 /// A sharded mutex wrapper for the page caches. Each key routes to one of `N`
 /// independent shards (each with its own lock), so concurrent rayon workers
 /// probing different keys rarely contend on the same lock. A `try_lock` that
 /// fails under contention is counted as a try-lock-miss. (§5.8)
-pub struct Sharded<T: ShardedCacheValue> {
+pub struct Sharded<T> {
     shards: Vec<parking_lot::Mutex<T>>,
-    single_flight: SingleFlight<T::Value>,
     try_lock_misses: AtomicU64,
 }
 
@@ -998,7 +1096,7 @@ pub struct Sharded<T: ShardedCacheValue> {
 /// overhead. Each shard gets `total_capacity / SHARDS` of the budget.
 pub const CACHE_SHARDS: usize = 16;
 
-impl<T: ShardedCacheValue> Sharded<T> {
+impl<T> Sharded<T> {
     pub fn new(n_shards: usize, make: impl FnMut() -> T) -> Self {
         let mut make = make;
         let shards = (0..n_shards)
@@ -1006,13 +1104,8 @@ impl<T: ShardedCacheValue> Sharded<T> {
             .collect();
         Self {
             shards,
-            single_flight: SingleFlight::new(CACHE_SHARDS),
             try_lock_misses: AtomicU64::new(0),
         }
-    }
-
-    pub fn single_flight(&self) -> &SingleFlight<T::Value> {
-        &self.single_flight
     }
 
     fn idx(&self, key: &[u8; 32]) -> usize {
@@ -1627,6 +1720,30 @@ mod tests {
         assert!(cache.try_get(&sys_a).is_some());
         assert!(cache.try_get(&sys_b).is_some());
 
+        // Sole oversized protected entry (> protected_budget) MUST NOT be
+        // evicted down to 0 bytes by an ordinary payload insert (Wave 2 P2-01).
+        let mut sole_cache = DecodedPageCache::new(cap); // protected_budget = 1024
+        let sole_sys = [0xD1u8; 32];
+        sole_cache.insert_with_priority(sole_sys, make_col(1600), true);
+        assert!(sole_cache.protected_used_bytes() > sole_cache.protected_budget_bytes());
+        // Ordinary 3000 B fits `cap - protected_budget` (3072) but would wipe
+        // `sole_sys` to 0 bytes; must be rejected!
+        sole_cache.insert_with_priority([0xD2u8; 32], make_col(3000), false);
+        assert!(
+            sole_cache.try_get(&sole_sys).is_some(),
+            "sole oversized protected SYS_* page must never be wiped to 0 by ordinary churn"
+        );
+        // With a second protected entry (total ~2800 B), ordinary 2000 B trims
+        // only one protected entry and keeps protected_used_bytes >= budget.
+        let second_sys = [0xD3u8; 32];
+        sole_cache.insert_with_priority(second_sys, make_col(1200), true);
+        sole_cache.insert_with_priority([0xD4u8; 32], make_col(2000), false);
+        assert!(
+            sole_cache.protected_used_bytes() >= sole_cache.protected_budget_bytes(),
+            "protected reservation floor must stay intact: {}",
+            sole_cache.protected_used_bytes()
+        );
+
         // Governor reclamation evicts ordinary first, then protected when forced down to 0.
         let ord_before = cache.ordinary_bytes;
         assert!(ord_before > 0);
@@ -1645,32 +1762,58 @@ mod tests {
     }
 
     #[test]
-    fn single_flight_coalesces_concurrent_misses_and_handles_error_and_panic() {
-        use std::sync::atomic::AtomicUsize;
-        use std::sync::{Arc, Barrier};
+    fn sharded_wrapper_accepts_arbitrary_unbounded_types() {
+        // Wave 2 P1-06: `pub struct Sharded<T>` must stay completely unbounded.
+        let sharded: Sharded<HashMap<u32, u32>> = Sharded::new(4, HashMap::new);
+        let key = [0x11u8; 32];
+        sharded.lock(&key).insert(7, 42);
+        assert_eq!(sharded.lock(&key).get(&7), Some(&42));
+    }
 
-        // 1. 24 threads miss the same cold key behind a barrier -> compute runs ONCE.
+    #[test]
+    fn single_flight_coalesces_deterministically_and_honors_cancel_error_and_panic() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let wait_until_waiters = |sf: &SingleFlight<Arc<Vec<u8>>>, target: usize| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while sf.waiters_joined() < target {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for {target} single-flight waiters (got {})",
+                    sf.waiters_joined()
+                );
+                std::thread::yield_now();
+            }
+        };
+
+        // 1. Deterministic 24-thread coalesce: leader holds on a condvar until
+        //    all 23 waiters are confirmed registered -> compute runs ONCE.
         let sf = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
-        let barrier = Arc::new(Barrier::new(24));
         let compute_calls = Arc::new(AtomicUsize::new(0));
         let coalesced_count = Arc::new(AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
         let key = [0x42u8; 32];
         let handles: Vec<_> = (0..24)
             .map(|_| {
                 let sf = Arc::clone(&sf);
-                let barrier = Arc::clone(&barrier);
                 let compute_calls = Arc::clone(&compute_calls);
                 let coalesced_count = Arc::clone(&coalesced_count);
+                let release = Arc::clone(&release);
                 std::thread::spawn(move || {
-                    barrier.wait();
                     let (val, coalesced) = sf
-                        .get_or_try_init::<&'static str>(
+                        .get_or_try_init::<crate::MongrelError>(
                             key,
+                            None,
                             || None,
                             || None,
                             || {
                                 compute_calls.fetch_add(1, Ordering::SeqCst);
-                                std::thread::sleep(std::time::Duration::from_millis(25));
+                                let (lock, cvar) = &*release;
+                                let mut go = lock.lock().unwrap();
+                                while !*go {
+                                    go = cvar.wait(go).unwrap();
+                                }
                                 Ok(Some(Arc::new(vec![7u8; 64])))
                             },
                         )
@@ -1682,96 +1825,282 @@ mod tests {
                 })
             })
             .collect();
+        wait_until_waiters(&sf, 23);
+        {
+            let (lock, cvar) = &*release;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
         for h in handles {
-            let v = h.join().unwrap();
-            assert_eq!(v.as_slice(), &[7u8; 64]);
+            assert_eq!(h.join().unwrap().as_slice(), &[7u8; 64]);
         }
         assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
         assert_eq!(coalesced_count.load(Ordering::SeqCst), 23);
         assert_eq!(sf.inflight_len(), 0);
 
-        // 2. Leader error fails closed for every waiter without deadlock.
-        let err_barrier = Arc::new(Barrier::new(8));
+        // 2. Waiter cancellation + deadline (both explicit & thread-local scope)
+        //    wake cleanly WITHOUT cancelling the leader or healthy waiters (P1-04).
+        let sf_cancel = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
+        let cancel_key = [0x43u8; 32];
+        let leader_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let leader_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let leader_handle = {
+            let sf = Arc::clone(&sf_cancel);
+            let entered = Arc::clone(&leader_entered);
+            let rel = Arc::clone(&leader_release);
+            std::thread::spawn(move || {
+                sf.get_or_try_init::<crate::MongrelError>(
+                    cancel_key,
+                    None,
+                    || None,
+                    || None,
+                    || {
+                        {
+                            let (l, cv) = &*entered;
+                            *l.lock().unwrap() = true;
+                            cv.notify_all();
+                        }
+                        let (l, cv) = &*rel;
+                        let mut go = l.lock().unwrap();
+                        while !*go {
+                            go = cv.wait(go).unwrap();
+                        }
+                        Ok(Some(Arc::new(vec![5u8; 32])))
+                    },
+                )
+            })
+        };
+        {
+            let (l, cv) = &*leader_entered;
+            let mut started = l.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+        let explicit_ctrl = crate::ExecutionControl::new(None);
+        let explicit_waiter = {
+            let sf = Arc::clone(&sf_cancel);
+            let ctrl = explicit_ctrl.clone();
+            std::thread::spawn(move || {
+                sf.get_or_try_init::<crate::MongrelError>(
+                    cancel_key,
+                    Some(&ctrl),
+                    || None,
+                    || None,
+                    || unreachable!("waiter should not become leader"),
+                )
+            })
+        };
+        let tls_ctrl = crate::ExecutionControl::new(None);
+        let tls_waiter = {
+            let sf = Arc::clone(&sf_cancel);
+            let ctrl = tls_ctrl.clone();
+            std::thread::spawn(move || {
+                let _scope = crate::ExecutionControl::enter_opt(Some(&ctrl));
+                sf.get_or_try_init::<crate::MongrelError>(
+                    cancel_key,
+                    None,
+                    || None,
+                    || None,
+                    || unreachable!("waiter should not become leader"),
+                )
+            })
+        };
+        let deadline_ctrl =
+            crate::ExecutionControl::with_timeout(std::time::Duration::from_millis(20));
+        let deadline_waiter = {
+            let sf = Arc::clone(&sf_cancel);
+            std::thread::spawn(move || {
+                sf.get_or_try_init::<crate::MongrelError>(
+                    cancel_key,
+                    Some(&deadline_ctrl),
+                    || None,
+                    || None,
+                    || unreachable!("waiter should not become leader"),
+                )
+            })
+        };
+        let healthy_waiter = {
+            let sf = Arc::clone(&sf_cancel);
+            std::thread::spawn(move || {
+                sf.get_or_try_init::<crate::MongrelError>(
+                    cancel_key,
+                    None,
+                    || None,
+                    || None,
+                    || unreachable!("healthy waiter should coalesce"),
+                )
+            })
+        };
+        wait_until_waiters(&sf_cancel, 4);
+        explicit_ctrl.cancel(crate::CancellationReason::ClientRequest);
+        tls_ctrl.cancel(crate::CancellationReason::ClientRequest);
+        assert!(matches!(
+            explicit_waiter.join().unwrap(),
+            Err(crate::MongrelError::Cancelled)
+        ));
+        assert!(matches!(
+            tls_waiter.join().unwrap(),
+            Err(crate::MongrelError::Cancelled)
+        ));
+        assert!(matches!(
+            deadline_waiter.join().unwrap(),
+            Err(crate::MongrelError::DeadlineExceeded)
+        ));
+        // Leader and healthy waiter STILL succeed cleanly!
+        {
+            let (l, cv) = &*leader_release;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        assert_eq!(
+            leader_handle.join().unwrap().unwrap().0.unwrap().as_slice(),
+            &[5u8; 32]
+        );
+        let (h_val, h_coalesced) = healthy_waiter.join().unwrap().unwrap();
+        assert!(h_coalesced);
+        assert_eq!(h_val.unwrap().as_slice(), &[5u8; 32]);
+        assert_eq!(sf_cancel.inflight_len(), 0);
+
+        // 3. Deterministic leader error: 7 waiters register before leader fails.
+        let sf_err = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
+        let err_release = Arc::new((Mutex::new(false), Condvar::new()));
         let err_key = [0x99u8; 32];
         let err_handles: Vec<_> = (0..8)
             .map(|_| {
-                let sf = Arc::clone(&sf);
-                let barrier = Arc::clone(&err_barrier);
+                let sf = Arc::clone(&sf_err);
+                let rel = Arc::clone(&err_release);
                 std::thread::spawn(move || {
-                    barrier.wait();
-                    sf.get_or_try_init::<&'static str>(
+                    sf.get_or_try_init::<crate::MongrelError>(
                         err_key,
+                        None,
                         || None,
                         || None,
                         || {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
-                            Err("corrupt page")
+                            let (l, cv) = &*rel;
+                            let mut go = l.lock().unwrap();
+                            while !*go {
+                                go = cv.wait(go).unwrap();
+                            }
+                            Err(crate::MongrelError::InvalidArgument("corrupt page".into()))
                         },
                     )
                 })
             })
             .collect();
-        for h in err_handles {
-            assert_eq!(h.join().unwrap(), Err("corrupt page"));
+        wait_until_waiters(&sf_err, 7);
+        {
+            let (l, cv) = &*err_release;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
         }
-        assert_eq!(sf.inflight_len(), 0);
+        for h in err_handles {
+            assert!(matches!(
+                h.join().unwrap(),
+                Err(crate::MongrelError::InvalidArgument(_))
+            ));
+        }
+        assert_eq!(sf_err.inflight_len(), 0);
 
-        // 3. Leader panic wakes waiters cleanly (zero deadlock) and waiters recover.
+        // 4. Deterministic leader panic: waiter joins before leader unwinds,
+        //    wakes cleanly without deadlock, and recovers via fallback.
+        let sf_panic = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
         let panic_key = [0x77u8; 32];
-        let panic_started = Arc::new(Barrier::new(2));
-        let sf_leader = Arc::clone(&sf);
-        let started_leader = Arc::clone(&panic_started);
-        let leader = std::thread::spawn(move || {
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let _ = sf_leader.get_or_try_init::<&'static str>(
-                    panic_key,
-                    || None,
-                    || None,
-                    || {
-                        started_leader.wait();
-                        std::thread::sleep(std::time::Duration::from_millis(15));
-                        panic!("simulated leader panic");
-                    },
-                );
-            }))
-        });
-        panic_started.wait();
-        let waiter_res = sf
-            .get_or_try_init::<&'static str>(
-                panic_key,
-                || None,
-                || None,
-                || Ok(Some(Arc::new(vec![9u8; 16]))),
-            )
-            .expect("waiter recovers after leader panic");
-        assert_eq!(waiter_res.0.unwrap().as_slice(), &[9u8; 16]);
-        assert!(leader.join().unwrap().is_err(), "leader panic observed");
-        assert_eq!(sf.inflight_len(), 0);
-
-        // 4. Bypass (`Ok(None)`) wakes waiters cleanly with `(None, false)`.
-        let skip_key = [0x55u8; 32];
-        let skip_barrier = Arc::new(Barrier::new(4));
-        let skip_handles: Vec<_> = (0..4)
-            .map(|_| {
-                let sf = Arc::clone(&sf);
-                let barrier = Arc::clone(&skip_barrier);
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    sf.get_or_try_init::<&'static str>(
-                        skip_key,
+        let panic_entered = Arc::new((Mutex::new(false), Condvar::new()));
+        let panic_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let leader = {
+            let sf = Arc::clone(&sf_panic);
+            let entered = Arc::clone(&panic_entered);
+            let rel = Arc::clone(&panic_release);
+            std::thread::spawn(move || {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _ = sf.get_or_try_init::<crate::MongrelError>(
+                        panic_key,
+                        None,
                         || None,
                         || None,
                         || {
-                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            {
+                                let (l, cv) = &*entered;
+                                *l.lock().unwrap() = true;
+                                cv.notify_all();
+                            }
+                            let (l, cv) = &*rel;
+                            let mut go = l.lock().unwrap();
+                            while !*go {
+                                go = cv.wait(go).unwrap();
+                            }
+                            panic!("simulated leader panic");
+                        },
+                    );
+                }))
+            })
+        };
+        {
+            let (l, cv) = &*panic_entered;
+            let mut started = l.lock().unwrap();
+            while !*started {
+                started = cv.wait(started).unwrap();
+            }
+        }
+        let waiter = {
+            let sf = Arc::clone(&sf_panic);
+            std::thread::spawn(move || {
+                sf.get_or_try_init::<crate::MongrelError>(
+                    panic_key,
+                    None,
+                    || None,
+                    || None,
+                    || Ok(Some(Arc::new(vec![9u8; 16]))),
+                )
+            })
+        };
+        wait_until_waiters(&sf_panic, 1);
+        {
+            let (l, cv) = &*panic_release;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        let waiter_res = waiter.join().unwrap().expect("waiter recovers after panic");
+        assert_eq!(waiter_res.0.unwrap().as_slice(), &[9u8; 16]);
+        assert!(leader.join().unwrap().is_err(), "leader panic observed");
+        assert_eq!(sf_panic.inflight_len(), 0);
+
+        // 5. Deterministic bypass (`Ok(None)`) wakes waiters with `(None, false)`.
+        let sf_skip = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
+        let skip_key = [0x55u8; 32];
+        let skip_release = Arc::new((Mutex::new(false), Condvar::new()));
+        let skip_handles: Vec<_> = (0..4)
+            .map(|_| {
+                let sf = Arc::clone(&sf_skip);
+                let rel = Arc::clone(&skip_release);
+                std::thread::spawn(move || {
+                    sf.get_or_try_init::<crate::MongrelError>(
+                        skip_key,
+                        None,
+                        || None,
+                        || None,
+                        || {
+                            let (l, cv) = &*rel;
+                            let mut go = l.lock().unwrap();
+                            while !*go {
+                                go = cv.wait(go).unwrap();
+                            }
                             Ok(None)
                         },
                     )
                 })
             })
             .collect();
-        for h in skip_handles {
-            assert_eq!(h.join().unwrap(), Ok((None, false)));
+        wait_until_waiters(&sf_skip, 3);
+        {
+            let (l, cv) = &*skip_release;
+            *l.lock().unwrap() = true;
+            cv.notify_all();
         }
-        assert_eq!(sf.inflight_len(), 0);
+        for h in skip_handles {
+            assert!(matches!(h.join().unwrap(), Ok((None, false))));
+        }
+        assert_eq!(sf_skip.inflight_len(), 0);
     }
 }

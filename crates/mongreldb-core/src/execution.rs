@@ -1,9 +1,34 @@
 //! Shared cooperative cancellation and deadline control.
 
 use crate::{MongrelError, Result};
+use std::cell::RefCell;
 use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+thread_local! {
+    static ACTIVE_EXECUTION_CONTROL: RefCell<Option<ExecutionControl>> = const { RefCell::new(None) };
+}
+
+/// RAII scope guard binding an [`ExecutionControl`] on the current thread so
+/// deeply nested blocking primitives (e.g., cold-page single-flight waits)
+/// observe caller cancellation and deadlines without threading an extra
+/// parameter through every internal read helper.
+pub(crate) struct ExecutionControlScope {
+    prev: Option<ExecutionControl>,
+    active: bool,
+}
+
+impl Drop for ExecutionControlScope {
+    fn drop(&mut self) {
+        if self.active {
+            let prev = self.prev.take();
+            ACTIVE_EXECUTION_CONTROL.with(|slot| {
+                *slot.borrow_mut() = prev;
+            });
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -153,6 +178,37 @@ impl ExecutionControl {
             CancellationReason::Deadline => Err(MongrelError::DeadlineExceeded),
             _ => Err(MongrelError::Cancelled),
         }
+    }
+
+    /// Bind an optional [`ExecutionControl`] on the current thread until the
+    /// returned RAII guard drops (restoring any outer scope).
+    pub(crate) fn enter_opt(control: Option<&Self>) -> ExecutionControlScope {
+        let Some(control) = control else {
+            return ExecutionControlScope {
+                prev: None,
+                active: false,
+            };
+        };
+        let prev = ACTIVE_EXECUTION_CONTROL.with(|slot| slot.borrow_mut().replace(control.clone()));
+        ExecutionControlScope { prev, active: true }
+    }
+
+    /// Check the active thread-local [`ExecutionControl`] (if any) for
+    /// cancellation or deadline expiration.
+    pub(crate) fn current_checkpoint() -> Result<()> {
+        ACTIVE_EXECUTION_CONTROL.with(|slot| {
+            let guard = slot.borrow();
+            match guard.as_ref() {
+                Some(control) => control.checkpoint(),
+                None => Ok(()),
+            }
+        })
+    }
+
+    /// Remaining time until the active thread-local deadline, if any.
+    pub(crate) fn current_remaining_duration() -> Option<Duration> {
+        ACTIVE_EXECUTION_CONTROL
+            .with(|slot| slot.borrow().as_ref().and_then(Self::remaining_duration))
     }
 
     pub async fn cancelled(&self) {
