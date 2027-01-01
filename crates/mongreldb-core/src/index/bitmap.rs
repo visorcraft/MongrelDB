@@ -9,8 +9,36 @@ use roaring::{RoaringBitmap, RoaringTreemap};
 use std::collections::HashMap;
 use std::sync::Arc;
 
-type BitmapLayer = HashMap<Vec<u8>, RoaringBitmap>;
-type HighBitmapLayer = HashMap<Vec<u8>, RoaringTreemap>;
+/// Immutable delta segment for 32-bit `RowId`s: tracks both additions and
+/// removals so [`BitmapIndex::remove`] never deep-clones a large frozen base
+/// map (Wave 2 P1.5) and [`BitmapIndex::seal`] merges only bounded small
+/// delta suffixes (Wave 2 P1.3).
+#[derive(Clone, Default)]
+struct BitmapSegment {
+    added: HashMap<Vec<u8>, RoaringBitmap>,
+    removed: HashMap<Vec<u8>, RoaringBitmap>,
+    approx_entries: usize,
+}
+
+impl BitmapSegment {
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
+
+/// Immutable delta segment for 64-bit `RowId`s (`> u32::MAX`).
+#[derive(Clone, Default)]
+struct HighBitmapSegment {
+    added: HashMap<Vec<u8>, RoaringTreemap>,
+    removed: HashMap<Vec<u8>, RoaringTreemap>,
+    approx_entries: usize,
+}
+
+impl HighBitmapSegment {
+    fn is_empty(&self) -> bool {
+        self.added.is_empty() && self.removed.is_empty()
+    }
+}
 
 /// Distinct 4-byte prefix for keys containing 64-bit `RowId`s (`> u32::MAX`).
 /// Standard `RoaringBitmap` serialized streams always begin with little-endian
@@ -25,10 +53,10 @@ const BITMAP_TREEMAP_MAGIC: &[u8; 4] = b"RT64";
 /// into sharded 64-bit `RoaringTreemap` layers seamlessly.
 #[derive(Clone)]
 pub struct BitmapIndex {
-    frozen: Arc<Vec<Arc<BitmapLayer>>>,
-    active: BitmapLayer,
-    high_frozen: Arc<Vec<Arc<HighBitmapLayer>>>,
-    high_active: HighBitmapLayer,
+    frozen: Arc<Vec<Arc<BitmapSegment>>>,
+    active: BitmapSegment,
+    high_frozen: Arc<Vec<Arc<HighBitmapSegment>>>,
+    high_active: HighBitmapSegment,
 }
 
 impl Default for BitmapIndex {
@@ -41,120 +69,205 @@ impl BitmapIndex {
     pub fn new() -> Self {
         Self {
             frozen: Arc::new(Vec::new()),
-            active: HashMap::new(),
+            active: BitmapSegment::default(),
             high_frozen: Arc::new(Vec::new()),
-            high_active: HashMap::new(),
+            high_active: HighBitmapSegment::default(),
         }
     }
 
     pub fn insert(&mut self, value: Vec<u8>, row_id: RowId) {
         if let Ok(id32) = u32::try_from(row_id.0) {
-            self.active.entry(value).or_default().insert(id32);
+            if let Some(rem) = self.active.removed.get_mut(&value) {
+                if rem.remove(id32) {
+                    self.active.approx_entries = self.active.approx_entries.saturating_sub(1);
+                    if rem.is_empty() {
+                        self.active.removed.remove(&value);
+                    }
+                }
+            }
+            if self.active.added.entry(value).or_default().insert(id32) {
+                self.active.approx_entries = self.active.approx_entries.saturating_add(1);
+            }
         } else {
-            self.high_active.entry(value).or_default().insert(row_id.0);
+            if let Some(rem) = self.high_active.removed.get_mut(&value) {
+                if rem.remove(row_id.0) {
+                    self.high_active.approx_entries =
+                        self.high_active.approx_entries.saturating_sub(1);
+                    if rem.is_empty() {
+                        self.high_active.removed.remove(&value);
+                    }
+                }
+            }
+            if self
+                .high_active
+                .added
+                .entry(value)
+                .or_default()
+                .insert(row_id.0)
+            {
+                self.high_active.approx_entries = self.high_active.approx_entries.saturating_add(1);
+            }
         }
     }
 
+    /// True if `id32` is currently live in the frozen layers for `value`
+    /// (checking newest-to-oldest so removal deltas mask older additions).
+    fn frozen_contains_32(&self, value: &[u8], id32: u32) -> bool {
+        for layer in self.frozen.iter().rev() {
+            if layer.removed.get(value).is_some_and(|bm| bm.contains(id32)) {
+                return false;
+            }
+            if layer.added.get(value).is_some_and(|bm| bm.contains(id32)) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn high_frozen_contains(&self, value: &[u8], id: u64) -> bool {
+        for layer in self.high_frozen.iter().rev() {
+            if layer.removed.get(value).is_some_and(|tm| tm.contains(id)) {
+                return false;
+            }
+            if layer.added.get(value).is_some_and(|tm| tm.contains(id)) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Remove `row_id` from the set for `value` across the active layer and any
-    /// sealed generations. Used by secondary-index delta maintenance when a
-    /// row is replaced or an indexed column changes.
+    /// sealed generations in O(layers) WITHOUT deep-cloning frozen layers
+    /// (Wave 2 P1.5: records a lightweight removal delta in `self.active.removed`
+    /// whenever the membership lives in an immutable frozen layer).
     ///
     /// Returns whether the id was present in any layer.
     pub fn remove(&mut self, value: &[u8], row_id: RowId) -> bool {
         if let Ok(id32) = u32::try_from(row_id.0) {
-            let mut removed = false;
-            if let Some(bm) = self.active.get_mut(value) {
-                removed |= bm.remove(id32);
-                if bm.is_empty() {
-                    self.active.remove(value);
-                }
+            if self
+                .active
+                .removed
+                .get(value)
+                .is_some_and(|bm| bm.contains(id32))
+            {
+                return false;
             }
-            // Sealed generations are shared; copy-on-write only the layers that
-            // actually contain this membership so readers keep stable snapshots.
-            let mut new_frozen: Option<Vec<Arc<BitmapLayer>>> = None;
-            for (i, layer) in self.frozen.iter().enumerate() {
-                if layer.get(value).is_some_and(|bm| bm.contains(id32)) {
-                    let layers = new_frozen
-                        .get_or_insert_with(|| self.frozen.iter().cloned().collect::<Vec<_>>());
-                    let mut owned = (*layers[i]).clone();
-                    if let Some(bm) = owned.get_mut(value) {
-                        if bm.remove(id32) {
-                            removed = true;
-                            if bm.is_empty() {
-                                owned.remove(value);
-                            }
-                        }
+            let mut removed_active = false;
+            if let Some(bm) = self.active.added.get_mut(value) {
+                if bm.remove(id32) {
+                    removed_active = true;
+                    self.active.approx_entries = self.active.approx_entries.saturating_sub(1);
+                    if bm.is_empty() {
+                        self.active.added.remove(value);
                     }
-                    layers[i] = Arc::new(owned);
                 }
             }
-            if let Some(layers) = new_frozen {
-                self.frozen = Arc::new(layers);
+            let in_frozen = self.frozen_contains_32(value, id32);
+            if in_frozen
+                && self
+                    .active
+                    .removed
+                    .entry(value.to_vec())
+                    .or_default()
+                    .insert(id32)
+            {
+                self.active.approx_entries = self.active.approx_entries.saturating_add(1);
             }
-            return removed;
+            return removed_active || in_frozen;
         }
 
-        let mut removed = false;
-        if let Some(tm) = self.high_active.get_mut(value) {
-            removed |= tm.remove(row_id.0);
-            if tm.is_empty() {
-                self.high_active.remove(value);
-            }
+        if self
+            .high_active
+            .removed
+            .get(value)
+            .is_some_and(|tm| tm.contains(row_id.0))
+        {
+            return false;
         }
-        let mut new_high_frozen: Option<Vec<Arc<HighBitmapLayer>>> = None;
-        for (i, layer) in self.high_frozen.iter().enumerate() {
-            if layer.get(value).is_some_and(|tm| tm.contains(row_id.0)) {
-                let layers = new_high_frozen
-                    .get_or_insert_with(|| self.high_frozen.iter().cloned().collect::<Vec<_>>());
-                let mut owned = (*layers[i]).clone();
-                if let Some(tm) = owned.get_mut(value) {
-                    if tm.remove(row_id.0) {
-                        removed = true;
-                        if tm.is_empty() {
-                            owned.remove(value);
-                        }
-                    }
+        let mut removed_active = false;
+        if let Some(tm) = self.high_active.added.get_mut(value) {
+            if tm.remove(row_id.0) {
+                removed_active = true;
+                self.high_active.approx_entries = self.high_active.approx_entries.saturating_sub(1);
+                if tm.is_empty() {
+                    self.high_active.added.remove(value);
                 }
-                layers[i] = Arc::new(owned);
             }
         }
-        if let Some(layers) = new_high_frozen {
-            self.high_frozen = Arc::new(layers);
+        let in_frozen = self.high_frozen_contains(value, row_id.0);
+        if in_frozen
+            && self
+                .high_active
+                .removed
+                .entry(value.to_vec())
+                .or_default()
+                .insert(row_id.0)
+        {
+            self.high_active.approx_entries = self.high_active.approx_entries.saturating_add(1);
         }
-        removed
+        removed_active || in_frozen
     }
 
     /// True if any layer currently associates `value` with `row_id`.
     #[cfg(test)]
     pub fn contains(&self, value: &[u8], row_id: RowId) -> bool {
         if let Ok(id32) = u32::try_from(row_id.0) {
-            if self.active.get(value).is_some_and(|bm| bm.contains(id32)) {
+            if self
+                .active
+                .removed
+                .get(value)
+                .is_some_and(|bm| bm.contains(id32))
+            {
+                return false;
+            }
+            if self
+                .active
+                .added
+                .get(value)
+                .is_some_and(|bm| bm.contains(id32))
+            {
                 return true;
             }
-            return self
-                .frozen
-                .iter()
-                .any(|layer| layer.get(value).is_some_and(|bm| bm.contains(id32)));
+            return self.frozen_contains_32(value, id32);
         }
         if self
             .high_active
+            .removed
+            .get(value)
+            .is_some_and(|tm| tm.contains(row_id.0))
+        {
+            return false;
+        }
+        if self
+            .high_active
+            .added
             .get(value)
             .is_some_and(|tm| tm.contains(row_id.0))
         {
             return true;
         }
-        self.high_frozen
-            .iter()
-            .any(|layer| layer.get(value).is_some_and(|tm| tm.contains(row_id.0)))
+        self.high_frozen_contains(value, row_id.0)
     }
 
     /// The 32-bit row-id set for `value` (empty if absent).
     pub fn get(&self, value: &[u8]) -> RoaringBitmap {
-        let mut rows = self.active.get(value).cloned().unwrap_or_default();
+        if self.frozen.is_empty() {
+            return self.active.added.get(value).cloned().unwrap_or_default();
+        }
+        let mut rows = RoaringBitmap::new();
         for layer in self.frozen.iter() {
-            if let Some(layer_rows) = layer.get(value) {
-                rows |= layer_rows;
+            if let Some(rem) = layer.removed.get(value) {
+                rows -= rem;
             }
+            if let Some(add) = layer.added.get(value) {
+                rows |= add;
+            }
+        }
+        if let Some(rem) = self.active.removed.get(value) {
+            rows -= rem;
+        }
+        if let Some(add) = self.active.added.get(value) {
+            rows |= add;
         }
         rows
     }
@@ -163,13 +276,29 @@ impl BitmapIndex {
         if self.high_active.is_empty() && self.high_frozen.is_empty() {
             return None;
         }
-        let mut rows: Option<RoaringTreemap> = self.high_active.get(value).cloned();
+        let mut rows: Option<RoaringTreemap> = None;
         for layer in self.high_frozen.iter() {
-            if let Some(layer_rows) = layer.get(value) {
-                match &mut rows {
-                    Some(acc) => *acc |= layer_rows,
-                    None => rows = Some(layer_rows.clone()),
+            if let Some(rem) = layer.removed.get(value) {
+                if let Some(acc) = &mut rows {
+                    *acc -= rem;
                 }
+            }
+            if let Some(add) = layer.added.get(value) {
+                match &mut rows {
+                    Some(acc) => *acc |= add,
+                    None => rows = Some(add.clone()),
+                }
+            }
+        }
+        if let Some(rem) = self.high_active.removed.get(value) {
+            if let Some(acc) = &mut rows {
+                *acc -= rem;
+            }
+        }
+        if let Some(add) = self.high_active.added.get(value) {
+            match &mut rows {
+                Some(acc) => *acc |= add,
+                None => rows = Some(add.clone()),
             }
         }
         rows.filter(|tm| !tm.is_empty())
@@ -241,18 +370,36 @@ impl BitmapIndex {
         self.keys().len()
     }
 
-    /// All distinct values (keys) in this index — Phase 17.2 broadcast join.
+    /// All distinct live (non-empty) values (keys) in this index — Phase 17.2 broadcast join.
     pub fn keys(&self) -> Vec<Vec<u8>> {
         let mut keys = std::collections::HashSet::new();
-        keys.extend(self.active.keys().cloned());
+        keys.extend(self.active.added.keys().cloned());
         for layer in self.frozen.iter() {
-            keys.extend(layer.keys().cloned());
+            keys.extend(layer.added.keys().cloned());
         }
-        keys.extend(self.high_active.keys().cloned());
+        keys.extend(self.high_active.added.keys().cloned());
         for layer in self.high_frozen.iter() {
-            keys.extend(layer.keys().cloned());
+            keys.extend(layer.added.keys().cloned());
         }
-        keys.into_iter().collect()
+        let mut removed_keys: std::collections::HashSet<&[u8]> = std::collections::HashSet::new();
+        removed_keys.extend(self.active.removed.keys().map(Vec::as_slice));
+        for layer in self.frozen.iter() {
+            removed_keys.extend(layer.removed.keys().map(Vec::as_slice));
+        }
+        removed_keys.extend(self.high_active.removed.keys().map(Vec::as_slice));
+        for layer in self.high_frozen.iter() {
+            removed_keys.extend(layer.removed.keys().map(Vec::as_slice));
+        }
+        if removed_keys.is_empty() {
+            return keys.into_iter().collect();
+        }
+        keys.into_iter()
+            .filter(|k| {
+                !removed_keys.contains(k.as_slice())
+                    || !self.get(k).is_empty()
+                    || self.get_high(k).is_some()
+            })
+            .collect()
     }
 
     /// Snapshot `(value_bytes → serialized bitmap)` pairs for checkpointing to
@@ -286,8 +433,8 @@ impl BitmapIndex {
     pub fn from_entries(
         entries: Vec<(Vec<u8>, Vec<u8>)>,
     ) -> std::result::Result<Self, &'static str> {
-        let mut active = HashMap::new();
-        let mut high_active = HashMap::new();
+        let mut active = BitmapSegment::default();
+        let mut high_active = HighBitmapSegment::default();
         for (k, bytes) in entries {
             if let Some(rest) = bytes.strip_prefix(BITMAP_TREEMAP_MAGIC) {
                 let tm = RoaringTreemap::deserialize_from(rest)
@@ -302,15 +449,23 @@ impl BitmapIndex {
                     }
                 }
                 if !low.is_empty() {
-                    active.insert(k.clone(), low);
+                    active.approx_entries =
+                        active.approx_entries.saturating_add(low.len() as usize);
+                    active.added.insert(k.clone(), low);
                 }
                 if !high.is_empty() {
-                    high_active.insert(k, high);
+                    high_active.approx_entries = high_active
+                        .approx_entries
+                        .saturating_add(high.len() as usize);
+                    high_active.added.insert(k, high);
                 }
             } else {
                 let bm =
                     RoaringBitmap::deserialize_from(&bytes[..]).map_err(|_| "bad bitmap bytes")?;
-                active.insert(k, bm);
+                if !bm.is_empty() {
+                    active.approx_entries = active.approx_entries.saturating_add(bm.len() as usize);
+                    active.added.insert(k, bm);
+                }
             }
         }
         Ok(Self {
@@ -339,28 +494,113 @@ impl BitmapIndex {
     }
 
     fn consolidate(&mut self) {
-        let mut merged = HashMap::<Vec<u8>, RoaringBitmap>::new();
-        for layer in self.frozen.iter() {
-            for (key, rows) in layer.iter() {
-                *merged.entry(key.clone()).or_default() |= rows;
+        let sizes: Vec<usize> = self
+            .frozen
+            .iter()
+            .map(|l| l.approx_entries.max(1))
+            .collect();
+        let Some((start, end)) = crate::select_tiered_suffix_merge_range(
+            &sizes,
+            crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES,
+        ) else {
+            return;
+        };
+        let mut merged = BitmapSegment::default();
+        for layer in &self.frozen[start..end] {
+            for (key, rem) in &layer.removed {
+                if let Some(add) = merged.added.get_mut(key) {
+                    *add -= rem;
+                    if add.is_empty() {
+                        merged.added.remove(key);
+                    }
+                }
+                if start > 0 {
+                    *merged.removed.entry(key.clone()).or_default() |= rem;
+                }
+            }
+            for (key, add) in &layer.added {
+                if let Some(rem) = merged.removed.get_mut(key) {
+                    *rem -= add;
+                    if rem.is_empty() {
+                        merged.removed.remove(key);
+                    }
+                }
+                *merged.added.entry(key.clone()).or_default() |= add;
             }
         }
-        self.frozen = Arc::new(vec![Arc::new(merged)]);
+        merged.approx_entries = merged
+            .added
+            .values()
+            .map(|b| b.len() as usize)
+            .sum::<usize>()
+            .saturating_add(merged.removed.values().map(|b| b.len() as usize).sum());
+        let mut next = Vec::with_capacity(self.frozen.len() - (end - start) + 1);
+        next.extend(self.frozen[..start].iter().cloned());
+        if !merged.is_empty() {
+            next.push(Arc::new(merged));
+        }
+        next.extend(self.frozen[end..].iter().cloned());
+        self.frozen = Arc::new(next);
     }
 
     fn consolidate_high(&mut self) {
-        let mut merged = HashMap::<Vec<u8>, RoaringTreemap>::new();
-        for layer in self.high_frozen.iter() {
-            for (key, rows) in layer.iter() {
-                *merged.entry(key.clone()).or_default() |= rows;
+        let sizes: Vec<usize> = self
+            .high_frozen
+            .iter()
+            .map(|l| l.approx_entries.max(1))
+            .collect();
+        let Some((start, end)) = crate::select_tiered_suffix_merge_range(
+            &sizes,
+            crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES,
+        ) else {
+            return;
+        };
+        let mut merged = HighBitmapSegment::default();
+        for layer in &self.high_frozen[start..end] {
+            for (key, rem) in &layer.removed {
+                if let Some(add) = merged.added.get_mut(key) {
+                    *add -= rem;
+                    if add.is_empty() {
+                        merged.added.remove(key);
+                    }
+                }
+                if start > 0 {
+                    *merged.removed.entry(key.clone()).or_default() |= rem;
+                }
+            }
+            for (key, add) in &layer.added {
+                if let Some(rem) = merged.removed.get_mut(key) {
+                    *rem -= add;
+                    if rem.is_empty() {
+                        merged.removed.remove(key);
+                    }
+                }
+                *merged.added.entry(key.clone()).or_default() |= add;
             }
         }
-        self.high_frozen = Arc::new(vec![Arc::new(merged)]);
+        merged.approx_entries = merged
+            .added
+            .values()
+            .map(|b| b.len() as usize)
+            .sum::<usize>()
+            .saturating_add(merged.removed.values().map(|b| b.len() as usize).sum());
+        let mut next = Vec::with_capacity(self.high_frozen.len() - (end - start) + 1);
+        next.extend(self.high_frozen[..start].iter().cloned());
+        if !merged.is_empty() {
+            next.push(Arc::new(merged));
+        }
+        next.extend(self.high_frozen[end..].iter().cloned());
+        self.high_frozen = Arc::new(next);
     }
 
     #[cfg(test)]
     pub(crate) fn frozen_layer_count(&self) -> usize {
         self.frozen.len().max(self.high_frozen.len())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frozen_layer_ptr(&self, idx: usize) -> Option<*const ()> {
+        self.frozen.get(idx).map(|l| Arc::as_ptr(l) as *const ())
     }
 }
 
@@ -455,5 +695,92 @@ mod tests {
         assert!(idx.remove(b"k", hi1));
         assert!(!idx.contains(b"k", hi1));
         assert_eq!(idx.get_row_id_set(b"k").into_sorted_vec(), vec![42, hi2.0]);
+    }
+
+    #[test]
+    fn removal_deltas_never_clone_frozen_base_and_prune_empty_keys() {
+        let mut idx = BitmapIndex::new();
+        let mut reference: HashMap<Vec<u8>, std::collections::BTreeSet<u64>> = HashMap::new();
+        let base_count = crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES + 128;
+        for i in 0..base_count as u64 {
+            let key = format!("k{i:05}").into_bytes();
+            idx.insert(key.clone(), RowId(i + 1));
+            reference.entry(key).or_default().insert(i + 1);
+        }
+        // Also seed a 64-bit RowId in high_frozen.
+        let hi_base = RowId((1u64 << 42) + 1);
+        idx.insert(b"hi_key".to_vec(), hi_base);
+        reference
+            .entry(b"hi_key".to_vec())
+            .or_default()
+            .insert(hi_base.0);
+        idx.seal();
+        let base_ptr = idx.frozen_layer_ptr(0).expect("frozen base present");
+
+        // 24 tiny delta/removal/reinsert + seal rounds: frozen[0] must NEVER be cloned!
+        for step in 0..24u64 {
+            let target_key = format!("k{step:05}").into_bytes();
+            let target_rid = RowId(step + 1);
+            assert!(idx.remove(&target_key, target_rid));
+            assert!(!idx.remove(&target_key, target_rid));
+            reference.remove(&target_key);
+            assert_eq!(
+                idx.frozen_layer_ptr(0),
+                Some(base_ptr),
+                "remove() must record a removal delta without cloning frozen[0]"
+            );
+
+            // Re-insert every 4th removed key with a new row id (and re-insert original on step 8).
+            if step % 4 == 0 {
+                let readd = if step == 8 {
+                    target_rid
+                } else {
+                    RowId(100_000 + step)
+                };
+                idx.insert(target_key.clone(), readd);
+                reference
+                    .entry(target_key.clone())
+                    .or_default()
+                    .insert(readd.0);
+            }
+            // Add a fresh delta key too.
+            let fresh_key = format!("fresh{step:02}").into_bytes();
+            idx.insert(fresh_key.clone(), RowId(200_000 + step));
+            reference
+                .entry(fresh_key)
+                .or_default()
+                .insert(200_000 + step);
+
+            idx.seal();
+            assert_eq!(
+                idx.frozen_layer_ptr(0),
+                Some(base_ptr),
+                "step {step}: tiered seal must leave large frozen[0] untouched"
+            );
+        }
+
+        // Remove the 64-bit key completely and verify empty-key pruning.
+        assert!(idx.remove(b"hi_key", hi_base));
+        reference.remove(b"hi_key".as_slice());
+        assert!(!idx.contains(b"hi_key", hi_base));
+        assert!(idx.get_row_id_set(b"hi_key").is_empty());
+
+        let live_keys: std::collections::HashSet<Vec<u8>> = idx.keys().into_iter().collect();
+        let expected_keys: std::collections::HashSet<Vec<u8>> = reference.keys().cloned().collect();
+        assert_eq!(live_keys, expected_keys);
+        assert_eq!(idx.value_count(), expected_keys.len());
+
+        // Verify checkpoint round-trip matches reference for sampled & mutated keys.
+        let restored = BitmapIndex::from_entries(idx.entries()).expect("valid entries");
+        assert_eq!(restored.value_count(), expected_keys.len());
+        for step in 0..24u64 {
+            let key = format!("k{step:05}").into_bytes();
+            let expected: Vec<u64> = reference
+                .get(&key)
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default();
+            assert_eq!(idx.get_row_id_set(&key).into_sorted_vec(), expected);
+            assert_eq!(restored.get_row_id_set(&key).into_sorted_vec(), expected);
+        }
     }
 }

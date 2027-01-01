@@ -180,9 +180,12 @@ fn force_generic_search_path() -> bool {
     }
 }
 
-enum ResolvedCandidate {
+enum ResolvedCandidate<'a> {
     Absent,
-    Overlay(Row),
+    /// Borrowed live overlay row (`&'a Row` into `table.memtable` or
+    /// `table.mutable_run`) — zero full-`Row` cloning during visibility, TTL,
+    /// RLS, or rerank resolution (Wave 2 P1.1).
+    Overlay(&'a Row),
     Run {
         run_idx: usize,
         page_seq: usize,
@@ -205,7 +208,7 @@ struct SearchReadContext<'a> {
     snapshot: Snapshot,
     query_time_nanos: i64,
     readers: Vec<Option<RunReader>>,
-    resolved: std::collections::HashMap<RowId, ResolvedCandidate>,
+    resolved: std::collections::HashMap<RowId, ResolvedCandidate<'a>>,
     completion: Option<Vec<(RowId, f64)>>,
     overlay_retained: usize,
     peak_overlay_retained: usize,
@@ -285,18 +288,22 @@ impl<'a> SearchReadContext<'a> {
             return Ok(!matches!(existing, ResolvedCandidate::Absent));
         }
         let lookup_snapshot = self.snapshot;
-        let mem = self.table.memtable.get_version_at(row_id, lookup_snapshot);
+        let mem = self
+            .table
+            .memtable
+            .get_version_ref_at(row_id, lookup_snapshot);
         let mutable = self
             .table
             .mutable_run
-            .get_version_at(row_id, lookup_snapshot);
+            .get_version_ref_at(row_id, lookup_snapshot)
+            .map(crate::be_tree::OverlayRowRef::Borrowed);
         let overlay = match (mem, mutable) {
             (Some(left), Some(right)) => Some(
                 if crate::epoch::version_supersedes(
-                    left.1.committed_epoch,
-                    left.1.commit_ts,
-                    right.1.committed_epoch,
-                    right.1.commit_ts,
+                    left.committed_epoch(),
+                    left.commit_ts(),
+                    right.committed_epoch(),
+                    right.commit_ts(),
                 ) {
                     left
                 } else {
@@ -334,23 +341,25 @@ impl<'a> SearchReadContext<'a> {
                 }
             }
         }
-        if let Some((_, row)) = overlay {
+        if let Some(overlay_ref) = overlay {
             let overlay_newer = best.as_ref().is_none_or(|(version, _)| {
                 !Snapshot::version_is_newer(
                     version.stamp.epoch,
                     version.stamp.commit_ts,
-                    row.committed_epoch,
-                    row.commit_ts,
+                    overlay_ref.committed_epoch(),
+                    overlay_ref.commit_ts(),
                 )
             });
             if overlay_newer {
-                if !row.deleted && !self.table.row_expired_at(&row, self.query_time_nanos) {
-                    self.resolved
-                        .insert(row_id, ResolvedCandidate::Overlay(row));
-                    self.overlay_retained = self.overlay_retained.saturating_add(1);
-                    self.peak_overlay_retained =
-                        self.peak_overlay_retained.max(self.overlay_retained);
-                    return Ok(true);
+                if let Some(row) = overlay_ref.as_live_row() {
+                    if !self.table.row_expired_at(row, self.query_time_nanos) {
+                        self.resolved
+                            .insert(row_id, ResolvedCandidate::Overlay(row));
+                        self.overlay_retained = self.overlay_retained.saturating_add(1);
+                        self.peak_overlay_retained =
+                            self.peak_overlay_retained.max(self.overlay_retained);
+                        return Ok(true);
+                    }
                 }
                 self.resolved.insert(row_id, ResolvedCandidate::Absent);
                 return Ok(false);
@@ -1666,10 +1675,38 @@ impl ReversePkMap {
         );
         Arc::make_mut(&mut self.frozen).push(Arc::new(active));
         if self.frozen.len() >= crate::MAX_READ_GENERATION_LAYERS {
-            self.frozen = Arc::new(vec![Arc::new(ReversePkSegment {
-                values: self.entries(),
-                removed: HashSet::new(),
-            })]);
+            let sizes: Vec<usize> = self
+                .frozen
+                .iter()
+                .map(|seg| seg.values.len().saturating_add(seg.removed.len()))
+                .collect();
+            if let Some((start, end)) = crate::select_tiered_suffix_merge_range(
+                &sizes,
+                crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES,
+            ) {
+                let mut values = HashMap::new();
+                let mut removed = HashSet::new();
+                for seg in &self.frozen[start..end] {
+                    for rid in &seg.removed {
+                        values.remove(rid);
+                        if start > 0 {
+                            removed.insert(*rid);
+                        }
+                    }
+                    for (rid, key) in &seg.values {
+                        removed.remove(rid);
+                        values.insert(*rid, key.clone());
+                    }
+                }
+                let mut next: Vec<Arc<ReversePkSegment>> =
+                    Vec::with_capacity(self.frozen.len() - (end - start) + 1);
+                next.extend(self.frozen[..start].iter().cloned());
+                if !values.is_empty() || !removed.is_empty() {
+                    next.push(Arc::new(ReversePkSegment { values, removed }));
+                }
+                next.extend(self.frozen[end..].iter().cloned());
+                self.frozen = Arc::new(next);
+            }
         }
     }
 }
@@ -15715,27 +15752,38 @@ impl Table {
                         .map(crate::ExecutionControl::checkpoint)
                         .transpose()?;
                 }
-                let mem = self.memtable.get_version_at(RowId(rid), snapshot);
-                let mrun = self.mutable_run.get_version_at(RowId(rid), snapshot);
+                let mem = self.memtable.get_version_ref_at(RowId(rid), snapshot);
+                let mrun = self
+                    .mutable_run
+                    .get_version_ref_at(RowId(rid), snapshot)
+                    .map(crate::be_tree::OverlayRowRef::Borrowed);
                 let newest = match (mem, mrun) {
-                    (Some((_, mr)), Some((_, rr))) => Some(
+                    (Some(mr), Some(rr)) => Some(
                         if Snapshot::version_is_newer(
-                            mr.committed_epoch,
-                            mr.commit_ts,
-                            rr.committed_epoch,
-                            rr.commit_ts,
+                            mr.committed_epoch(),
+                            mr.commit_ts(),
+                            rr.committed_epoch(),
+                            rr.commit_ts(),
                         ) {
                             mr
                         } else {
                             rr
                         },
                     ),
-                    (Some((_, mr)), None) => Some(mr),
-                    (None, Some((_, rr))) => Some(rr),
+                    (Some(mr), None) => Some(mr),
+                    (None, Some(rr)) => Some(rr),
                     (None, None) => None,
                 };
-                if let Some(row) = newest {
-                    overlay.insert(rid, Self::project_row_owned(&row, run_cols));
+                if let Some(overlay_ref) = newest {
+                    let projected = match overlay_ref {
+                        crate::be_tree::OverlayRowRef::Borrowed(row) => {
+                            Self::project_row_owned(row, run_cols)
+                        }
+                        crate::be_tree::OverlayRowRef::Tombstone { .. } => {
+                            overlay_ref.to_tombstone_row(RowId(rid))
+                        }
+                    };
+                    overlay.insert(rid, projected);
                 }
             }
         } else if tier_size > 0 {
@@ -17617,8 +17665,61 @@ impl Table {
         }
         report
     }
+}
 
-    pub(crate) fn clone_read_generation(&mut self) -> Result<Self> {
+/// Immutable invalidation stamp for caching a pre-sealed scored
+/// `TableReadGeneration` template across clean concurrent reads (Wave 2 P1.2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ScoredGenerationStamp {
+    pub table_id: u64,
+    pub schema_id: u64,
+    pub data_generation: u64,
+    pub last_committed_epoch: u64,
+    pub flushed_epoch: u64,
+    pub global_idx_epoch: u64,
+    pub run_count: usize,
+    pub run_topology_hash: u64,
+    pub active_run_fingerprint: u64,
+    pub indexes_complete: bool,
+    pub has_pending_mutations: bool,
+    pub ttl: Option<crate::manifest::TtlPolicy>,
+    pub reused_nonclustered_row_ids: bool,
+}
+
+impl Table {
+    pub(crate) fn is_clean_for_cached_read_generation(&self) -> bool {
+        !self.has_pending_mutations() && self.indexes_complete && !self.durable_commit_failed
+    }
+
+    pub(crate) fn scored_generation_stamp(&self) -> ScoredGenerationStamp {
+        let mut run_topology_hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for rr in &self.run_refs {
+            for b in rr.run_id.to_le_bytes() {
+                run_topology_hash ^= u64::from(b);
+                run_topology_hash = run_topology_hash.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+        ScoredGenerationStamp {
+            table_id: self.table_id,
+            schema_id: self.schema.schema_id,
+            data_generation: self.data_generation,
+            last_committed_epoch: self.last_committed_epoch.0,
+            flushed_epoch: self.flushed_epoch,
+            global_idx_epoch: self.global_idx_epoch,
+            run_count: self.run_refs.len(),
+            run_topology_hash,
+            active_run_fingerprint: self.active_run_fingerprint,
+            indexes_complete: self.indexes_complete,
+            has_pending_mutations: self.has_pending_mutations(),
+            ttl: self.ttl,
+            reused_nonclustered_row_ids: self.reused_nonclustered_row_ids,
+        }
+    }
+
+    /// Publish active deltas and clone an immutable, read-only template `Table`
+    /// WITHOUT attaching a live `PinGuard` (the caller attaches one per active
+    /// `TableReadGeneration` checkout so idle cached templates never pin GC).
+    pub(crate) fn clone_read_generation_template(&mut self) -> Result<Self> {
         self.publish_read_generation()?;
         let mut generation = self.clone();
         generation.read_only = true;
@@ -17631,6 +17732,13 @@ impl Table {
         // The pinned generation keeps the view published at its birth, not
         // the writer's live cell: later publishes must not mutate it.
         generation.published = Arc::new(ArcSwap::new(self.published.load_full()));
+        generation.read_generation_pin = None;
+        Ok(generation)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn clone_read_generation(&mut self) -> Result<Self> {
+        let mut generation = self.clone_read_generation_template()?;
         // S1C-004: the generation pins its birth epoch until it drops, so
         // version GC can never reclaim versions it still reads.
         generation.read_generation_pin = Some(Arc::new(self.pins.pin(
@@ -17639,7 +17747,9 @@ impl Table {
         )));
         Ok(generation)
     }
+}
 
+impl Table {
     pub(crate) fn estimated_clone_bytes(&self) -> u64 {
         (std::mem::size_of::<Self>() as u64)
             .saturating_add(self.memtable.approx_bytes())

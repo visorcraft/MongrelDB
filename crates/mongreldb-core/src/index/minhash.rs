@@ -556,16 +556,33 @@ impl MinHashIndex {
     }
 
     fn consolidate(&mut self) {
+        let sizes: Vec<usize> = self.frozen.iter().map(|seg| seg.sigs.len()).collect();
+        let Some((start, end)) = crate::select_tiered_suffix_merge_range(
+            &sizes,
+            crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES,
+        ) else {
+            return;
+        };
         let mut segment = MinHashSegment::new();
-        for (row_id, signature) in self.entries() {
-            segment.insert(row_id, signature, self.permutations, self.bands);
+        for layer in &self.frozen[start..end] {
+            for (row_id, signature) in &layer.sigs {
+                segment.insert(*row_id, signature.clone(), self.permutations, self.bands);
+            }
         }
-        self.frozen = Arc::new(vec![Arc::new(segment)]);
+        let frozen = Arc::make_mut(&mut self.frozen);
+        frozen.splice(start..end, std::iter::once(Arc::new(segment)));
     }
 
     #[cfg(test)]
     pub(crate) fn frozen_layer_count(&self) -> usize {
         self.frozen.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frozen_layer_ptr(&self, idx: usize) -> Option<*const ()> {
+        self.frozen
+            .get(idx)
+            .map(|seg| Arc::as_ptr(seg) as *const ())
     }
 }
 
@@ -729,5 +746,33 @@ mod tests {
         a.sort_unstable();
         b.sort_unstable();
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn tiered_delta_consolidation_keeps_large_minhash_base_shared() {
+        let mut idx = MinHashIndex::with_options(4, 2);
+        let base_count = crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES + 64;
+        for i in 0..base_count as u64 {
+            let tokens = [i.wrapping_mul(31), i.wrapping_mul(17).wrapping_add(7)];
+            idx.insert(&tokens, RowId(i + 1));
+        }
+        idx.seal();
+        let base_ptr = idx.frozen_layer_ptr(0).expect("frozen base present");
+
+        let query = set(&["delta_alpha", "delta_beta"]);
+        for step in 0..24u64 {
+            idx.insert(&query, RowId(100_000 + step));
+            idx.seal();
+            assert_eq!(
+                idx.frozen_layer_ptr(0),
+                Some(base_ptr),
+                "step {step}: large frozen[0] MinHash base must stay shared"
+            );
+        }
+        assert_eq!(idx.entries().len(), base_count + 24);
+        let hits = idx.candidate_row_ids(&query);
+        for step in 0..24u64 {
+            assert!(hits.contains(&RowId(100_000 + step)));
+        }
     }
 }

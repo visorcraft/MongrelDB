@@ -600,8 +600,19 @@ impl Bm25Index {
         }
         self.frozen.push(Arc::new(std::mem::take(&mut self.active)));
         if self.frozen.len() >= crate::MAX_READ_GENERATION_LAYERS {
+            let sizes: Vec<usize> = self
+                .frozen
+                .iter()
+                .map(|layer| layer.documents.len())
+                .collect();
+            let Some((start, end)) = crate::select_tiered_suffix_merge_range(
+                &sizes,
+                crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES,
+            ) else {
+                return;
+            };
             let mut merged = Bm25Layer::default();
-            for layer in self.frozen.drain(..) {
+            for layer in self.frozen.drain(start..end) {
                 let layer = Arc::unwrap_or_clone(layer);
                 let base = merged.documents.len();
                 merged.documents.extend(layer.documents);
@@ -613,8 +624,20 @@ impl Bm25Index {
                         .extend(list.entries.iter().map(|&(slot, tf)| (base + slot, tf)));
                 }
             }
-            self.frozen.push(Arc::new(merged));
+            self.frozen.insert(start, Arc::new(merged));
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frozen_layer_count(&self) -> usize {
+        self.frozen.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frozen_layer_ptr(&self, idx: usize) -> Option<*const ()> {
+        self.frozen
+            .get(idx)
+            .map(|layer| Arc::as_ptr(layer) as *const ())
     }
 
     pub fn search(&self, query: &str, k: usize) -> Vec<(RowId, f64)> {
@@ -907,5 +930,42 @@ mod tests {
         let lower = index.search("run", 5);
         assert_eq!(lower.len(), 1);
         assert_eq!(lower[0].0, RowId(2));
+    }
+
+    #[test]
+    fn tiered_delta_consolidation_keeps_large_bm25_base_shared() {
+        let mut index = Bm25Index::new();
+        let stamp = |n| VersionStamp {
+            epoch: Epoch(n),
+            commit_ts: None,
+        };
+        let base_count = crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES + 64;
+        for i in 0..base_count as u64 {
+            index.insert_version(RowId(i + 1), stamp(1), Some(b"common base"));
+        }
+        index.seal();
+        let base_ptr = index.frozen_layer_ptr(0).expect("frozen base present");
+
+        for step in 0..24u64 {
+            index.insert_version(
+                RowId(100_000 + step),
+                stamp(step + 2),
+                Some(b"rareneedle delta"),
+            );
+            index.seal();
+            assert_eq!(
+                index.frozen_layer_ptr(0),
+                Some(base_ptr),
+                "step {step}: large frozen[0] BM25 base must stay shared"
+            );
+        }
+        assert!(index.frozen_layer_count() < crate::MAX_READ_GENERATION_LAYERS);
+        let hits = index.search("rareneedle", 30);
+        assert_eq!(hits.len(), 24);
+        // Historical snapshot at Epoch(1) still excludes all 24 later deltas.
+        let hist = index
+            .rank("rareneedle", Snapshot::at(Epoch(1)), None, |_| true, None)
+            .unwrap();
+        assert!(hist.is_empty());
     }
 }

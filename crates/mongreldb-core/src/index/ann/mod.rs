@@ -740,7 +740,14 @@ impl AnnIndex {
     /// - multiple non-empty layers freeze as a layered checkpoint without
     ///   reconstructing every node from scratch.
     pub fn freeze(&self) -> Vec<u8> {
-        let payload = if self.has_invalidations() {
+        let non_empty_layers = self
+            .frozen
+            .iter()
+            .filter(|layer| !layer.backend.is_empty())
+            .count()
+            + usize::from(!self.active.is_empty());
+        let payload = if self.has_invalidations() || non_empty_layers > crate::ANN_MAX_FROZEN_LAYERS
+        {
             let entries = self.collect_live_entries(true);
             let rebuilt = self.active.rebuild_from_entries(&entries);
             AnnCheckpointPayload::Single(Box::new(
@@ -1114,11 +1121,11 @@ impl AnnIndex {
             backend: Arc::from(sealed),
             invalidated,
         });
-        // Seal is on the reader-pin path. Never rebuild the whole graph here:
-        // layered search stays snapshot-consistent, and compaction is amortized
-        // onto the writer or a hard layer cap.
+        // Seal is on the reader-pin path. Never rebuild or clone a large base
+        // graph here: layered search stays snapshot-consistent, and bounded
+        // delta-only consolidation keeps frozen layers under the hard cap.
         if self.frozen.len() >= crate::ANN_MAX_FROZEN_LAYERS {
-            self.merge_deltas_incrementally();
+            self.compact_if_needed(true);
         }
         Ok(())
     }
@@ -1129,19 +1136,143 @@ impl AnnIndex {
         self.merge_deltas_incrementally();
     }
 
-    /// Merge frozen deltas into one base. Prefer inserting delta entries into a
-    /// clone of the existing base graph; fall back to a deterministic rebuild
-    /// when the backend cannot accept incremental native inserts or when any
-    /// frozen layer carries invalidation tombstones.
+    /// Tiered foreground delta consolidation (Wave 2 P1.3):
+    /// - When all frozen layers are small (`sum(len) <= FOREGROUND_DELTA_MERGE_MAX_ENTRIES`),
+    ///   collapses into 1 base layer (matching small-table tests).
+    /// - When a large immutable base exists (e.g., 137K-vector ~550 MiB DenseHnsw
+    ///   at `frozen[0]`), keeps the large base `Arc`-shared UNTOUCHED and merges
+    ///   ONLY the bounded small delta suffix `[start..end]`, preserving any
+    ///   `invalidated` tombstones masking older layers.
+    /// - If the hard cap (`ANN_MAX_FROZEN_LAYERS`) is reached with all large
+    ///   tiers, merges the smallest adjacent pair so layer count stays strictly
+    ///   bounded without cloning the largest base.
     pub(crate) fn compact_if_needed(&mut self, hard_cap_only: bool) {
         let threshold = if hard_cap_only {
             crate::ANN_MAX_FROZEN_LAYERS
         } else {
             crate::ANN_COMPACT_LAYER_THRESHOLD
         };
-        if self.frozen.len() >= threshold {
-            self.merge_deltas_incrementally();
+        if self.frozen.len() < threshold {
+            return;
         }
+        let sizes: Vec<usize> = self
+            .frozen
+            .iter()
+            .map(|layer| layer.backend.len().saturating_add(layer.invalidated.len()))
+            .collect();
+        if let Some((start, end)) = crate::select_tiered_suffix_merge_range(
+            &sizes,
+            crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES,
+        ) {
+            self.merge_frozen_range(start, end);
+            return;
+        }
+        if self.frozen.len() >= crate::ANN_MAX_FROZEN_LAYERS {
+            // Hard cap reached with oversized tiers: merge the adjacent pair
+            // with minimum combined size so the largest base stays shared.
+            let mut best_i = self.frozen.len().saturating_sub(2);
+            let mut best_sum = usize::MAX;
+            for i in 0..self.frozen.len().saturating_sub(1) {
+                let pair_sum = sizes[i].saturating_add(sizes[i + 1]);
+                if pair_sum <= best_sum {
+                    best_sum = pair_sum;
+                    best_i = i;
+                }
+            }
+            self.merge_frozen_range(best_i, best_i + 2);
+        }
+    }
+
+    fn merge_frozen_range(&mut self, start: usize, end: usize) {
+        if end <= start + 1 || end > self.frozen.len() {
+            return;
+        }
+        if start == 0 && end == self.frozen.len() {
+            self.merge_deltas_incrementally();
+            return;
+        }
+        let slice = &self.frozen[start..end];
+        let any_invalidated = slice.iter().any(|l| !l.invalidated.is_empty());
+        let merged_layer = if !any_invalidated {
+            let mut base = slice[0].backend.clone_box();
+            let mut incremental = true;
+            for layer in slice.iter().skip(1) {
+                for (bytes, row_id) in layer.backend.entries() {
+                    if base.insert_native_entry(&bytes, row_id).is_err() {
+                        incremental = false;
+                        break;
+                    }
+                }
+                if !incremental {
+                    break;
+                }
+            }
+            if incremental {
+                Some(FrozenAnnLayer {
+                    backend: Arc::from(base),
+                    invalidated: Arc::new(HashSet::new()),
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let merged_layer = match merged_layer {
+            Some(layer) => Some(layer),
+            None => {
+                let template = slice[0].backend.clone();
+                let mut latest: HashMap<RowId, (usize, Vec<u8>)> = HashMap::new();
+                let mut serial = 0usize;
+                let mut net_invalidated: HashSet<RowId> = HashSet::new();
+                for layer in slice {
+                    for (bytes, row_id) in layer.backend.entries() {
+                        net_invalidated.remove(&row_id);
+                        latest.insert(row_id, (serial, bytes));
+                        serial += 1;
+                    }
+                    for &row_id in layer.invalidated.iter() {
+                        latest.remove(&row_id);
+                        if start > 0 {
+                            net_invalidated.insert(row_id);
+                        }
+                    }
+                }
+                let mut ordered: Vec<(usize, Vec<u8>, RowId)> = latest
+                    .into_iter()
+                    .map(|(row_id, (ord, bytes))| (ord, bytes, row_id))
+                    .collect();
+                ordered.sort_by_key(|(ord, _, _)| *ord);
+                let entries: Vec<(Vec<u8>, RowId)> = ordered
+                    .into_iter()
+                    .map(|(_, bytes, row_id)| (bytes, row_id))
+                    .collect();
+                if entries.is_empty() && net_invalidated.is_empty() {
+                    None
+                } else {
+                    let consolidated: Arc<dyn AnnBackend> =
+                        Arc::from(template.rebuild_from_entries(&entries));
+                    Some(FrozenAnnLayer {
+                        backend: consolidated,
+                        invalidated: Arc::new(net_invalidated),
+                    })
+                }
+            }
+        };
+        let mut next = Vec::with_capacity(self.frozen.len() - (end - start) + 1);
+        next.extend(self.frozen[..start].iter().cloned());
+        if let Some(layer) = merged_layer {
+            next.push(layer);
+        }
+        next.extend(self.frozen[end..].iter().cloned());
+        self.frozen = Arc::new(next);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frozen_layer_backend_ptr(&self, idx: usize) -> Option<*const ()> {
+        self.frozen
+            .get(idx)
+            .map(|l| Arc::as_ptr(&l.backend) as *const ())
     }
 
     fn merge_deltas_incrementally(&mut self) {
@@ -2622,5 +2753,71 @@ mod tests {
         assert_eq!(idx.exact_dense_vector(RowId(42)), None);
         assert!(!idx.contains_row(RowId(42)));
         assert_eq!(idx.exact_dense_vector(RowId(99)), Some(&[0.0, 1.0][..]));
+    }
+
+    #[test]
+    fn tiered_delta_consolidation_keeps_large_base_shared_with_invalidations() {
+        let mut idx = AnnIndex::with_quantization(4, 4, 8, 16, AnnQuantization::Dense);
+        let base_count = crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES + 64;
+        for i in 0..base_count {
+            let a = ((i % 97) + 1) as f32;
+            let b = ((i % 53) + 1) as f32;
+            let c = ((i % 29) + 1) as f32;
+            let d = ((i % 13) + 1) as f32;
+            idx.insert(&[a, b, c, d], RowId(i as u64 + 1)).unwrap();
+        }
+        idx.seal();
+        let base_ptr = idx
+            .frozen_layer_backend_ptr(0)
+            .expect("base frozen layer present");
+
+        // Run 25 tiny write/invalidate/reinsert + seal cycles with foreground
+        // compaction triggered after each seal. The large base layer at
+        // frozen[0] must NEVER be cloned!
+        for step in 0..25u64 {
+            let new_rid = RowId(100_000 + step);
+            idx.insert(&[1.0, 0.0, 0.0, 0.0], new_rid).unwrap();
+            if step % 3 == 0 {
+                // Invalidate a row residing in the untouched frozen[0] base.
+                idx.invalidate_row(RowId(step + 1));
+            }
+            if step == 9 {
+                // Re-insert a previously invalidated base row with a new vector.
+                idx.insert(&[0.0, 0.0, 0.0, 1.0], RowId(1)).unwrap();
+            }
+            idx.seal();
+            idx.compact_if_needed(false);
+            assert_eq!(
+                idx.frozen_layer_backend_ptr(0),
+                Some(base_ptr),
+                "step {step}: large frozen[0] ANN base must remain Arc-shared untouched"
+            );
+            assert!(
+                idx.frozen_layer_count() < crate::ANN_MAX_FROZEN_LAYERS,
+                "frozen layer count stayed bounded"
+            );
+        }
+
+        // RowId(1) was invalidated at step 0 and re-inserted at step 9.
+        assert!(idx.contains_row(RowId(1)));
+        assert_eq!(
+            idx.exact_dense_vector(RowId(1)),
+            Some(&[0.0, 0.0, 0.0, 1.0][..])
+        );
+        // RowId(4) (step 3) and RowId(7) (step 6) remain masked by net_invalidated.
+        assert!(!idx.contains_row(RowId(4)));
+        assert_eq!(idx.exact_dense_vector(RowId(4)), None);
+        assert!(!idx.contains_row(RowId(7)));
+        assert_eq!(idx.exact_dense_vector(RowId(7)), None);
+        // Newly added delta rows are visible and queryable.
+        for step in 0..25u64 {
+            assert!(idx.contains_row(RowId(100_000 + step)));
+        }
+        // Freeze/thaw round-trip preserves exact live set without leaking invalidated base rows.
+        let thawed = AnnIndex::thaw(&idx.freeze()).unwrap();
+        assert!(thawed.contains_row(RowId(1)));
+        assert!(!thawed.contains_row(RowId(4)));
+        assert!(!thawed.contains_row(RowId(7)));
+        assert!(thawed.contains_row(RowId(100_024)));
     }
 }

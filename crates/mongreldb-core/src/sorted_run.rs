@@ -4286,33 +4286,46 @@ impl RunReader {
                 }
             }
             let key = page_cache_key(self.table_id, self.header.run_id, column_id, page_seq);
-            let cached = self
-                .embedding_pages
-                .as_ref()
-                .and_then(|cache| cache.lock(&key).get(&key, Snapshot::unbounded()));
-            let raw = match cached {
-                Some(raw) => raw,
-                None => {
-                    let page = self.read_page(column_id, page_seq)?;
-                    let Some(raw) =
-                        columnar::decompress_plain_embedding_page(dim, &page, page_rows)?
-                    else {
-                        let decoded = columnar::decode_page(ty, &page, page_rows)?;
-                        return Ok(local_indices
-                            .iter()
-                            .map(|&idx| decoded.get(idx).cloned())
-                            .collect());
-                    };
-                    let raw = bytes::Bytes::from(raw);
-                    if let Some(cache) = &self.embedding_pages {
+            let raw_opt = if let Some(cache) = self.embedding_pages.clone() {
+                let (val, coalesced) = cache.single_flight().get_or_try_init::<MongrelError>(
+                    key,
+                    || cache.lock(&key).get(&key, Snapshot::unbounded()),
+                    || cache.lock(&key).peek(&key, Snapshot::unbounded()),
+                    || {
+                        let page = self.read_page(column_id, page_seq)?;
+                        let Some(raw) =
+                            columnar::decompress_plain_embedding_page(dim, &page, page_rows)?
+                        else {
+                            return Ok(None);
+                        };
+                        let raw = bytes::Bytes::from(raw);
                         cache.lock(&key).insert(crate::page::CachedPage {
                             content_hash: key,
                             committed_epoch: Epoch(0),
                             bytes: raw.clone(),
                         });
-                    }
-                    raw
+                        Ok(Some(raw))
+                    },
+                )?;
+                if coalesced {
+                    crate::trace::QueryTrace::record(|trace| {
+                        trace.singleflight_coalesced_decodes =
+                            trace.singleflight_coalesced_decodes.saturating_add(1);
+                    });
                 }
+                val
+            } else {
+                let page = self.read_page(column_id, page_seq)?;
+                columnar::decompress_plain_embedding_page(dim, &page, page_rows)?
+                    .map(bytes::Bytes::from)
+            };
+            let Some(raw) = raw_opt else {
+                let page = self.read_page(column_id, page_seq)?;
+                let decoded = columnar::decode_page(ty, &page, page_rows)?;
+                return Ok(local_indices
+                    .iter()
+                    .map(|&idx| decoded.get(idx).cloned())
+                    .collect());
             };
             return Ok(local_indices
                 .iter()
@@ -4692,9 +4705,12 @@ impl RunReader {
         // Sequentially cache the freshly-decoded pages — no parallel contention
         // on the insert, so every miss is reliably stored for the next scan.
         if let Some(cache) = &self.decoded_cache {
+            let protected = is_system_column_id(column_id);
             for (col, key) in parts_keys.iter_mut() {
                 if let Some(k) = key.take() {
-                    cache.lock(&k).insert(k, Arc::new(col.clone()));
+                    cache
+                        .lock(&k)
+                        .insert_with_priority(k, Arc::new(col.clone()), protected);
                 }
             }
         }
@@ -4745,17 +4761,36 @@ impl RunReader {
         nrows: usize,
     ) -> Result<std::sync::Arc<columnar::NativeColumn>> {
         let key = page_cache_key(self.table_id, self.header.run_id, column_id, seq);
-        if let Some(cache) = &self.decoded_cache {
-            if let Some(hit) = cache.lock(&key).try_get(&key) {
-                return Ok(hit);
+        if let Some(cache) = self.decoded_cache.clone() {
+            let protected = is_system_column_id(column_id);
+            let (col_opt, coalesced) = cache.single_flight().get_or_try_init::<MongrelError>(
+                key,
+                || cache.lock(&key).try_get(&key),
+                || cache.lock(&key).peek(&key),
+                || {
+                    let raw = self.read_page(column_id, seq)?;
+                    let col =
+                        std::sync::Arc::new(columnar::decode_page_native(ty.clone(), &raw, nrows)?);
+                    cache
+                        .lock(&key)
+                        .insert_with_priority(key, col.clone(), protected);
+                    Ok(Some(col))
+                },
+            )?;
+            if coalesced {
+                crate::trace::QueryTrace::record(|trace| {
+                    trace.singleflight_coalesced_decodes =
+                        trace.singleflight_coalesced_decodes.saturating_add(1);
+                });
+            }
+            if let Some(col) = col_opt {
+                return Ok(col);
             }
         }
         let raw = self.read_page(column_id, seq)?;
-        let col = std::sync::Arc::new(columnar::decode_page_native(ty, &raw, nrows)?);
-        if let Some(cache) = &self.decoded_cache {
-            cache.lock(&key).insert(key, col.clone());
-        }
-        Ok(col)
+        Ok(std::sync::Arc::new(columnar::decode_page_native(
+            ty, &raw, nrows,
+        )?))
     }
 
     /// Row ids whose Int64 value is in `[lo, hi]`, **skipping pages whose

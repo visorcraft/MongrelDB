@@ -134,16 +134,50 @@ impl HotIndex {
     }
 
     fn consolidate(&mut self) {
-        let inserted = self.entries().into_iter().collect();
-        self.frozen = Arc::new(vec![Arc::new(HotSegment {
-            inserted,
-            removed: HashSet::new(),
-        })]);
+        let sizes: Vec<usize> = self
+            .frozen
+            .iter()
+            .map(|seg| seg.inserted.len().saturating_add(seg.removed.len()))
+            .collect();
+        let Some((start, end)) = crate::select_tiered_suffix_merge_range(
+            &sizes,
+            crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES,
+        ) else {
+            return;
+        };
+        let mut inserted = BTreeMap::new();
+        let mut removed = HashSet::new();
+        for segment in &self.frozen[start..end] {
+            for key in &segment.removed {
+                inserted.remove(key);
+                if start > 0 {
+                    removed.insert(key.clone());
+                }
+            }
+            for (key, row_id) in &segment.inserted {
+                removed.remove(key);
+                inserted.insert(key.clone(), *row_id);
+            }
+        }
+        let frozen = Arc::make_mut(&mut self.frozen);
+        if inserted.is_empty() && removed.is_empty() {
+            frozen.drain(start..end);
+        } else {
+            let merged = Arc::new(HotSegment { inserted, removed });
+            frozen.splice(start..end, std::iter::once(merged));
+        }
     }
 
     #[cfg(test)]
     pub(crate) fn frozen_layer_count(&self) -> usize {
         self.frozen.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frozen_layer_ptr(&self, idx: usize) -> Option<*const ()> {
+        self.frozen
+            .get(idx)
+            .map(|seg| Arc::as_ptr(seg) as *const ())
     }
 }
 
@@ -175,5 +209,43 @@ mod tests {
         writer.insert(b"new".to_vec(), RowId(99));
         assert_eq!(generation.get(b"new"), None);
         assert_eq!(writer.get(b"new"), Some(RowId(99)));
+    }
+
+    #[test]
+    fn tiered_delta_consolidation_keeps_large_hot_base_shared_with_removals() {
+        let mut h = HotIndex::new();
+        let mut reference = BTreeMap::new();
+        let base_count = crate::FOREGROUND_DELTA_MERGE_MAX_ENTRIES + 128;
+        for i in 0..base_count as u64 {
+            let key = i.to_be_bytes().to_vec();
+            h.insert(key.clone(), RowId(i + 1));
+            reference.insert(key, RowId(i + 1));
+        }
+        h.seal();
+        let base_ptr = h.frozen_layer_ptr(0).expect("frozen base present");
+
+        for step in 0..24u64 {
+            let rem_key = step.to_be_bytes().to_vec();
+            assert_eq!(h.remove(&rem_key), reference.remove(&rem_key));
+            if step % 3 == 0 {
+                h.insert(rem_key.clone(), RowId(500_000 + step));
+                reference.insert(rem_key, RowId(500_000 + step));
+            }
+            let fresh = (1_000_000 + step).to_be_bytes().to_vec();
+            h.insert(fresh.clone(), RowId(1_000_000 + step));
+            reference.insert(fresh, RowId(1_000_000 + step));
+            h.seal();
+            assert_eq!(
+                h.frozen_layer_ptr(0),
+                Some(base_ptr),
+                "step {step}: large frozen[0] HotIndex base must stay shared"
+            );
+        }
+
+        for step in 0..24u64 {
+            let key = step.to_be_bytes().to_vec();
+            assert_eq!(h.get(&key), reference.get(&key).copied());
+        }
+        assert_eq!(h.entries(), reference.into_iter().collect::<Vec<_>>());
     }
 }

@@ -28,6 +28,52 @@ const LEAF_CAP: usize = 32;
 /// Composite version key: `(row_id, epoch)`.
 type VKey = (RowId, Epoch);
 
+/// Zero-clone borrowed view of one overlay row version stored in a [`BeTree`]
+/// or [`crate::mutable_run::MutableRun`]. Avoids cloning full `Row` column maps
+/// and wide payload buffers (`Vec<f32>`, `CONTENT`, `SPARSE_TERMS`) during MVCC
+/// visibility, tombstone, and TTL resolution.
+#[derive(Clone, Copy)]
+pub(crate) enum OverlayRowRef<'a> {
+    Borrowed(&'a Row),
+    Tombstone { epoch: Epoch },
+}
+
+impl<'a> OverlayRowRef<'a> {
+    #[inline]
+    pub(crate) fn committed_epoch(&self) -> Epoch {
+        match self {
+            Self::Borrowed(row) => row.committed_epoch,
+            Self::Tombstone { epoch } => *epoch,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn commit_ts(&self) -> Option<mongreldb_types::hlc::HlcTimestamp> {
+        match self {
+            Self::Borrowed(row) => row.commit_ts,
+            Self::Tombstone { .. } => None,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn as_live_row(&self) -> Option<&'a Row> {
+        match self {
+            Self::Borrowed(row) if !row.deleted => Some(row),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn to_tombstone_row(self, row_id: RowId) -> Row {
+        Row {
+            row_id,
+            committed_epoch: self.committed_epoch(),
+            columns: HashMap::new(),
+            deleted: true,
+            commit_ts: self.commit_ts(),
+        }
+    }
+}
+
 /// A pending mutation pending application to the leaves below a node.
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
@@ -40,6 +86,13 @@ impl Message {
         match self {
             Message::Upsert(r) => (r.row_id, r.committed_epoch),
             Message::Tombstone { row_id, epoch } => (*row_id, *epoch),
+        }
+    }
+
+    fn as_row_ref(&self) -> OverlayRowRef<'_> {
+        match self {
+            Message::Upsert(r) => OverlayRowRef::Borrowed(r),
+            Message::Tombstone { epoch, .. } => OverlayRowRef::Tombstone { epoch: *epoch },
         }
     }
 
@@ -539,6 +592,30 @@ impl BeTree {
         best
     }
 
+    /// Zero-clone counterpart of [`Self::get_version`]: resolves the newest
+    /// version of `row_id` with `epoch <= snapshot` (including tombstones)
+    /// without cloning any `Row` or column buffer.
+    pub(crate) fn get_version_ref<'a>(
+        &'a self,
+        row_id: RowId,
+        snapshot: Epoch,
+    ) -> Option<OverlayRowRef<'a>> {
+        let mut best: Option<OverlayRowRef<'a>> = None;
+        Self::collect_ref(&self.root, row_id, snapshot, &mut best);
+        best
+    }
+
+    /// Zero-clone counterpart of [`Self::visit_versions`]: visits every
+    /// buffered version of `row_id` in physical write order, borrowing leaf
+    /// and buffered `Upsert` rows directly without cloning.
+    pub(crate) fn visit_versions_ref<'a>(
+        &'a self,
+        row_id: RowId,
+        mut visit: impl FnMut(OverlayRowRef<'a>),
+    ) {
+        Self::visit_row_versions_ref(&self.root, row_id, &mut visit);
+    }
+
     /// Visible (non-deleted) row at `row_id` for `snapshot`.
     pub fn get_visible(&self, row_id: RowId, snapshot: Epoch) -> Option<Row> {
         let r = self.get(row_id, snapshot)?;
@@ -693,6 +770,85 @@ impl BeTree {
         match best {
             Some((be, _)) if *be >= epoch => {}
             _ => *best = Some((epoch, row)),
+        }
+    }
+
+    fn consider_ref<'a>(best: &mut Option<OverlayRowRef<'a>>, candidate: OverlayRowRef<'a>) {
+        match best {
+            Some(cur) if cur.committed_epoch() >= candidate.committed_epoch() => {}
+            _ => *best = Some(candidate),
+        }
+    }
+
+    fn collect_ref<'a>(
+        node: &'a Node,
+        row_id: RowId,
+        snapshot: Epoch,
+        best: &mut Option<OverlayRowRef<'a>>,
+    ) {
+        match node {
+            Node::Leaf { rows } => {
+                let upper =
+                    rows.partition_point(|r| (r.row_id, r.committed_epoch) <= (row_id, snapshot));
+                let mut i = upper;
+                while i > 0 {
+                    let i2 = i - 1;
+                    if rows[i2].row_id != row_id {
+                        break;
+                    }
+                    let r = &rows[i2];
+                    if r.committed_epoch <= snapshot {
+                        Self::consider_ref(best, OverlayRowRef::Borrowed(r));
+                    }
+                    i = i2;
+                }
+            }
+            Node::Internal {
+                keys,
+                children,
+                buffer,
+            } => {
+                for msg in buffer.iter().rev() {
+                    let (rid, e) = msg.key();
+                    if rid == row_id && e <= snapshot {
+                        Self::consider_ref(best, msg.as_row_ref());
+                    }
+                }
+                let i = Self::child_index(keys, (row_id, snapshot));
+                Self::collect_ref(&children[i], row_id, snapshot, best);
+            }
+        }
+    }
+
+    fn visit_row_versions_ref<'a>(
+        node: &'a Node,
+        row_id: RowId,
+        visit: &mut impl FnMut(OverlayRowRef<'a>),
+    ) {
+        match node {
+            Node::Leaf { rows } => {
+                let start = rows.partition_point(|row| row.row_id < row_id);
+                let end = rows.partition_point(|row| row.row_id <= row_id);
+                for row in &rows[start..end] {
+                    visit(OverlayRowRef::Borrowed(row));
+                }
+            }
+            Node::Internal {
+                keys,
+                children,
+                buffer,
+            } => {
+                let first = Self::child_index(keys, (row_id, Epoch::ZERO));
+                let last = Self::child_index(keys, (row_id, Epoch(u64::MAX)));
+                for child in &children[first..=last] {
+                    Self::visit_row_versions_ref(child, row_id, visit);
+                }
+                for message in buffer {
+                    if message.key().0 == row_id {
+                        visit(message.as_row_ref());
+                    }
+                }
+            }
         }
     }
 
@@ -1193,5 +1349,64 @@ mod tests {
             0,
             "cancellation lands before the first version streams"
         );
+    }
+
+    #[test]
+    fn get_version_ref_matches_get_version_across_upserts_tombstones_and_hlc() {
+        let mut t = BeTree::new();
+        let ts1 = mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 100,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+        let ts2 = mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 200,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+        let ts3 = mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 300,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+        t.insert_row(Row::new_with_hlc(RowId(1), Epoch(1), ts1).with_column(1, Value::Int64(10)));
+        t.insert_row(Row::new_with_hlc(RowId(1), Epoch(2), ts2).with_column(1, Value::Int64(20)));
+        t.delete(RowId(1), Epoch(3));
+        t.insert_row(Row::new_with_hlc(RowId(1), Epoch(4), ts3).with_column(1, Value::Int64(40)));
+        t.insert_row(val_row(2, 2, 200));
+        t.delete(RowId(2), Epoch(5));
+
+        for snap in [
+            crate::epoch::Snapshot::at(Epoch(0)),
+            crate::epoch::Snapshot::at(Epoch(1)),
+            crate::epoch::Snapshot::at(Epoch(2)),
+            crate::epoch::Snapshot::at(Epoch(3)),
+            crate::epoch::Snapshot::at(Epoch(4)),
+            crate::epoch::Snapshot::at(Epoch(5)),
+            crate::epoch::Snapshot::at_hlc(Epoch(10), ts1),
+            crate::epoch::Snapshot::at_hlc(Epoch(10), ts2),
+            crate::epoch::Snapshot::at_hlc(Epoch(10), ts3),
+        ] {
+            for rid in [RowId(1), RowId(2), RowId(99)] {
+                let owned = t.get_version(rid, snap.epoch);
+                let borrowed = t.get_version_ref(rid, snap.epoch);
+                match (&owned, borrowed) {
+                    (None, None) => {}
+                    (Some((e1, r1)), Some(OverlayRowRef::Borrowed(r2))) => {
+                        assert_eq!(*e1, r2.committed_epoch);
+                        assert_eq!(r1.deleted, r2.deleted);
+                        assert_eq!(r1.columns, r2.columns);
+                        assert_eq!(r1.commit_ts, r2.commit_ts);
+                    }
+                    (Some((e1, r1)), Some(OverlayRowRef::Tombstone { epoch })) => {
+                        assert!(r1.deleted);
+                        assert_eq!(*e1, epoch);
+                    }
+                    _ => {
+                        panic!("get_version_ref diverged from get_version for {rid:?} at {snap:?}")
+                    }
+                }
+            }
+        }
     }
 }

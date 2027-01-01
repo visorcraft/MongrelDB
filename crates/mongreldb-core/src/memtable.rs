@@ -535,6 +535,56 @@ impl Memtable {
                 .any(|segment| segment.tree.contains_row_id(row_id))
     }
 
+    /// Zero-clone counterpart of [`Self::get_version_at`]: resolves the newest
+    /// version of `row_id` visible under `snapshot` (including tombstones)
+    /// without cloning any `Row` or column buffer.
+    pub(crate) fn get_version_ref_at<'a>(
+        &'a self,
+        row_id: RowId,
+        snapshot: crate::epoch::Snapshot,
+    ) -> Option<crate::be_tree::OverlayRowRef<'a>> {
+        if !snapshot.uses_hlc_authority() {
+            let mut best = self.active.tree.get_version_ref(row_id, snapshot.epoch);
+            for segment in self.frozen.iter().rev() {
+                let Some(candidate) = segment.tree.get_version_ref(row_id, snapshot.epoch) else {
+                    continue;
+                };
+                if best
+                    .as_ref()
+                    .is_none_or(|cur| candidate.committed_epoch() > cur.committed_epoch())
+                {
+                    best = Some(candidate);
+                }
+            }
+            return best;
+        }
+
+        let mut best: Option<crate::be_tree::OverlayRowRef<'a>> = None;
+        for segment in self
+            .frozen
+            .iter()
+            .map(|segment| &segment.tree)
+            .chain(std::iter::once(&self.active.tree))
+        {
+            segment.visit_versions_ref(row_id, |candidate| {
+                if !snapshot.observes_row(candidate.committed_epoch(), candidate.commit_ts()) {
+                    return;
+                }
+                if best.as_ref().is_none_or(|current| {
+                    crate::epoch::version_supersedes(
+                        candidate.committed_epoch(),
+                        candidate.commit_ts(),
+                        current.committed_epoch(),
+                        current.commit_ts(),
+                    )
+                }) {
+                    best = Some(candidate);
+                }
+            });
+        }
+        best
+    }
+
     pub fn get_version_at(
         &self,
         row_id: RowId,
@@ -701,23 +751,40 @@ impl Memtable {
     }
 
     fn consolidate(&mut self) {
-        let mut tree = BeTree::new();
-        for row in self
+        let sizes: Vec<usize> = self
             .frozen
             .iter()
-            .flat_map(|segment| segment.tree.versions())
-        {
-            tree.insert_row(row);
+            .map(|segment| usize::try_from(segment.byte_size).unwrap_or(usize::MAX))
+            .collect();
+        let Some((start, end)) = crate::select_tiered_suffix_merge_range(
+            &sizes,
+            crate::FOREGROUND_DELTA_MERGE_MAX_BYTES,
+        ) else {
+            return;
+        };
+        let mut tree = BeTree::new();
+        let mut byte_size = 0u64;
+        for segment in &self.frozen[start..end] {
+            byte_size = byte_size.saturating_add(segment.byte_size);
+            for row in segment.tree.versions() {
+                tree.insert_row(row);
+            }
         }
-        self.frozen = Arc::new(vec![Arc::new(MemtableSegment {
-            tree,
-            byte_size: self.byte_size,
-        })]);
+        let merged = Arc::new(MemtableSegment { tree, byte_size });
+        let frozen = Arc::make_mut(&mut self.frozen);
+        frozen.splice(start..end, std::iter::once(merged));
     }
 
     #[cfg(test)]
     pub(crate) fn frozen_layer_count(&self) -> usize {
         self.frozen.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frozen_layer_ptr(&self, idx: usize) -> Option<*const ()> {
+        self.frozen
+            .get(idx)
+            .map(|segment| Arc::as_ptr(segment) as *const ())
     }
 
     /// Snapshot all versions in ascending `(RowId, Epoch)` order without
@@ -1321,5 +1388,64 @@ mod tests {
             .next_controlled(&control)
             .expect_err("cancelled control must stop the gather");
         assert!(matches!(err, crate::MongrelError::Cancelled));
+    }
+
+    #[test]
+    fn tiered_delta_consolidation_keeps_large_memtable_base_shared_and_ref_matches_owned() {
+        let mut m = Memtable::new();
+        let payload = vec![0xABu8; 2048];
+        // ~1.2 MiB base exceeds FOREGROUND_DELTA_MERGE_MAX_BYTES (1 MiB).
+        for i in 0..600u64 {
+            m.upsert(
+                Row::new(RowId(i + 1), Epoch(1))
+                    .with_column(1, Value::Int64(i as i64))
+                    .with_column(2, Value::Bytes(payload.clone())),
+            );
+        }
+        m.seal();
+        let base_ptr = m.frozen_layer_ptr(0).expect("frozen base present");
+
+        for step in 0..24u64 {
+            m.upsert(row(100_000 + step, step + 2));
+            if step == 5 {
+                m.tombstone(RowId(1), Epoch(step + 2));
+            }
+            m.seal();
+            assert_eq!(
+                m.frozen_layer_ptr(0),
+                Some(base_ptr),
+                "step {step}: large frozen[0] Memtable base must remain shared"
+            );
+        }
+        // Verify zero-clone get_version_ref_at parity against get_version_at.
+        for snap in [
+            Snapshot::at(Epoch(1)),
+            Snapshot::at(Epoch(10)),
+            Snapshot::at(Epoch(30)),
+        ] {
+            for rid in [
+                RowId(1),
+                RowId(2),
+                RowId(100_000),
+                RowId(100_023),
+                RowId(999_999),
+            ] {
+                let owned = m.get_version_at(rid, snap);
+                let borrowed = m.get_version_ref_at(rid, snap);
+                match (&owned, borrowed) {
+                    (None, None) => {}
+                    (Some((e, r1)), Some(crate::be_tree::OverlayRowRef::Borrowed(r2))) => {
+                        assert_eq!(*e, r2.committed_epoch);
+                        assert_eq!(r1.deleted, r2.deleted);
+                        assert_eq!(r1.columns, r2.columns);
+                    }
+                    (Some((e, r1)), Some(crate::be_tree::OverlayRowRef::Tombstone { epoch })) => {
+                        assert!(r1.deleted);
+                        assert_eq!(*e, epoch);
+                    }
+                    _ => panic!("get_version_ref_at mismatch for {rid:?} at {snap:?}"),
+                }
+            }
+        }
     }
 }

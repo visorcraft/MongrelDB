@@ -1,0 +1,922 @@
+//! Wave 2 regression & correctness gates for `mongreldb-core` 32M `.sr` /
+//! `global.idx` optimizations:
+//! - P1.1: metadata-only overlay visibility resolution (zero full `Row` clones
+//!   during visibility/tombstone/TTL resolution)
+//! - P1.2: shared-lock cached immutable scored `TableReadGeneration` reuse with
+//!   coordinated run/retention pins and full invalidation coverage
+//! - P1.4: panic-safe single-flight cold page decode + protected `SYS_*`
+//!   decoded-cache metadata partition (plaintext & encrypted DBs)
+//! - P1.6: single-pass linear inverse-LF FM recovery on v8 persisted segments
+
+use mongreldb_core::query::{
+    Condition, Fusion, NamedRetriever, Query, Rerank, Retriever, SearchRequest, VectorMetric,
+};
+use mongreldb_core::schema::{
+    AnnOptions, AnnQuantization, ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema,
+    TypeId,
+};
+use mongreldb_core::security::{PolicyCommand, RowPolicy, SecurityCatalog, SecurityExpr};
+use mongreldb_core::trace::QueryTrace;
+use mongreldb_core::{CheckpointOptions, Database, OpenOptions, Permission, RunCompression, Value};
+use std::sync::{Arc, Barrier};
+use tempfile::tempdir;
+
+fn pk_flags() -> ColumnFlags {
+    ColumnFlags::empty().with(ColumnFlags::PRIMARY_KEY)
+}
+
+fn encode_sparse_pairs(pairs: &[(u32, f32)]) -> Value {
+    Value::Bytes(bincode::serialize(&pairs.to_vec()).unwrap())
+}
+
+fn wave2_hybrid_schema(dim: u32) -> Schema {
+    Schema {
+        schema_id: 1,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: pk_flags(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "tag".into(),
+                ty: TypeId::Int64,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 3,
+                name: "expires_at".into(),
+                ty: TypeId::TimestampNanos,
+                flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 4,
+                name: "vec".into(),
+                ty: TypeId::Embedding { dim },
+                flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 5,
+                name: "sparse".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 6,
+                name: "body".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 7,
+                name: "owner".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 8,
+                name: "fm_text".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+        ],
+        indexes: vec![
+            IndexDef {
+                name: "idx_tag".into(),
+                column_id: 2,
+                kind: IndexKind::Bitmap,
+                options: IndexOptions::default(),
+                predicate: None,
+            },
+            IndexDef {
+                name: "idx_ann".into(),
+                column_id: 4,
+                kind: IndexKind::Ann,
+                options: IndexOptions {
+                    ann: Some(AnnOptions {
+                        quantization: AnnQuantization::Dense,
+                        m: 8,
+                        ef_construction: 32,
+                        ef_search: 32,
+                        ..AnnOptions::default()
+                    }),
+                    ..IndexOptions::default()
+                },
+                predicate: None,
+            },
+            IndexDef {
+                name: "idx_sparse".into(),
+                column_id: 5,
+                kind: IndexKind::Sparse,
+                options: IndexOptions::default(),
+                predicate: None,
+            },
+            IndexDef {
+                name: "idx_bm25".into(),
+                column_id: 6,
+                kind: IndexKind::Bm25,
+                options: IndexOptions::default(),
+                predicate: None,
+            },
+            IndexDef {
+                name: "idx_fm".into(),
+                column_id: 8,
+                kind: IndexKind::FmIndex,
+                options: IndexOptions::default(),
+                predicate: None,
+            },
+        ],
+        ..Schema::default()
+    }
+}
+
+fn make_row(
+    id: i64,
+    tag: i64,
+    expires_at: Option<i64>,
+    vec: Vec<f32>,
+    sparse: &[(u32, f32)],
+    body: Vec<u8>,
+    owner: &[u8],
+) -> Vec<(u16, Value)> {
+    let fm_text = body[..body.len().min(64)].to_vec();
+    vec![
+        (1, Value::Int64(id)),
+        (2, Value::Int64(tag)),
+        (3, expires_at.map_or(Value::Null, Value::Int64)),
+        (4, Value::Embedding(vec)),
+        (5, encode_sparse_pairs(sparse)),
+        (6, Value::Bytes(body)),
+        (7, Value::Bytes(owner.to_vec())),
+        (8, Value::Bytes(fm_text)),
+    ]
+}
+
+fn unit_vec(dim: usize, hot: usize) -> Vec<f32> {
+    let mut v = vec![0.0f32; dim];
+    v[hot % dim] = 1.0;
+    v
+}
+
+#[test]
+fn p1_1_overlay_visibility_parity_with_wide_payloads_ttl_rls_and_tombstones() {
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.create_table("docs", wave2_hybrid_schema(8)).unwrap();
+
+    // Base flushed .sr run with wide 16 KiB body payloads.
+    let wide_prefix = |label: &str| {
+        let mut b = format!("needle {label} ").into_bytes();
+        b.resize(16 * 1024, b'x');
+        b
+    };
+    let far_future_ns = i64::MAX / 2;
+    let base_rows = vec![
+        make_row(
+            1,
+            10,
+            Some(far_future_ns),
+            unit_vec(8, 0),
+            &[(1, 1.0)],
+            wide_prefix("r1_base"),
+            b"alice",
+        ),
+        make_row(
+            2,
+            10,
+            Some(far_future_ns),
+            unit_vec(8, 0),
+            &[(1, 1.0)],
+            wide_prefix("r2_base"),
+            b"alice",
+        ),
+        make_row(
+            3,
+            10,
+            Some(far_future_ns),
+            unit_vec(8, 0),
+            &[(1, 1.0)],
+            wide_prefix("r3_base"),
+            b"alice",
+        ),
+        make_row(
+            4,
+            10,
+            Some(1),
+            unit_vec(8, 0),
+            &[(1, 1.0)],
+            wide_prefix("r4_expired"),
+            b"alice",
+        ),
+        make_row(
+            5,
+            10,
+            Some(far_future_ns),
+            unit_vec(8, 0),
+            &[(1, 1.0)],
+            wide_prefix("r5_bob"),
+            b"bob",
+        ),
+    ];
+    db.bulk_load("docs", base_rows).unwrap();
+    db.checkpoint_with_options(CheckpointOptions::default())
+        .unwrap();
+
+    // Enable TTL on `expires_at` (row 4 expires immediately).
+    {
+        let handle = db.table("docs").unwrap();
+        let mut guard = handle.lock();
+        guard.set_ttl("expires_at", 1).unwrap();
+        // Overlay in memtable: update row 1 with new body, delete row 2 (tombstone),
+        // insert brand-new row 6.
+        guard
+            .put(make_row(
+                1,
+                10,
+                Some(far_future_ns),
+                unit_vec(8, 0),
+                &[(1, 1.0)],
+                wide_prefix("r1_updated"),
+                b"alice",
+            ))
+            .unwrap();
+        // Look up the internal RowId of PK id=2 before deleting it (bulk_load
+        // assigns 0-based RowIds: id=1 -> RowId(0), id=2 -> RowId(1), ...).
+        let rid_of_2 = guard
+            .lookup_pk(&Value::Int64(2).encode_key())
+            .expect("pk id=2 present");
+        guard.delete(rid_of_2).unwrap();
+        guard
+            .put(make_row(
+                6,
+                10,
+                Some(far_future_ns),
+                unit_vec(8, 0),
+                &[(1, 1.0)],
+                wide_prefix("r6_mem"),
+                b"alice",
+            ))
+            .unwrap();
+        guard.commit().unwrap();
+    }
+
+    // Point-lookup query path exercises the borrowed overlay path BEFORE
+    // enabling auth (must exclude tombstoned row 2 and TTL-expired row 4).
+    let point_rows = db
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(Condition::BitmapEq {
+                column_id: 2,
+                value: Value::Int64(10).encode_key(),
+            }),
+            None,
+        )
+        .unwrap();
+    let mut point_ids: Vec<i64> = point_rows
+        .iter()
+        .map(|r| match r.columns.get(&1) {
+            Some(Value::Int64(id)) => *id,
+            _ => panic!("expected id"),
+        })
+        .collect();
+    point_ids.sort_unstable();
+    assert_eq!(point_ids, vec![1, 3, 5, 6]);
+
+    // Configure RLS so `alice` sees only `owner == "alice"`.
+    db.create_user("alice", "StrongPass!123").unwrap();
+    db.create_role("reader").unwrap();
+    db.grant_permission(
+        "reader",
+        Permission::Select {
+            table: "docs".into(),
+        },
+    )
+    .unwrap();
+    db.grant_role("alice", "reader").unwrap();
+    db.set_security_catalog(SecurityCatalog {
+        rls_tables: vec!["docs".into()],
+        policies: vec![RowPolicy {
+            name: "owner_only".into(),
+            table: "docs".into(),
+            command: PolicyCommand::Select,
+            subjects: vec!["public".into()],
+            permissive: true,
+            using: Some(SecurityExpr::ColumnEqCurrentUser { column: 7 }),
+            with_check: None,
+        }],
+        masks: Vec::new(),
+    })
+    .unwrap();
+    let alice = db
+        .authenticate_principal("alice", "StrongPass!123")
+        .unwrap();
+
+    // Hybrid scored search across ANN + Sparse + BM25 must honor overlay update
+    // (row 1), tombstone (row 2), TTL expiry (row 4), RLS denial (row 5), and
+    // memtable insert (row 6).
+    let req = SearchRequest {
+        must: vec![Condition::BitmapEq {
+            column_id: 2,
+            value: Value::Int64(10).encode_key(),
+        }],
+        retrievers: vec![
+            NamedRetriever {
+                name: "ann".into(),
+                weight: 1.0,
+                retriever: Retriever::Ann {
+                    column_id: 4,
+                    query: unit_vec(8, 0),
+                    k: 10,
+                },
+            },
+            NamedRetriever {
+                name: "sparse".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: 5,
+                    query: vec![(1, 1.0)],
+                    k: 10,
+                },
+            },
+            NamedRetriever {
+                name: "bm25".into(),
+                weight: 1.0,
+                retriever: Retriever::Bm25 {
+                    column_id: 6,
+                    query: "needle".into(),
+                    k: 10,
+                },
+            },
+        ],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: Some(Rerank::ExactVector {
+            embedding_column: 4,
+            query: unit_vec(8, 0),
+            metric: VectorMetric::Cosine,
+            candidate_limit: 10,
+            weight: 1.0,
+        }),
+        projection: Some(vec![1, 6]),
+        limit: 10,
+    };
+    let hits = db
+        .search_for_principal_with_context("docs", &req, alice.as_ref(), None)
+        .unwrap();
+    let mut ids: Vec<i64> = hits
+        .iter()
+        .map(|h| match h.cells[0].1 {
+            Value::Int64(id) => id,
+            _ => panic!("expected id"),
+        })
+        .collect();
+    ids.sort_unstable();
+    assert_eq!(
+        ids,
+        vec![1, 3, 6],
+        "tombstoned, expired, and RLS-denied rows excluded"
+    );
+
+    let row1_body = hits
+        .iter()
+        .find(|h| h.cells[0].1 == Value::Int64(1))
+        .map(|h| match &h.cells[1].1 {
+            Value::Bytes(b) => b.as_slice(),
+            _ => panic!("expected bytes"),
+        })
+        .unwrap();
+    assert!(
+        row1_body.starts_with(b"needle r1_updated "),
+        "overlay update superseded flushed .sr row"
+    );
+}
+
+#[test]
+fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
+    let dir = tempdir().unwrap();
+    let db = Arc::new(Database::create(dir.path()).unwrap());
+    db.create_table("docs", wave2_hybrid_schema(8)).unwrap();
+
+    let rows: Vec<_> = (1..=64i64)
+        .map(|id| {
+            make_row(
+                id,
+                if id <= 32 { 1 } else { 2 },
+                Some(i64::MAX / 2),
+                unit_vec(8, id as usize),
+                &[(1, 1.0)],
+                format!("doc_{id} shared generation body").into_bytes(),
+                if id % 2 == 0 { b"alice" } else { b"bob" },
+            )
+        })
+        .collect();
+    db.bulk_load("docs", rows).unwrap();
+    db.checkpoint_with_options(CheckpointOptions::default())
+        .unwrap();
+
+    let req = SearchRequest {
+        must: vec![Condition::BitmapEq {
+            column_id: 2,
+            value: Value::Int64(1).encode_key(),
+        }],
+        retrievers: vec![
+            NamedRetriever {
+                name: "ann".into(),
+                weight: 1.0,
+                retriever: Retriever::Ann {
+                    column_id: 4,
+                    query: unit_vec(8, 2),
+                    k: 16,
+                },
+            },
+            NamedRetriever {
+                name: "sparse".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: 5,
+                    query: vec![(1, 1.0)],
+                    k: 16,
+                },
+            },
+        ],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: Some(Rerank::ExactVector {
+            embedding_column: 4,
+            query: unit_vec(8, 2),
+            metric: VectorMetric::Cosine,
+            candidate_limit: 16,
+            weight: 1.0,
+        }),
+        projection: Some(vec![1]),
+        limit: 8,
+    };
+
+    // 1. Prime + run 16 concurrent readers behind a barrier: must hit the
+    //    cached read generation under a shared read lock with zero COW clones
+    //    and drop active_read_generations back to 0 when done.
+    let (prime_hits, prime_trace) =
+        QueryTrace::capture(|| db.search_for_current_principal("docs", &req).unwrap());
+    assert_eq!(prime_hits.len(), 8);
+    assert!(
+        !prime_trace.scored_generation_cache_hit,
+        "first query primes cache"
+    );
+
+    let barrier = Arc::new(Barrier::new(16));
+    let mut handles = Vec::with_capacity(16);
+    for _ in 0..16 {
+        let db_ref = Arc::clone(&db);
+        let b = Arc::clone(&barrier);
+        let req_c = req.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            let (hits, trace) = QueryTrace::capture(|| {
+                db_ref.search_for_current_principal("docs", &req_c).unwrap()
+            });
+            assert_eq!(hits.len(), 8);
+            trace.scored_generation_cache_hit
+        }));
+    }
+    let cache_hits = handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .filter(|&hit| hit)
+        .count();
+    assert_eq!(
+        cache_hits, 16,
+        "all 16 clean concurrent readers must hit cached generation"
+    );
+
+    let handle = db.table("docs").unwrap();
+    let (hits_stat, misses_stat) = handle.cached_read_generation_stats();
+    assert_eq!(misses_stat, 1);
+    assert_eq!(hits_stat, 16);
+    let gen_stats = handle.generation_stats();
+    assert_eq!(
+        gen_stats.active_read_generations, 0,
+        "no leaked active read generations"
+    );
+    assert_eq!(
+        gen_stats.cow_clone_count, 0,
+        "cached generation must not force COW clones"
+    );
+
+    // 2. Idle cached generation MUST NOT hold any phantom GC pin!
+    {
+        let table = handle.read();
+        assert!(
+            table.pin_registry().oldest_pinned().is_none(),
+            "idle cached read generation must never pin version GC"
+        );
+    }
+
+    // 3. Data write invalidates cache immediately; next query misses and sees
+    //    the newly committed row, and compaction + GC reclaim retired runs cleanly.
+    {
+        let mut guard = handle.lock();
+        guard
+            .put(make_row(
+                999,
+                1,
+                Some(i64::MAX / 2),
+                unit_vec(8, 2),
+                &[(1, 10.0)],
+                b"brand new row 999".to_vec(),
+                b"alice",
+            ))
+            .unwrap();
+        guard.commit().unwrap();
+    }
+    let (after_write_hits, after_write_trace) =
+        QueryTrace::capture(|| db.search_for_current_principal("docs", &req).unwrap());
+    assert!(
+        !after_write_trace.scored_generation_cache_hit,
+        "write must invalidate cached generation"
+    );
+    assert!(
+        after_write_hits
+            .iter()
+            .any(|h| h.cells[0].1 == Value::Int64(999)),
+        "new row visible immediately after write invalidation"
+    );
+    // Subsequent clean read hits the refreshed cached generation again.
+    let (_, rehit_trace) =
+        QueryTrace::capture(|| db.search_for_current_principal("docs", &req).unwrap());
+    assert!(rehit_trace.scored_generation_cache_hit);
+
+    // 4. Compaction + GC succeed cleanly (zero phantom pins blocking GC) and
+    //    invalidate the cached generation.
+    db.checkpoint_with_options(CheckpointOptions::default())
+        .unwrap();
+    let _ = db.compact_table("docs").unwrap();
+    let _ = db.gc().unwrap();
+    let (_, post_compact_trace) =
+        QueryTrace::capture(|| db.search_for_current_principal("docs", &req).unwrap());
+    assert!(
+        !post_compact_trace.scored_generation_cache_hit,
+        "compaction must invalidate cached generation"
+    );
+
+    // 5. TTL change invalidates cache.
+    {
+        let mut guard = handle.lock();
+        guard.set_ttl("expires_at", 1).unwrap();
+    }
+    let (_, post_ttl_trace) =
+        QueryTrace::capture(|| db.search_for_current_principal("docs", &req).unwrap());
+    assert!(
+        !post_ttl_trace.scored_generation_cache_hit,
+        "set_ttl must invalidate cached generation"
+    );
+
+    // 6. DDL (`drop_index` and `add_column`) invalidates cache.
+    let (_, warm_before_ddl) =
+        QueryTrace::capture(|| db.search_for_current_principal("docs", &req).unwrap());
+    assert!(warm_before_ddl.scored_generation_cache_hit);
+    db.drop_index("docs", "idx_fm").unwrap();
+    let (_, post_drop_idx) =
+        QueryTrace::capture(|| db.search_for_current_principal("docs", &req).unwrap());
+    assert!(
+        !post_drop_idx.scored_generation_cache_hit,
+        "drop_index must invalidate cached generation"
+    );
+    db.add_column(
+        "docs",
+        "extra",
+        TypeId::Int64,
+        ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+        None,
+    )
+    .unwrap();
+    let (_, post_add_col) =
+        QueryTrace::capture(|| db.search_for_current_principal("docs", &req).unwrap());
+    assert!(
+        !post_add_col.scored_generation_cache_hit,
+        "add_column must invalidate cached generation"
+    );
+
+    // 7. Security / RLS policy change is enforced live EVEN WHEN hitting a
+    //    cached read generation!
+    db.create_user("alice", "StrongPass!123").unwrap();
+    db.create_role("reader").unwrap();
+    db.grant_permission(
+        "reader",
+        Permission::Select {
+            table: "docs".into(),
+        },
+    )
+    .unwrap();
+    db.grant_role("alice", "reader").unwrap();
+    let alice = db
+        .authenticate_principal("alice", "StrongPass!123")
+        .unwrap();
+
+    // Prime cache while RLS is off -> alice sees odd & even ids.
+    let (pre_rls_hits, _) = QueryTrace::capture(|| {
+        db.search_for_principal_with_context("docs", &req, alice.as_ref(), None)
+            .unwrap()
+    });
+    assert!(pre_rls_hits
+        .iter()
+        .any(|h| matches!(h.cells[0].1, Value::Int64(id) if id % 2 != 0)));
+
+    // Enable RLS without touching the table itself: cached generation hits AND
+    // immediately filters out bob's odd rows!
+    db.set_security_catalog(SecurityCatalog {
+        rls_tables: vec!["docs".into()],
+        policies: vec![RowPolicy {
+            name: "owner_only".into(),
+            table: "docs".into(),
+            command: PolicyCommand::Select,
+            subjects: vec!["public".into()],
+            permissive: true,
+            using: Some(SecurityExpr::ColumnEqCurrentUser { column: 7 }),
+            with_check: None,
+        }],
+        masks: Vec::new(),
+    })
+    .unwrap();
+    let (post_rls_hits, post_rls_trace) = QueryTrace::capture(|| {
+        db.search_for_principal_with_context("docs", &req, alice.as_ref(), None)
+            .unwrap()
+    });
+    assert!(
+        post_rls_trace.scored_generation_cache_hit,
+        "policy change did not mutate table data; cached generation still reusable"
+    );
+    assert!(
+        !post_rls_hits.is_empty()
+            && post_rls_hits
+                .iter()
+                .all(|h| matches!(h.cells[0].1, Value::Int64(id) if id % 2 == 0 || id == 999)),
+        "live RLS policy MUST be enforced on cached generation"
+    );
+
+    // 8. Truncate (staged + committed) invalidates cache and yields 0 hits.
+    {
+        let mut guard = handle.lock();
+        guard.truncate().unwrap();
+        guard.commit().unwrap();
+    }
+    let (post_trunc_hits, post_trunc_trace) = QueryTrace::capture(|| {
+        db.search_for_principal_with_context("docs", &req, alice.as_ref(), None)
+            .unwrap()
+    });
+    assert!(!post_trunc_trace.scored_generation_cache_hit);
+    assert!(post_trunc_hits.is_empty());
+}
+
+#[test]
+fn p1_4_concurrent_cold_sr_page_single_flight_and_encrypted_tamper_fail_closed() {
+    for encrypted in [false, true] {
+        let dir = tempdir().unwrap();
+        let passphrase = "wave2-single-flight-strong-passphrase";
+        {
+            let db = if encrypted {
+                Database::create_encrypted(dir.path(), passphrase).unwrap()
+            } else {
+                Database::create(dir.path()).unwrap()
+            };
+            db.create_table("docs", wave2_hybrid_schema(64)).unwrap();
+
+            // Insert 256 rows with compressible 4 KiB bodies + 64-d embeddings so
+            // both `body` (DecodedPageCache) and `vec` (embedding_pages) are
+            // compressed Zstd pages on disk.
+            let rows: Vec<_> = (1..=256i64)
+                .map(|id| {
+                    let mut body = format!("cold_sf_row_{id:04} ").into_bytes();
+                    body.resize(4096, b'A' + (id % 26) as u8);
+                    let mut v = vec![0.01f32; 64];
+                    v[(id as usize) % 64] = 1.0;
+                    make_row(id, 7, None, v, &[(1, 1.0)], body, b"u")
+                })
+                .collect();
+            db.bulk_load("docs", rows).unwrap();
+            db.checkpoint_with_options(CheckpointOptions {
+                compression: RunCompression::Zstd(3),
+            })
+            .unwrap();
+        }
+
+        // Reopen completely cold (empty decoded_cache & embedding_pages) and
+        // release 24 concurrent threads on the exact same cold pages.
+        let db = Arc::new(if encrypted {
+            Database::open_encrypted_with_options(dir.path(), passphrase, OpenOptions::default())
+                .unwrap()
+        } else {
+            Database::open(dir.path()).unwrap()
+        });
+
+        let req = SearchRequest {
+            must: Vec::new(),
+            retrievers: vec![NamedRetriever {
+                name: "sparse".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: 5,
+                    query: vec![(1, 1.0)],
+                    k: 16,
+                },
+            }],
+            fusion: Fusion::ReciprocalRank { constant: 60 },
+            rerank: None,
+            projection: Some(vec![1, 4, 6]),
+            limit: 8,
+        };
+
+        let barrier = Arc::new(Barrier::new(24));
+        let mut handles = Vec::with_capacity(24);
+        for _ in 0..24 {
+            let db_ref = Arc::clone(&db);
+            let b = Arc::clone(&barrier);
+            let req_c = req.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                let (hits, trace) = QueryTrace::capture(|| {
+                    db_ref.search_for_current_principal("docs", &req_c).unwrap()
+                });
+                assert_eq!(hits.len(), 8);
+                let sig: Vec<(i64, Vec<u8>, usize)> = hits
+                    .into_iter()
+                    .map(|h| {
+                        let Value::Int64(id) = h.cells[0].1 else {
+                            panic!("expected id");
+                        };
+                        let Value::Embedding(vec) = &h.cells[1].1 else {
+                            panic!("expected embedding");
+                        };
+                        let Value::Bytes(body) = &h.cells[2].1 else {
+                            panic!("expected body");
+                        };
+                        assert_eq!(vec.len(), 64);
+                        assert!(body.starts_with(format!("cold_sf_row_{id:04} ").as_bytes()));
+                        (id, body[..24].to_vec(), vec.len())
+                    })
+                    .collect();
+                (sig, trace.singleflight_coalesced_decodes)
+            }));
+        }
+        let mut results = Vec::with_capacity(24);
+        let mut total_coalesced = 0usize;
+        for h in handles {
+            let (sig, coalesced) = h.join().unwrap();
+            total_coalesced += coalesced;
+            results.push(sig);
+        }
+        for sig in &results[1..] {
+            assert_eq!(
+                sig, &results[0],
+                "all 24 concurrent readers must see identical results"
+            );
+        }
+        assert!(
+            total_coalesced > 0,
+            "encrypted={encrypted}: expected at least one single-flight coalesced cold page decode across 24 threads"
+        );
+        drop(db);
+
+        // Tamper test on encrypted DB: corrupt a byte in the `.sr` page payload
+        // on disk and verify concurrent cold readers ALL fail closed with zero
+        // deadlock or leaked plaintext.
+        if encrypted {
+            let mut sr_files = Vec::new();
+            fn find_sr(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+                for entry in std::fs::read_dir(dir).unwrap().flatten() {
+                    let path = entry.path();
+                    if path.is_dir() {
+                        find_sr(&path, out);
+                    } else if path.extension().and_then(|e| e.to_str()) == Some("sr") {
+                        out.push(path);
+                    }
+                }
+            }
+            find_sr(dir.path(), &mut sr_files);
+            assert!(!sr_files.is_empty());
+            for sr_path in &sr_files {
+                let mut bytes = std::fs::read(sr_path).unwrap();
+                let mid = bytes.len() / 2;
+                bytes[mid] ^= 0xFF;
+                std::fs::write(sr_path, bytes).unwrap();
+            }
+            let open_res = Database::open_encrypted_with_options(
+                dir.path(),
+                passphrase,
+                OpenOptions::default(),
+            );
+            match open_res {
+                Err(_) => {
+                    // Fail-closed at open (run checksum verification rejected tamper).
+                }
+                Ok(db) => {
+                    let db = Arc::new(db);
+                    let b = Arc::new(Barrier::new(8));
+                    let handles: Vec<_> = (0..8)
+                        .map(|_| {
+                            let db_ref = Arc::clone(&db);
+                            let b_ref = Arc::clone(&b);
+                            let req_c = req.clone();
+                            std::thread::spawn(move || {
+                                b_ref.wait();
+                                db_ref.search_for_current_principal("docs", &req_c)
+                            })
+                        })
+                        .collect();
+                    for h in handles {
+                        assert!(
+                            h.join().unwrap().is_err(),
+                            "corrupted encrypted .sr page must fail closed for every waiter"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn p1_6_persisted_fm_single_pass_recovery_and_checkpoint_collapse_parity() {
+    let dir = tempdir().unwrap();
+    {
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", wave2_hybrid_schema(4)).unwrap();
+        let rows: Vec<_> = (1..=120i64)
+            .map(|id| {
+                make_row(
+                    id,
+                    1,
+                    None,
+                    unit_vec(4, id as usize),
+                    &[(1, 1.0)],
+                    format!("fm_base_token_{id:03}_alpha").into_bytes(),
+                    b"u",
+                )
+            })
+            .collect();
+        db.bulk_load("docs", rows).unwrap();
+        db.checkpoint_with_options(CheckpointOptions::default())
+            .unwrap();
+    }
+
+    // Reopen cold (v8 persisted FM segment), perform multiple small writes and
+    // seals, then checkpoint again (exercising single-pass linear inverse-LF
+    // recovery without wavelet-tree rank calls), reopen, and verify exact hits!
+    {
+        let db = Database::open(dir.path()).unwrap();
+        let handle = db.table("docs").unwrap();
+        for extra in 121..=140i64 {
+            let mut guard = handle.lock();
+            guard
+                .put(make_row(
+                    extra,
+                    1,
+                    None,
+                    unit_vec(4, extra as usize),
+                    &[(1, 1.0)],
+                    format!("fm_delta_token_{extra:03}_beta").into_bytes(),
+                    b"u",
+                ))
+                .unwrap();
+            guard.commit().unwrap();
+        }
+        db.checkpoint_with_options(CheckpointOptions::default())
+            .unwrap();
+    }
+
+    let db = Database::open(dir.path()).unwrap();
+    let q_base = Query::new().and(Condition::FmContains {
+        column_id: 8,
+        pattern: b"fm_base_token_042_alpha".to_vec(),
+    });
+    let r_base = db
+        .query_for_current_principal("docs", &q_base, None)
+        .unwrap();
+    assert_eq!(r_base.len(), 1);
+    assert_eq!(r_base[0].columns.get(&1), Some(&Value::Int64(42)));
+
+    let q_delta = Query::new().and(Condition::FmContains {
+        column_id: 8,
+        pattern: b"fm_delta_token_137_beta".to_vec(),
+    });
+    let r_delta = db
+        .query_for_current_principal("docs", &q_delta, None)
+        .unwrap();
+    assert_eq!(r_delta.len(), 1);
+    assert_eq!(r_delta[0].columns.get(&1), Some(&Value::Int64(137)));
+}

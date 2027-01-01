@@ -154,6 +154,50 @@ impl MutableRun {
         false
     }
 
+    /// Zero-clone counterpart of [`Self::get_version_at`]: borrows the newest
+    /// visible `&Row` (including tombstones) directly from the underlying PMA.
+    pub(crate) fn get_version_ref_at<'a>(
+        &'a self,
+        row_id: RowId,
+        snapshot: Snapshot,
+    ) -> Option<&'a Row> {
+        let mut best: Option<&'a Row> = None;
+        for pma in self
+            .frozen
+            .iter()
+            .map(|segment| &segment.pma)
+            .chain(std::iter::once(&self.active.pma))
+        {
+            let end_epoch = if snapshot.uses_hlc_authority() {
+                Epoch(u64::MAX)
+            } else {
+                snapshot.epoch
+            };
+            for ((rid, _epoch), row) in pma.iter_from(&(row_id, Epoch::ZERO)) {
+                if *rid != row_id {
+                    break;
+                }
+                if !snapshot.uses_hlc_authority() && row.committed_epoch > end_epoch {
+                    break;
+                }
+                if !snapshot.observes_row(row.committed_epoch, row.commit_ts) {
+                    continue;
+                }
+                if best.is_none_or(|current| {
+                    crate::epoch::version_supersedes(
+                        row.committed_epoch,
+                        row.commit_ts,
+                        current.committed_epoch,
+                        current.commit_ts,
+                    )
+                }) {
+                    best = Some(row);
+                }
+            }
+        }
+        best
+    }
+
     pub fn get_version_at(&self, row_id: RowId, snapshot: Snapshot) -> Option<(Epoch, Row)> {
         let mut best: Option<Row> = None;
         for pma in self
@@ -297,11 +341,23 @@ impl MutableRun {
     }
 
     fn consolidate(&mut self) {
-        let mut rows = self
+        let sizes: Vec<usize> = self
             .frozen
             .iter()
-            .flat_map(|segment| segment.pma.iter().map(|(_, row)| row.clone()))
-            .collect::<Vec<_>>();
+            .map(|segment| usize::try_from(segment.byte_size).unwrap_or(usize::MAX))
+            .collect();
+        let Some((start, end)) = crate::select_tiered_suffix_merge_range(
+            &sizes,
+            crate::FOREGROUND_DELTA_MERGE_MAX_BYTES,
+        ) else {
+            return;
+        };
+        let mut rows = Vec::new();
+        let mut byte_size = 0u64;
+        for segment in &self.frozen[start..end] {
+            byte_size = byte_size.saturating_add(segment.byte_size);
+            rows.extend(segment.pma.iter().map(|(_, row)| row.clone()));
+        }
         rows.sort_by_key(|row| (row.row_id, row.committed_epoch));
         let mut pma = Pma::new();
         pma.extend_sorted(
@@ -309,15 +365,21 @@ impl MutableRun {
                 .map(|row| ((row.row_id, row.committed_epoch), row))
                 .collect(),
         );
-        self.frozen = Arc::new(vec![Arc::new(MutableRunSegment {
-            pma,
-            byte_size: self.byte_size,
-        })]);
+        let merged = Arc::new(MutableRunSegment { pma, byte_size });
+        let frozen = Arc::make_mut(&mut self.frozen);
+        frozen.splice(start..end, std::iter::once(merged));
     }
 
     #[cfg(test)]
     pub(crate) fn frozen_layer_count(&self) -> usize {
         self.frozen.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn frozen_layer_ptr(&self, idx: usize) -> Option<*const ()> {
+        self.frozen
+            .get(idx)
+            .map(|segment| Arc::as_ptr(segment) as *const ())
     }
 
     /// Snapshot every version in ascending `(RowId, Epoch)` order without
@@ -848,5 +910,61 @@ mod tests {
         let mut plain = mr_trailing.newest_visible_iter(&snap);
         assert!(plain.next().is_none());
         assert_eq!(plain.peak_examined, 3);
+    }
+
+    #[test]
+    fn tiered_delta_consolidation_keeps_large_mutable_run_base_shared_and_ref_matches_owned() {
+        let mut mr = MutableRun::new();
+        let payload = vec![0xCDu8; 2048];
+        let base_rows: Vec<Row> = (0..600u64)
+            .map(|i| {
+                Row::new(RowId(i + 1), Epoch(1))
+                    .with_column(1, Value::Int64(i as i64))
+                    .with_column(2, Value::Bytes(payload.clone()))
+            })
+            .collect();
+        mr.insert_many(base_rows);
+        mr.seal();
+        let base_ptr = mr.frozen_layer_ptr(0).expect("frozen base present");
+
+        for step in 0..24u64 {
+            let mut batch = vec![row(100_000 + step, step + 2, step as i64)];
+            if step == 5 {
+                batch.push(tomb(1, step + 2));
+            }
+            mr.insert_many(batch);
+            mr.seal();
+            assert_eq!(
+                mr.frozen_layer_ptr(0),
+                Some(base_ptr),
+                "step {step}: large frozen[0] MutableRun base must remain shared"
+            );
+        }
+
+        for snap in [
+            Snapshot::at(Epoch(1)),
+            Snapshot::at(Epoch(10)),
+            Snapshot::at(Epoch(30)),
+        ] {
+            for rid in [
+                RowId(1),
+                RowId(2),
+                RowId(100_000),
+                RowId(100_023),
+                RowId(999_999),
+            ] {
+                let owned = mr.get_version_at(rid, snap);
+                let borrowed = mr.get_version_ref_at(rid, snap);
+                match (&owned, borrowed) {
+                    (None, None) => {}
+                    (Some((e, r1)), Some(r2)) => {
+                        assert_eq!(*e, r2.committed_epoch);
+                        assert_eq!(r1.deleted, r2.deleted);
+                        assert_eq!(r1.columns, r2.columns);
+                    }
+                    _ => panic!("get_version_ref_at mismatch for {rid:?} at {snap:?}"),
+                }
+            }
+        }
     }
 }

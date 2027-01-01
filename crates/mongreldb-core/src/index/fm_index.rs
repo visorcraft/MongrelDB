@@ -562,65 +562,76 @@ pub(crate) struct Built {
     sentinels_unique: bool,
 }
 
+type RecoveredFmDocs = Vec<(Vec<u8>, RowId)>;
+
 impl Built {
     fn validate(&self) -> bool {
+        self.validate_inner(false).is_some()
+    }
+
+    /// Validate structural + full inverse-LF invariants and recover raw
+    /// `(doc_bytes, RowId)` documents in ONE linear O(N) pass (Wave 2 P1.6),
+    /// with zero wavelet-tree `rank()` calls and zero doc retention on normal
+    /// `locate()` reads.
+    fn validate_and_recover_docs(&self) -> Option<RecoveredFmDocs> {
+        self.validate_inner(true).flatten()
+    }
+
+    fn validate_inner(&self, recover_docs: bool) -> Option<Option<RecoveredFmDocs>> {
         let profiling = crate::trace::OpenProfile::capturing();
         let t_struct = profiling.then(std::time::Instant::now);
         if !self.sentinels_unique {
-            return false;
+            return None;
         }
         let n = self.n as usize;
-        if n < 2 || self.c.len() != 256 || self.bwt.len() != n {
-            return false;
+        if !(2..=FM_MAX_COMBINED_TEXT_LEN).contains(&n)
+            || self.c.len() != 256
+            || self.bwt.len() != n
+        {
+            return None;
         }
         if self.doc_start.is_empty() || self.doc_start.len() != self.doc_rids.len() {
-            return false;
+            return None;
         }
         if self.doc_start[0] != 0
             || !self.doc_start.windows(2).all(|w| w[0] < w[1])
             || (*self.doc_start.last().unwrap() as usize) + 1 >= n
         {
-            return false;
+            return None;
         }
         if self.sa_sample.len() != n.div_ceil(SA_SAMPLE_RATE) {
-            return false;
+            return None;
         }
         if self.sa_sample.iter().any(|&pos| (pos as usize) >= n) {
-            return false;
+            return None;
         }
         if (self.primary_row as usize) >= n {
-            return false;
+            return None;
         }
         // Recompute exact symbol frequencies and cumulative table `c` from `bwt`.
         let mut freq = [0u32; 256];
         for &b in &self.bwt {
-            freq[b as usize] = match freq[b as usize].checked_add(1) {
-                Some(v) => v,
-                None => return false,
-            };
+            freq[b as usize] = freq[b as usize].checked_add(1)?;
         }
         let mut acc = 0u32;
         for (s, &count) in freq.iter().enumerate() {
             if self.c[s] != acc {
-                return false;
+                return None;
             }
-            acc = match acc.checked_add(count) {
-                Some(v) => v,
-                None => return false,
-            };
+            acc = acc.checked_add(count)?;
         }
         if acc as usize != n {
-            return false;
+            return None;
         }
         if self.sentinels_unique
             && (self.term == self.sep
                 || freq[self.term as usize] != 1
                 || freq[self.sep as usize] as usize != self.doc_start.len())
         {
-            return false;
+            return None;
         }
         if !self.wave.validate_against_bwt(&self.bwt) {
-            return false;
+            return None;
         }
         if let Some(t) = t_struct {
             crate::trace::OpenProfile::record(|p| {
@@ -633,28 +644,41 @@ impl Built {
         // Because `self.wave` is now proven bit-for-bit identical to the
         // wavelet tree of `self.bwt` (with verified `rank_prefix` tables),
         // `c[bwt[r]] + wave.rank(bwt[r], r)` equals the linear-pass LF array.
+        let mut lf = Vec::new();
+        lf.try_reserve_exact(n).ok()?;
         let mut next_pos = [0u32; 256];
         next_pos.copy_from_slice(&self.c);
-        let mut lf = vec![0u32; n];
-        for (slot, &ch) in lf.iter_mut().zip(self.bwt.iter()) {
+        for &ch in &self.bwt {
             let p = &mut next_pos[ch as usize];
-            *slot = *p;
+            lf.push(*p);
             *p += 1;
         }
+        let visited_bytes = n.div_ceil(8);
+        let mut visited = Vec::new();
+        visited.try_reserve_exact(visited_bytes).ok()?;
+        visited.resize(visited_bytes, 0u8);
+        let mut text = if recover_docs {
+            let mut buf = Vec::new();
+            buf.try_reserve_exact(n).ok()?;
+            buf.resize(n, 0u8);
+            Some(buf)
+        } else {
+            None
+        };
         // Verify full inverse-LF Hamiltonian cycle, every LF transition bound,
         // every sampled SA position, and exact document sentinel boundaries.
-        let mut visited = vec![0u8; n.div_ceil(8)];
+        // When `recover_docs == true`, reconstruct `text` in the same linear pass.
         let mut r = self.primary_row as usize;
         let mut sep_idx = self.doc_start.len();
         let mut expected_sep_pos: Option<usize> = Some(n - 2);
         for pos in (0..n).rev() {
             if r >= n {
-                return false;
+                return None;
             }
             let byte = &mut visited[r / 8];
             let bit = 1u8 << (r % 8);
             if (*byte & bit) != 0 {
-                return false;
+                return None;
             }
             *byte |= bit;
 
@@ -662,22 +686,22 @@ impl Built {
             if r.is_multiple_of(SA_SAMPLE_RATE)
                 && self.sa_sample[r / SA_SAMPLE_RATE] as usize != expected_sa
             {
-                return false;
+                return None;
             }
 
             let ch = self.bwt[r];
             if self.sentinels_unique {
                 if pos == n - 1 {
                     if ch != self.term {
-                        return false;
+                        return None;
                     }
                 } else {
                     if ch == self.term {
-                        return false;
+                        return None;
                     }
                     if expected_sep_pos == Some(pos) {
                         if ch != self.sep {
-                            return false;
+                            return None;
                         }
                         sep_idx -= 1;
                         expected_sep_pos = if sep_idx > 0 {
@@ -686,22 +710,25 @@ impl Built {
                             None
                         };
                     } else if ch == self.sep {
-                        return false;
+                        return None;
                     }
                 }
+            }
+            if let Some(buf) = text.as_mut() {
+                buf[pos] = ch;
             }
 
             let next_r = lf[r] as usize;
             if next_r >= n {
-                return false;
+                return None;
             }
             r = next_r;
         }
         if r != self.primary_row as usize {
-            return false;
+            return None;
         }
         if self.sentinels_unique && sep_idx != 0 {
-            return false;
+            return None;
         }
         if let Some(t) = t_invlf {
             crate::trace::OpenProfile::record(|p| {
@@ -710,23 +737,12 @@ impl Built {
                     .saturating_add(t.elapsed().as_nanos() as u64);
             });
         }
-        true
+        Some(text.map(|buf| self.recover_docs_from_text(&buf)))
     }
 
-    /// Reconstruct `(doc_bytes, RowId)` from the BWT via O(N) inverse LF walk.
-    fn recover_docs(&self) -> Vec<(Vec<u8>, RowId)> {
+    fn recover_docs_from_text(&self, text: &[u8]) -> Vec<(Vec<u8>, RowId)> {
         let n = self.n as usize;
         let doc_count = self.doc_rids.len();
-        if doc_count == 0 {
-            return Vec::new();
-        }
-        let mut text = vec![0u8; n];
-        let mut r = self.primary_row as usize;
-        for pos in (0..n).rev() {
-            let ch = self.bwt[r];
-            text[pos] = ch;
-            r = self.c[ch as usize] as usize + self.wave.rank(ch, r);
-        }
         let mut docs = Vec::with_capacity(doc_count);
         for i in 0..doc_count {
             let start = self.doc_start[i] as usize;
@@ -739,6 +755,32 @@ impl Built {
             docs.push((text[start..end].to_vec(), self.doc_rids[i]));
         }
         docs
+    }
+
+    /// Reconstruct `(doc_bytes, RowId)` from an already-validated BWT via a
+    /// linear O(N) LF-table pass (zero per-byte wavelet-tree `rank()` calls).
+    fn recover_docs(&self) -> Vec<(Vec<u8>, RowId)> {
+        let n = self.n as usize;
+        let doc_count = self.doc_rids.len();
+        if doc_count == 0 || n == 0 || self.bwt.len() != n || self.c.len() != 256 {
+            return Vec::new();
+        }
+        let mut next_pos = [0u32; 256];
+        next_pos.copy_from_slice(&self.c);
+        let mut lf = Vec::with_capacity(n);
+        for &ch in &self.bwt {
+            let p = &mut next_pos[ch as usize];
+            lf.push(*p);
+            *p += 1;
+        }
+        let mut text = vec![0u8; n];
+        let mut r = self.primary_row as usize;
+        for pos in (0..n).rev() {
+            let ch = self.bwt[r];
+            text[pos] = ch;
+            r = lf[r] as usize;
+        }
+        self.recover_docs_from_text(&text)
     }
 }
 
@@ -921,6 +963,44 @@ impl PersistedFmSegment {
             )
         })?;
         Ok(Arc::new(seg))
+    }
+
+    /// Read, validate, and recover raw documents in a single linear inverse-LF
+    /// pass (Wave 2 P1.6) without caching raw docs or warming `loaded`.
+    fn decode_and_recover_docs(&self) -> crate::Result<Vec<(Vec<u8>, RowId)>> {
+        if let Some(seg) = self.loaded.get() {
+            return Ok(seg.docs());
+        }
+        let raw = self.section_file.read_section(&self.section_desc)?;
+        let snap: FmSegmentSnapshot = crate::global_idx::decode_bounded(&raw).ok_or_else(|| {
+            crate::MongrelError::InvalidArgument(
+                "persisted FM segment payload failed bounded decode".into(),
+            )
+        })?;
+        let actual_meta = snap.meta(self.meta.segment_ordinal);
+        if actual_meta != self.meta {
+            return Err(crate::MongrelError::InvalidArgument(
+                "persisted FM segment payload metadata disagrees with manifest".into(),
+            ));
+        }
+        match snap {
+            FmSegmentSnapshot::Built(built) => built.validate_and_recover_docs().ok_or_else(|| {
+                crate::MongrelError::InvalidArgument(
+                    "persisted FM segment failed structural/inverse-LF validation".into(),
+                )
+            }),
+            FmSegmentSnapshot::DocsOnly { docs } => {
+                if docs.is_empty()
+                    || docs.iter().any(|(_, rid)| rid.0 >= u64::MAX - 1)
+                    || has_two_unused_bytes(&docs)
+                {
+                    return Err(crate::MongrelError::InvalidArgument(
+                        "persisted FM segment failed structural/inverse-LF validation".into(),
+                    ));
+                }
+                Ok(docs)
+            }
+        }
     }
 }
 
@@ -1107,7 +1187,7 @@ impl FrozenFmSegment {
     fn try_docs(&self) -> crate::Result<Vec<(Vec<u8>, RowId)>> {
         match self {
             Self::Owned(seg) => Ok(seg.docs()),
-            Self::Persisted(p) => Ok(p.load()?.docs()),
+            Self::Persisted(p) => p.decode_and_recover_docs(),
         }
     }
 
@@ -1718,7 +1798,7 @@ impl FmIndex {
         let mut running_total: usize = 1;
         for layer in self.frozen.iter() {
             let layer_docs = match layer {
-                FrozenFmSegment::Persisted(p) => p.decode_segment()?.docs(),
+                FrozenFmSegment::Persisted(p) => p.decode_and_recover_docs()?,
                 FrozenFmSegment::Owned(seg) => seg.docs(),
             };
             for (text, _) in &layer_docs {
@@ -2909,5 +2989,59 @@ mod tests {
         assert_eq!(fm.foreground_delta_docs_copied(), 0);
         assert_eq!(fm.locate(b"huge_fm_00"), vec![RowId(1000)]);
         assert_eq!(fm.locate(b"huge_fm_19"), vec![RowId(1019)]);
+    }
+
+    #[test]
+    fn validate_and_recover_docs_single_pass_parity_and_corruption_rejection() {
+        let cases: Vec<Vec<(Vec<u8>, RowId)>> = vec![
+            vec![(b"single document".to_vec(), RowId(1))],
+            vec![(b"".to_vec(), RowId(7))],
+            vec![
+                (b"alpha".to_vec(), RowId(10)),
+                (b"".to_vec(), RowId(11)),
+                (b"banana bandana".to_vec(), RowId(12)),
+                (b"".to_vec(), RowId(13)),
+                (vec![1u8, 2, 3, 2, 1, 250, 251], RowId(14)),
+            ],
+        ];
+        for docs in cases {
+            let seg = FmSegment::from_docs(docs.clone());
+            let FmSegmentSnapshot::Built(built) =
+                seg.try_to_snapshot().unwrap().expect("non-empty")
+            else {
+                panic!("expected Built snapshot");
+            };
+            assert!(built.validate());
+            let recovered = built
+                .validate_and_recover_docs()
+                .expect("single-pass validate + recover succeeds");
+            assert_eq!(recovered, docs);
+            assert_eq!(built.recover_docs(), docs);
+
+            // Normal `from_snapshot` retains ZERO raw docs (`docs.is_none()`).
+            let loaded_seg =
+                FmSegment::from_snapshot(FmSegmentSnapshot::Built(built.clone())).unwrap();
+            assert!(
+                loaded_seg.docs.is_none(),
+                "normal load must not retain raw docs"
+            );
+            assert_eq!(loaded_seg.docs(), docs);
+
+            // Corruption rejections in `validate_and_recover_docs`:
+            // 1. Wrong SA sample
+            let mut bad_sa = built.clone();
+            bad_sa.sa_sample[0] = (bad_sa.sa_sample[0] + 1) % bad_sa.n;
+            assert!(bad_sa.validate_and_recover_docs().is_none());
+
+            // 2. Wrong terminator sentinel
+            let mut bad_term = built.clone();
+            bad_term.term = bad_term.term.wrapping_add(1);
+            assert!(bad_term.validate_and_recover_docs().is_none());
+
+            // 3. Corrupted BWT byte
+            let mut bad_bwt = built.clone();
+            bad_bwt.bwt[0] = bad_bwt.bwt[0].wrapping_add(1);
+            assert!(bad_bwt.validate_and_recover_docs().is_none());
+        }
     }
 }

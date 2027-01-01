@@ -86,6 +86,61 @@ pub(crate) const ANN_COMPACT_LAYER_THRESHOLD: usize = 8;
 /// bound while a writer is idle.
 pub(crate) const ANN_MAX_FROZEN_LAYERS: usize = 32;
 
+/// Foreground delta-consolidation ceiling (entries/vectors/docs) below which
+/// small layers collapse into one; layers exceeding this stay immutable
+/// `Arc`-shared bases while only bounded recent delta suffixes merge (Wave 2
+/// P1.3).
+pub(crate) const FOREGROUND_DELTA_MERGE_MAX_ENTRIES: usize = 4_096;
+/// Foreground delta-consolidation ceiling in bytes for row-tier structures
+/// (`Memtable`, `MutableRun`).
+pub(crate) const FOREGROUND_DELTA_MERGE_MAX_BYTES: usize = 1024 * 1024;
+/// Geometric size-tier ratio for bounded foreground suffix consolidation
+/// (`O(N log N)` cumulative copy amplification across repeated tiny seals).
+const TIERED_DELTA_MERGE_RATIO: usize = 2;
+
+/// Select a contiguous `[start, end)` range inside `sizes` (representing
+/// immutable frozen layers in oldest-to-newest order) to consolidate in the
+/// foreground without deep-cloning a large immutable base layer.
+///
+/// - When the total work across all layers fits within `max_merge_work`,
+///   collapses `0..sizes.len()` into 1 layer (keeping small tables single-layer).
+/// - When a large immutable base exists (`total > max_merge_work`), keeps
+///   large leading base layer(s) `Arc`-shared untouched and merges ONLY the
+///   bounded geometric suffix `[start..end]` (`end - start >= 2`, `sum <=
+///   max_merge_work`).
+pub(crate) fn select_tiered_suffix_merge_range(
+    sizes: &[usize],
+    max_merge_work: usize,
+) -> Option<(usize, usize)> {
+    let n = sizes.len();
+    if n < 2 {
+        return None;
+    }
+    let total = sizes.iter().fold(0usize, |acc, &s| acc.saturating_add(s));
+    if total <= max_merge_work {
+        return Some((0, n));
+    }
+    let end = n;
+    let mut start = end - 1;
+    let mut suffix = sizes[start];
+    if suffix > max_merge_work {
+        return None;
+    }
+    while start > 0 {
+        let prev = sizes[start - 1];
+        let next_total = suffix.saturating_add(prev);
+        if next_total > max_merge_work {
+            break;
+        }
+        if prev > suffix.max(1).saturating_mul(TIERED_DELTA_MERGE_RATIO) {
+            break;
+        }
+        start -= 1;
+        suffix = next_total;
+    }
+    (end - start >= 2).then_some((start, end))
+}
+
 pub use crate::core::{DatabaseFileIdentity, LifecycleController, LifecycleState, OperationGuard};
 pub use ai_generation::{
     evaluate_readiness, readiness_action, AiIndexGeneration, AiIndexGenerationRegistry, IndexId,

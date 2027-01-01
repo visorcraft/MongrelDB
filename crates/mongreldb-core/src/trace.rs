@@ -358,6 +358,12 @@ pub struct QueryTrace {
     /// Identity `(run_id, column_id, page_seq)` of the first cold sorted-run
     /// page cache miss observed during this query.
     pub first_page_miss: Option<(u128, u16, usize)>,
+    /// True when scored-read generation acquisition hit the cached immutable
+    /// generation under a shared read lock (Wave 2 P1.2).
+    pub scored_generation_cache_hit: bool,
+    /// Number of decoded native/embedding page misses coalesced onto an
+    /// in-flight single-flight leader instead of duplicating decode (Wave 2 P1.4).
+    pub singleflight_coalesced_decodes: usize,
 }
 
 /// Stage-by-stage timing and counter profile for [`crate::Database::open`] and

@@ -26,7 +26,7 @@ use crate::epoch::{Epoch, Snapshot};
 use crate::page::CachedPage;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 /// Cumulative page-cache access counters (Priority 14: hit visibility). A *hit*
 /// is a lookup that returned a page visible to the snapshot; a *miss* is a
@@ -184,6 +184,15 @@ impl PageCache {
         self.used_bytes += size;
         self.evict_if_needed();
         self.sync_governor();
+    }
+
+    /// Side-effect-free memory probe used by single-flight double-checks: does
+    /// not update hit/miss counters, promote frequency, or read from disk.
+    pub(crate) fn peek(&self, content_hash: &[u8; 32], snapshot: Snapshot) -> Option<bytes::Bytes> {
+        self.map
+            .get(content_hash)
+            .filter(|e| e.epoch <= snapshot.epoch)
+            .map(|entry| entry.bytes.clone())
     }
 
     /// Maximum byte budget for this cache (or shard). Callers may check this
@@ -457,14 +466,38 @@ fn decode_hex_key(hex: &str) -> Option<[u8; 32]> {
 /// MVCC/invalidation concern — runs never change, and a rewritten page lives in
 /// a different run (different id) and simply misses here.
 ///
-/// Governor attachment ([`with_governor`](Self::with_governor)) behaves exactly
-/// as on [`PageCache`]: live bytes are reported to the governor and
-/// [`evict_reclaimable`](Self::evict_reclaimable) is the governor-driven entry
-/// point (S1E-003 step 2).
+struct DecodedEntry {
+    col: std::sync::Arc<crate::columnar::NativeColumn>,
+    size: u64,
+    protected: bool,
+    ref_bit: AtomicBool,
+}
+
+/// Bounded frequency-aware CLOCK cache of **decoded** columnar pages (Phase
+/// 15.4 + Wave 2 P1.4). The [`PageCache`] above holds raw (ciphertext) page
+/// bytes; this second layer caches the post-decompress, post-decrypt typed
+/// page so repeat lookups and scans skip decode entirely.
+///
+/// Pages are immutable per `(table_id, run_id, column_id, page_seq)` identity
+/// (keyed via [`crate::sorted_run::page_cache_key`]), so there is no
+/// MVCC/invalidation concern — runs never change, and rewritten pages live in
+/// different runs and simply miss here.
+///
+/// Wave 2 P1.4 splits eviction into two CLOCK rings:
+/// - **Protected (`SYS_*` visibility metadata)** entries are shielded from
+///   eviction by ordinary large payload pages (`CONTENT`, `SPARSE_TERMS`, etc.)
+///   up to [`Self::protected_budget_bytes`] (`min(capacity / 4, 16 MiB)`).
+/// - **Ordinary** entries are evicted first under both capacity pressure and
+///   [`crate::memory::MemoryGovernor`] reclamation; protected entries remain
+///   fully reclaimable by the governor when ordinary entries are exhausted.
 pub struct DecodedPageCache {
-    map: HashMap<[u8; 32], std::sync::Arc<crate::columnar::NativeColumn>>,
-    ring: Vec<[u8; 32]>,
-    hand: usize,
+    map: HashMap<[u8; 32], DecodedEntry>,
+    ordinary_ring: Vec<[u8; 32]>,
+    ordinary_hand: usize,
+    ordinary_bytes: u64,
+    protected_ring: Vec<[u8; 32]>,
+    protected_hand: usize,
+    protected_bytes: u64,
     capacity_bytes: u64,
     used_bytes: u64,
     /// Governor reservation tracking `used_bytes` when a governor is
@@ -480,8 +513,12 @@ impl DecodedPageCache {
     pub fn new(capacity_bytes: u64) -> Self {
         Self {
             map: HashMap::new(),
-            ring: Vec::new(),
-            hand: 0,
+            ordinary_ring: Vec::new(),
+            ordinary_hand: 0,
+            ordinary_bytes: 0,
+            protected_ring: Vec::new(),
+            protected_hand: 0,
+            protected_bytes: 0,
             capacity_bytes,
             used_bytes: 0,
             grant: None,
@@ -523,13 +560,29 @@ impl DecodedPageCache {
         self.misses.store(0, Ordering::Relaxed);
     }
 
-    /// Non-blocking probe used by the parallel scan path (`&self`, no write
-    /// lock) — returns the cached decoded page on hit, `None` on miss.
+    /// Reserved minimum budget for protected visibility-metadata pages
+    /// (`SYS_ROW_ID`, `SYS_EPOCH`, `SYS_DELETED`, `SYS_COMMIT_TS`) that
+    /// ordinary large payload pages cannot evict.
+    #[inline]
+    pub fn protected_budget_bytes(&self) -> u64 {
+        (self.capacity_bytes / 4).min(16 * 1024 * 1024)
+    }
+
+    /// Live bytes currently occupied by protected visibility-metadata entries.
+    #[inline]
+    pub fn protected_used_bytes(&self) -> u64 {
+        self.protected_bytes
+    }
+
+    /// Non-blocking probe used by both scan and point-lookup paths (`&self`, no
+    /// `&mut` borrow required) — marks the CLOCK reference bit on hit and
+    /// returns the cached decoded page, or `None` on miss.
     pub fn try_get(&self, key: &[u8; 32]) -> Option<std::sync::Arc<crate::columnar::NativeColumn>> {
-        match self.map.get(key).cloned() {
-            Some(v) => {
+        match self.map.get(key) {
+            Some(entry) => {
+                entry.ref_bit.store(true, Ordering::Relaxed);
                 self.hits.fetch_add(1, Ordering::Relaxed);
-                Some(v)
+                Some(std::sync::Arc::clone(&entry.col))
             }
             None => {
                 self.misses.fetch_add(1, Ordering::Relaxed);
@@ -538,49 +591,171 @@ impl DecodedPageCache {
         }
     }
 
-    /// Insert a decoded page (replaces any entry with the same key). Evicts
-    /// cold entries (CLOCK) when over capacity.
+    /// Side-effect-free probe used by single-flight double-checks: does not
+    /// increment hit/miss counters.
+    pub(crate) fn peek(
+        &self,
+        key: &[u8; 32],
+    ) -> Option<std::sync::Arc<crate::columnar::NativeColumn>> {
+        self.map.get(key).map(|entry| {
+            entry.ref_bit.store(true, Ordering::Relaxed);
+            std::sync::Arc::clone(&entry.col)
+        })
+    }
+
+    /// Insert an ordinary decoded page (replaces any entry with the same key).
+    /// Evicts cold ordinary entries (frequency-aware CLOCK) when over capacity
+    /// while preserving protected `SYS_*` metadata up to
+    /// [`Self::protected_budget_bytes`].
     pub fn insert(&mut self, key: [u8; 32], col: std::sync::Arc<crate::columnar::NativeColumn>) {
+        self.insert_with_priority(key, col, false);
+    }
+
+    /// Insert a decoded page with explicit metadata-protection priority.
+    pub fn insert_with_priority(
+        &mut self,
+        key: [u8; 32],
+        col: std::sync::Arc<crate::columnar::NativeColumn>,
+        protected: bool,
+    ) {
         let size = col.approx_bytes();
         if size > self.capacity_bytes {
             return;
         }
-        let was_new = !self.map.contains_key(&key);
-        if let Some(old) = self.map.insert(key, col) {
-            self.used_bytes = self.used_bytes.saturating_sub(old.approx_bytes());
-        } else if was_new {
-            self.ring.push(key);
+        let existing_meta = self.map.get(&key).map(|e| (e.size, e.protected));
+        if !protected {
+            let protected_after_replace = match existing_meta {
+                Some((old_size, true)) => self.protected_bytes.saturating_sub(old_size),
+                _ => self.protected_bytes,
+            };
+            let shielded = protected_after_replace.min(self.protected_budget_bytes());
+            let max_ordinary = self.capacity_bytes.saturating_sub(shielded);
+            if size > max_ordinary {
+                return;
+            }
         }
-        self.used_bytes += size;
-        self.evict_if_needed();
+        if let Some(old) = self.map.remove(&key) {
+            self.used_bytes = self.used_bytes.saturating_sub(old.size);
+            if old.protected {
+                self.protected_bytes = self.protected_bytes.saturating_sub(old.size);
+                Self::remove_key_from_ring(
+                    &mut self.protected_ring,
+                    &mut self.protected_hand,
+                    &key,
+                );
+            } else {
+                self.ordinary_bytes = self.ordinary_bytes.saturating_sub(old.size);
+                Self::remove_key_from_ring(&mut self.ordinary_ring, &mut self.ordinary_hand, &key);
+            }
+        }
+        let protected_budget = self.protected_budget_bytes();
+        while self.used_bytes.saturating_add(size) > self.capacity_bytes {
+            if self.clock_step_ordinary() {
+                continue;
+            }
+            if protected || self.protected_bytes > protected_budget {
+                if !self.clock_step_protected() {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        self.map.insert(
+            key,
+            DecodedEntry {
+                col,
+                size,
+                protected,
+                ref_bit: AtomicBool::new(false),
+            },
+        );
+        if protected {
+            self.protected_ring.push(key);
+            self.protected_bytes = self.protected_bytes.saturating_add(size);
+        } else {
+            self.ordinary_ring.push(key);
+            self.ordinary_bytes = self.ordinary_bytes.saturating_add(size);
+        }
+        self.used_bytes = self.used_bytes.saturating_add(size);
         self.sync_governor();
     }
 
-    fn evict_if_needed(&mut self) {
-        // Simple CLOCK eviction: while over capacity, evict the slot under the
-        // hand and advance. Decoded pages are cheap to rebuild (decode is fast,
-        // especially under LZ4), so a crude size-bounded policy is sufficient —
-        // the goal is just to cap memory for very hot repeat-scan workloads.
-        while self.used_bytes > self.capacity_bytes && self.clock_step() {}
+    fn remove_key_from_ring(ring: &mut Vec<[u8; 32]>, hand: &mut usize, key: &[u8; 32]) {
+        if let Some(pos) = ring.iter().position(|k| k == key) {
+            ring.swap_remove(pos);
+            if ring.is_empty() {
+                *hand = 0;
+            } else {
+                *hand %= ring.len();
+            }
+        }
     }
 
-    /// One CLOCK step: removes the slot under the hand and returns `false`
-    /// only when the ring is empty.
-    fn clock_step(&mut self) -> bool {
-        if self.ring.is_empty() {
+    fn clock_step_ring(
+        map: &mut HashMap<[u8; 32], DecodedEntry>,
+        ring: &mut Vec<[u8; 32]>,
+        hand: &mut usize,
+        ring_bytes: &mut u64,
+        used_bytes: &mut u64,
+    ) -> bool {
+        if ring.is_empty() {
             return false;
         }
-        let idx = self.hand.min(self.ring.len() - 1);
-        let key = self.ring.swap_remove(idx);
-        if let Some(col) = self.map.remove(&key) {
-            self.used_bytes = self.used_bytes.saturating_sub(col.approx_bytes());
+        let max_scan = ring.len().saturating_add(1);
+        for _ in 0..max_scan {
+            let idx = *hand % ring.len();
+            let key = ring[idx];
+            let was_hot = map
+                .get(&key)
+                .is_some_and(|entry| entry.ref_bit.swap(false, Ordering::Relaxed));
+            if was_hot {
+                *hand = (idx + 1) % ring.len();
+                continue;
+            }
+            ring.swap_remove(idx);
+            if let Some(removed) = map.remove(&key) {
+                *ring_bytes = ring_bytes.saturating_sub(removed.size);
+                *used_bytes = used_bytes.saturating_sub(removed.size);
+            }
+            *hand = if ring.is_empty() { 0 } else { idx % ring.len() };
+            return true;
         }
-        if self.ring.is_empty() {
-            self.hand = 0;
-        } else {
-            self.hand %= self.ring.len();
+        let idx = *hand % ring.len();
+        let key = ring.swap_remove(idx);
+        if let Some(removed) = map.remove(&key) {
+            *ring_bytes = ring_bytes.saturating_sub(removed.size);
+            *used_bytes = used_bytes.saturating_sub(removed.size);
         }
+        *hand = if ring.is_empty() { 0 } else { idx % ring.len() };
         true
+    }
+
+    fn clock_step_ordinary(&mut self) -> bool {
+        Self::clock_step_ring(
+            &mut self.map,
+            &mut self.ordinary_ring,
+            &mut self.ordinary_hand,
+            &mut self.ordinary_bytes,
+            &mut self.used_bytes,
+        )
+    }
+
+    fn clock_step_protected(&mut self) -> bool {
+        Self::clock_step_ring(
+            &mut self.map,
+            &mut self.protected_ring,
+            &mut self.protected_hand,
+            &mut self.protected_bytes,
+            &mut self.used_bytes,
+        )
+    }
+
+    /// Reclaim one entry for governor pressure: ordinary payload entries are
+    /// shed first, falling back to protected metadata only when ordinary is
+    /// empty so governor caps remain strictly enforceable.
+    fn clock_step_reclaim(&mut self) -> bool {
+        self.clock_step_ordinary() || self.clock_step_protected()
     }
 
     /// Keep the governor reservation (when attached) sized to `used_bytes`;
@@ -595,17 +770,18 @@ impl DecodedPageCache {
                 let grant = self.grant.as_mut().expect("checked above");
                 grant.resize(used).is_err()
             };
-            if !denied || !self.clock_step() {
+            if !denied || !self.clock_step_reclaim() {
                 break;
             }
         }
     }
 
     /// Governor entry point (S1E-003 step 2): evict at least `budget` bytes of
-    /// reclaimable entries, returning the bytes actually freed.
+    /// reclaimable entries (ordinary payload first, protected metadata last),
+    /// returning the bytes actually freed.
     pub fn evict_reclaimable(&mut self, budget: u64) -> u64 {
         let before = self.used_bytes;
-        while before - self.used_bytes < budget && self.clock_step() {}
+        while before - self.used_bytes < budget && self.clock_step_reclaim() {}
         self.sync_governor();
         before - self.used_bytes
     }
@@ -623,12 +799,198 @@ impl DecodedPageCache {
     }
 }
 
+/// Associated cached value type enabling lock-free single-flight coalescing on
+/// [`Sharded<T>`].
+pub trait ShardedCacheValue {
+    type Value: Clone + Send + Sync + 'static;
+}
+
+impl ShardedCacheValue for PageCache {
+    type Value = bytes::Bytes;
+}
+
+impl ShardedCacheValue for DecodedPageCache {
+    type Value = std::sync::Arc<crate::columnar::NativeColumn>;
+}
+
+#[derive(Clone)]
+enum FlightState<V> {
+    InProgress,
+    Completed(V),
+    Skipped,
+    Failed,
+}
+
+struct FlightSlot<V> {
+    state: parking_lot::Mutex<FlightState<V>>,
+    cvar: parking_lot::Condvar,
+}
+
+type FlightShard<V> = parking_lot::Mutex<HashMap<[u8; 32], std::sync::Arc<FlightSlot<V>>>>;
+
+struct LeaderGuard<'a, V: Clone> {
+    shard: &'a FlightShard<V>,
+    key: [u8; 32],
+    slot: std::sync::Arc<FlightSlot<V>>,
+    completed: bool,
+}
+
+impl<V: Clone> LeaderGuard<'_, V> {
+    fn finish(mut self, outcome: FlightState<V>) {
+        self.completed = true;
+        {
+            let mut map = self.shard.lock();
+            if map
+                .get(&self.key)
+                .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &self.slot))
+            {
+                map.remove(&self.key);
+            }
+        }
+        let mut state = self.slot.state.lock();
+        *state = outcome;
+        self.slot.cvar.notify_all();
+    }
+}
+
+impl<V: Clone> Drop for LeaderGuard<'_, V> {
+    fn drop(&mut self) {
+        if !self.completed {
+            {
+                let mut map = self.shard.lock();
+                if map
+                    .get(&self.key)
+                    .is_some_and(|cur| std::sync::Arc::ptr_eq(cur, &self.slot))
+                {
+                    map.remove(&self.key);
+                }
+            }
+            let mut state = self.slot.state.lock();
+            *state = FlightState::Failed;
+            self.slot.cvar.notify_all();
+        }
+    }
+}
+
+/// Sharded, panic-safe, deadlock-free single-flight coalescer for immutable
+/// cold page decodes (Wave 2 P1.4).
+///
+/// Only one leader thread runs `compute` per in-flight key; concurrent cold
+/// misses wait on a `Condvar` and receive a clone of the leader's decoded
+/// value (`coalesced = true`). If the leader returns `Err` or unwinds on panic,
+/// every waiter wakes immediately and runs one independent fallback so errors
+/// are never swallowed and threads never deadlock.
+pub struct SingleFlight<V: Clone> {
+    shards: Vec<FlightShard<V>>,
+}
+
+impl<V: Clone> SingleFlight<V> {
+    pub fn new(n_shards: usize) -> Self {
+        let count = n_shards.max(1);
+        let shards = (0..count)
+            .map(|_| parking_lot::Mutex::new(HashMap::new()))
+            .collect();
+        Self { shards }
+    }
+
+    fn idx(&self, key: &[u8; 32]) -> usize {
+        let h = u32::from_le_bytes([key[0], key[1], key[2], key[3]]);
+        (h as usize) % self.shards.len()
+    }
+
+    /// Return `(value, coalesced)` where `coalesced == true` iff this caller
+    /// waited on another thread's in-flight decode and reused its output.
+    pub fn get_or_try_init<E>(
+        &self,
+        key: [u8; 32],
+        mut try_cache_get: impl FnMut() -> Option<V>,
+        mut peek_cache: impl FnMut() -> Option<V>,
+        mut compute: impl FnMut() -> Result<Option<V>, E>,
+    ) -> Result<(Option<V>, bool), E> {
+        if let Some(val) = try_cache_get() {
+            return Ok((Some(val), false));
+        }
+        let shard = &self.shards[self.idx(&key)];
+        enum Role<V> {
+            Leader(std::sync::Arc<FlightSlot<V>>),
+            Waiter(std::sync::Arc<FlightSlot<V>>),
+        }
+        let role = {
+            let mut map = shard.lock();
+            if let Some(existing) = map.get(&key) {
+                Role::Waiter(std::sync::Arc::clone(existing))
+            } else {
+                let slot = std::sync::Arc::new(FlightSlot {
+                    state: parking_lot::Mutex::new(FlightState::InProgress),
+                    cvar: parking_lot::Condvar::new(),
+                });
+                map.insert(key, std::sync::Arc::clone(&slot));
+                Role::Leader(slot)
+            }
+        };
+        match role {
+            Role::Leader(slot) => {
+                let guard = LeaderGuard {
+                    shard,
+                    key,
+                    slot,
+                    completed: false,
+                };
+                if let Some(val) = peek_cache() {
+                    guard.finish(FlightState::Completed(val.clone()));
+                    return Ok((Some(val), false));
+                }
+                match compute() {
+                    Ok(Some(val)) => {
+                        guard.finish(FlightState::Completed(val.clone()));
+                        Ok((Some(val), false))
+                    }
+                    Ok(None) => {
+                        guard.finish(FlightState::Skipped);
+                        Ok((None, false))
+                    }
+                    Err(err) => {
+                        guard.finish(FlightState::Failed);
+                        Err(err)
+                    }
+                }
+            }
+            Role::Waiter(slot) => {
+                let outcome = {
+                    let mut state = slot.state.lock();
+                    while matches!(*state, FlightState::InProgress) {
+                        slot.cvar.wait(&mut state);
+                    }
+                    state.clone()
+                };
+                match outcome {
+                    FlightState::Completed(val) => Ok((Some(val), true)),
+                    FlightState::Skipped => Ok((None, false)),
+                    FlightState::Failed => {
+                        if let Some(val) = peek_cache() {
+                            return Ok((Some(val), false));
+                        }
+                        Ok((compute()?, false))
+                    }
+                    FlightState::InProgress => unreachable!("condvar exited while InProgress"),
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn inflight_len(&self) -> usize {
+        self.shards.iter().map(|s| s.lock().len()).sum()
+    }
+}
+
 /// A sharded mutex wrapper for the page caches. Each key routes to one of `N`
 /// independent shards (each with its own lock), so concurrent rayon workers
 /// probing different keys rarely contend on the same lock. A `try_lock` that
 /// fails under contention is counted as a try-lock-miss. (§5.8)
-pub struct Sharded<T> {
+pub struct Sharded<T: ShardedCacheValue> {
     shards: Vec<parking_lot::Mutex<T>>,
+    single_flight: SingleFlight<T::Value>,
     try_lock_misses: AtomicU64,
 }
 
@@ -636,7 +998,7 @@ pub struct Sharded<T> {
 /// overhead. Each shard gets `total_capacity / SHARDS` of the budget.
 pub const CACHE_SHARDS: usize = 16;
 
-impl<T> Sharded<T> {
+impl<T: ShardedCacheValue> Sharded<T> {
     pub fn new(n_shards: usize, make: impl FnMut() -> T) -> Self {
         let mut make = make;
         let shards = (0..n_shards)
@@ -644,8 +1006,13 @@ impl<T> Sharded<T> {
             .collect();
         Self {
             shards,
+            single_flight: SingleFlight::new(CACHE_SHARDS),
             try_lock_misses: AtomicU64::new(0),
         }
+    }
+
+    pub fn single_flight(&self) -> &SingleFlight<T::Value> {
+        &self.single_flight
     }
 
     fn idx(&self, key: &[u8; 32]) -> usize {
@@ -1188,5 +1555,223 @@ mod tests {
                 .as_deref(),
             Some(&[][..])
         );
+    }
+
+    #[test]
+    fn decoded_cache_protects_sys_metadata_from_large_ordinary_churn_and_respects_governor() {
+        use crate::columnar::NativeColumn;
+        use crate::memory::{GovernorConfig, MemoryClass, MemoryGovernor};
+
+        let make_col = |bytes_len: usize| {
+            std::sync::Arc::new(NativeColumn::Bytes {
+                values: vec![0x5Au8; bytes_len],
+                offsets: vec![0, bytes_len as u32],
+                validity: vec![],
+            })
+        };
+
+        let cap = 4096u64; // protected_budget = 1024 B
+        let governor =
+            MemoryGovernor::new(GovernorConfig::new(cap).with_reserved_floor(0)).unwrap();
+        let mut cache =
+            DecodedPageCache::new(cap).with_governor(governor.clone(), MemoryClass::DecodedCache);
+        assert_eq!(cache.protected_budget_bytes(), 1024);
+
+        // Insert 2 protected SYS_* pages (~300 B each, within 1024 B reserve).
+        let sys_a = [0xA1u8; 32];
+        let sys_b = [0xA2u8; 32];
+        cache.insert_with_priority(sys_a, make_col(256), true);
+        cache.insert_with_priority(sys_b, make_col(256), true);
+        let protected_bytes = cache.protected_used_bytes();
+        assert!(protected_bytes > 0 && protected_bytes <= cache.protected_budget_bytes());
+
+        // Hammer cache with 30 large ordinary payload pages (1500 B each + one
+        // 3900 B oversized-relative-to-ordinary-budget page): neither protected
+        // SYS_* page may be evicted!
+        for i in 0..30u8 {
+            cache.insert_with_priority([i + 1; 32], make_col(1500), false);
+        }
+        cache.insert_with_priority([0xFE; 32], make_col(3900), false);
+
+        assert!(
+            cache.try_get(&sys_a).is_some(),
+            "protected sys_a survived churn"
+        );
+        assert!(
+            cache.try_get(&sys_b).is_some(),
+            "protected sys_b survived churn"
+        );
+        assert!(cache.used_bytes() <= cap);
+        assert_eq!(
+            governor.usage(MemoryClass::DecodedCache),
+            cache.used_bytes()
+        );
+        assert_eq!(
+            cache.ordinary_ring.len() + cache.protected_ring.len(),
+            cache.map.len()
+        );
+
+        // CLOCK ref_bit keeps a hot ordinary page alive over a cold ordinary page.
+        let hot_ord = [0xB1u8; 32];
+        let cold_ord = [0xB2u8; 32];
+        let newcomer = [0xB3u8; 32];
+        cache.evict_reclaimable(cache.ordinary_bytes);
+        cache.insert_with_priority(hot_ord, make_col(1200), false);
+        cache.insert_with_priority(cold_ord, make_col(1200), false);
+        assert!(cache.try_get(&hot_ord).is_some(), "mark hot_ord referenced");
+        cache.insert_with_priority(newcomer, make_col(1500), false);
+        assert!(
+            cache.try_get(&hot_ord).is_some(),
+            "hot ordinary page got second chance"
+        );
+        assert!(cache.try_get(&sys_a).is_some());
+        assert!(cache.try_get(&sys_b).is_some());
+
+        // Governor reclamation evicts ordinary first, then protected when forced down to 0.
+        let ord_before = cache.ordinary_bytes;
+        assert!(ord_before > 0);
+        let freed_ord = cache.evict_reclaimable(ord_before);
+        assert!(freed_ord >= ord_before);
+        assert!(
+            cache.try_get(&sys_a).is_some(),
+            "protected still resident after ordinary trim"
+        );
+        let remaining = cache.used_bytes();
+        let freed_all = cache.evict_reclaimable(u64::MAX);
+        assert_eq!(freed_all, remaining);
+        assert_eq!(cache.used_bytes(), 0);
+        assert_eq!(cache.protected_used_bytes(), 0);
+        assert_eq!(governor.usage(MemoryClass::DecodedCache), 0);
+    }
+
+    #[test]
+    fn single_flight_coalesces_concurrent_misses_and_handles_error_and_panic() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+
+        // 1. 24 threads miss the same cold key behind a barrier -> compute runs ONCE.
+        let sf = Arc::new(SingleFlight::<Arc<Vec<u8>>>::new(CACHE_SHARDS));
+        let barrier = Arc::new(Barrier::new(24));
+        let compute_calls = Arc::new(AtomicUsize::new(0));
+        let coalesced_count = Arc::new(AtomicUsize::new(0));
+        let key = [0x42u8; 32];
+        let handles: Vec<_> = (0..24)
+            .map(|_| {
+                let sf = Arc::clone(&sf);
+                let barrier = Arc::clone(&barrier);
+                let compute_calls = Arc::clone(&compute_calls);
+                let coalesced_count = Arc::clone(&coalesced_count);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let (val, coalesced) = sf
+                        .get_or_try_init::<&'static str>(
+                            key,
+                            || None,
+                            || None,
+                            || {
+                                compute_calls.fetch_add(1, Ordering::SeqCst);
+                                std::thread::sleep(std::time::Duration::from_millis(25));
+                                Ok(Some(Arc::new(vec![7u8; 64])))
+                            },
+                        )
+                        .expect("single-flight compute succeeds");
+                    if coalesced {
+                        coalesced_count.fetch_add(1, Ordering::SeqCst);
+                    }
+                    val.expect("value present")
+                })
+            })
+            .collect();
+        for h in handles {
+            let v = h.join().unwrap();
+            assert_eq!(v.as_slice(), &[7u8; 64]);
+        }
+        assert_eq!(compute_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(coalesced_count.load(Ordering::SeqCst), 23);
+        assert_eq!(sf.inflight_len(), 0);
+
+        // 2. Leader error fails closed for every waiter without deadlock.
+        let err_barrier = Arc::new(Barrier::new(8));
+        let err_key = [0x99u8; 32];
+        let err_handles: Vec<_> = (0..8)
+            .map(|_| {
+                let sf = Arc::clone(&sf);
+                let barrier = Arc::clone(&err_barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    sf.get_or_try_init::<&'static str>(
+                        err_key,
+                        || None,
+                        || None,
+                        || {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            Err("corrupt page")
+                        },
+                    )
+                })
+            })
+            .collect();
+        for h in err_handles {
+            assert_eq!(h.join().unwrap(), Err("corrupt page"));
+        }
+        assert_eq!(sf.inflight_len(), 0);
+
+        // 3. Leader panic wakes waiters cleanly (zero deadlock) and waiters recover.
+        let panic_key = [0x77u8; 32];
+        let panic_started = Arc::new(Barrier::new(2));
+        let sf_leader = Arc::clone(&sf);
+        let started_leader = Arc::clone(&panic_started);
+        let leader = std::thread::spawn(move || {
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = sf_leader.get_or_try_init::<&'static str>(
+                    panic_key,
+                    || None,
+                    || None,
+                    || {
+                        started_leader.wait();
+                        std::thread::sleep(std::time::Duration::from_millis(15));
+                        panic!("simulated leader panic");
+                    },
+                );
+            }))
+        });
+        panic_started.wait();
+        let waiter_res = sf
+            .get_or_try_init::<&'static str>(
+                panic_key,
+                || None,
+                || None,
+                || Ok(Some(Arc::new(vec![9u8; 16]))),
+            )
+            .expect("waiter recovers after leader panic");
+        assert_eq!(waiter_res.0.unwrap().as_slice(), &[9u8; 16]);
+        assert!(leader.join().unwrap().is_err(), "leader panic observed");
+        assert_eq!(sf.inflight_len(), 0);
+
+        // 4. Bypass (`Ok(None)`) wakes waiters cleanly with `(None, false)`.
+        let skip_key = [0x55u8; 32];
+        let skip_barrier = Arc::new(Barrier::new(4));
+        let skip_handles: Vec<_> = (0..4)
+            .map(|_| {
+                let sf = Arc::clone(&sf);
+                let barrier = Arc::clone(&skip_barrier);
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    sf.get_or_try_init::<&'static str>(
+                        skip_key,
+                        || None,
+                        || None,
+                        || {
+                            std::thread::sleep(std::time::Duration::from_millis(10));
+                            Ok(None)
+                        },
+                    )
+                })
+            })
+            .collect();
+        for h in skip_handles {
+            assert_eq!(h.join().unwrap(), Ok((None, false)));
+        }
+        assert_eq!(sf.inflight_len(), 0);
     }
 }

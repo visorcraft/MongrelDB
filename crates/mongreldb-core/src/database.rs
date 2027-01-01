@@ -1397,10 +1397,57 @@ mod rls_cache_tests {
 }
 
 /// Mounted table with immutable, structurally shared scored-read generations.
+struct CachedScoredGeneration {
+    stamp: crate::engine::ScoredGenerationStamp,
+    table: Arc<Table>,
+    run_keys: Arc<[(u64, u128)]>,
+}
+
+#[derive(Default)]
+#[doc(hidden)]
+pub struct ScoredGenCache {
+    has_cached: AtomicBool,
+    slot: RwLock<Option<CachedScoredGeneration>>,
+}
+
+type CachedScoredGenHit = (Arc<Table>, Arc<[(u64, u128)]>);
+
+impl ScoredGenCache {
+    #[inline]
+    fn invalidate(&self) {
+        if self.has_cached.swap(false, Ordering::AcqRel) {
+            *self.slot.write() = None;
+        }
+    }
+
+    fn get_matching(
+        &self,
+        stamp: crate::engine::ScoredGenerationStamp,
+    ) -> Option<CachedScoredGenHit> {
+        if !self.has_cached.load(Ordering::Acquire) {
+            return None;
+        }
+        let guard = self.slot.read();
+        let cached = guard.as_ref()?;
+        if cached.stamp == stamp {
+            Some((Arc::clone(&cached.table), Arc::clone(&cached.run_keys)))
+        } else {
+            None
+        }
+    }
+
+    fn store(&self, entry: CachedScoredGeneration) {
+        let mut guard = self.slot.write();
+        *guard = Some(entry);
+        self.has_cached.store(true, Ordering::Release);
+    }
+}
+
 #[derive(Clone)]
 pub struct TableHandle {
     inner: TableHandleInner,
     generation_metrics: Arc<TableGenerationMetrics>,
+    scored_gen_cache: Arc<ScoredGenCache>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1422,15 +1469,22 @@ pub struct TableGenerationMetrics {
     cow_clone_nanos: AtomicU64,
     estimated_cow_clone_bytes: AtomicU64,
     writer_wait_nanos: AtomicU64,
+    cached_read_generation_hits: AtomicU64,
+    cached_read_generation_misses: AtomicU64,
 }
 
 impl TableGenerationMetrics {
-    fn activate(self: &Arc<Self>, table: Table) -> Arc<TableReadGeneration> {
+    fn activate(
+        self: &Arc<Self>,
+        table: Arc<Table>,
+        pin: crate::retention::PinGuard,
+    ) -> Arc<TableReadGeneration> {
         let active = self.active_read_generations.fetch_add(1, Ordering::Relaxed) + 1;
         self.max_live_read_generations
             .fetch_max(active, Ordering::Relaxed);
         Arc::new(TableReadGeneration {
             table,
+            _pin: pin,
             metrics: Arc::clone(self),
         })
     }
@@ -1449,7 +1503,8 @@ impl TableGenerationMetrics {
 
 /// Immutable, structurally shared snapshot used by scored readers.
 pub struct TableReadGeneration {
-    table: Table,
+    table: Arc<Table>,
+    _pin: crate::retention::PinGuard,
     metrics: Arc<TableGenerationMetrics>,
 }
 
@@ -1479,9 +1534,11 @@ pub enum TableGuard<'a> {
     CopyOnWrite {
         table: parking_lot::RwLockWriteGuard<'a, Arc<Table>>,
         metrics: Arc<TableGenerationMetrics>,
+        scored_gen_cache: Arc<ScoredGenCache>,
     },
     Direct {
         table: parking_lot::MutexGuard<'a, Table>,
+        scored_gen_cache: Arc<ScoredGenCache>,
     },
 }
 
@@ -1504,6 +1561,7 @@ impl TableHandle {
         Self {
             inner: TableHandleInner::CopyOnWrite(Arc::new(RwLock::new(Arc::new(table)))),
             generation_metrics: Arc::new(TableGenerationMetrics::default()),
+            scored_gen_cache: Arc::new(ScoredGenCache::default()),
         }
     }
 
@@ -1524,15 +1582,28 @@ impl TableHandle {
         }
     }
 
+    fn try_read_for(&self, timeout: std::time::Duration) -> Option<TableReadGuard<'_>> {
+        match &self.inner {
+            TableHandleInner::CopyOnWrite(table) => table
+                .try_read_for(timeout)
+                .map(|table| TableReadGuard::CopyOnWrite { table }),
+            TableHandleInner::Direct(table) => table
+                .try_lock_for(timeout)
+                .map(|table| TableReadGuard::Direct { table }),
+        }
+    }
+
     pub fn lock(&self) -> TableGuard<'_> {
         let started = std::time::Instant::now();
         let guard = match &self.inner {
             TableHandleInner::CopyOnWrite(table) => TableGuard::CopyOnWrite {
                 table: table.write(),
                 metrics: Arc::clone(&self.generation_metrics),
+                scored_gen_cache: Arc::clone(&self.scored_gen_cache),
             },
             TableHandleInner::Direct(table) => TableGuard::Direct {
                 table: table.lock(),
+                scored_gen_cache: Arc::clone(&self.scored_gen_cache),
             },
         };
         self.generation_metrics.writer_wait_nanos.fetch_add(
@@ -1551,11 +1622,15 @@ impl TableHandle {
                     .map(|table| TableGuard::CopyOnWrite {
                         table,
                         metrics: Arc::clone(&self.generation_metrics),
+                        scored_gen_cache: Arc::clone(&self.scored_gen_cache),
                     })
             }
-            TableHandleInner::Direct(table) => table
-                .try_lock_for(timeout)
-                .map(|table| TableGuard::Direct { table }),
+            TableHandleInner::Direct(table) => {
+                table.try_lock_for(timeout).map(|table| TableGuard::Direct {
+                    table,
+                    scored_gen_cache: Arc::clone(&self.scored_gen_cache),
+                })
+            }
         };
         self.generation_metrics.writer_wait_nanos.fetch_add(
             started.elapsed().as_nanos().min(u128::from(u64::MAX)) as u64,
@@ -1580,6 +1655,44 @@ impl TableHandle {
         &self,
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<(Arc<TableReadGeneration>, Snapshot)> {
+        // Wave 2 P1.2 fast path: reuse a cached immutable scored generation
+        // under a short shared read lock without sealing or cloning `Table`.
+        let cacheable_handle = matches!(self.inner, TableHandleInner::CopyOnWrite(_));
+        if cacheable_handle && self.scored_gen_cache.has_cached.load(Ordering::Acquire) {
+            let table = if let Some(context) = context {
+                loop {
+                    context.checkpoint()?;
+                    let wait = context
+                        .remaining_duration()
+                        .unwrap_or(std::time::Duration::from_millis(5))
+                        .min(std::time::Duration::from_millis(5));
+                    if let Some(table) = self.try_read_for(wait) {
+                        break table;
+                    }
+                }
+            } else {
+                self.read()
+            };
+            if table.is_clean_for_cached_read_generation() {
+                let stamp = table.scored_generation_stamp();
+                if let Some((cached_table, _run_keys)) = self.scored_gen_cache.get_matching(stamp) {
+                    let snapshot = table.snapshot();
+                    let pin = Arc::clone(table.pin_registry())
+                        .pin(crate::retention::PinSource::ReadGeneration, snapshot.epoch);
+                    self.generation_metrics
+                        .cached_read_generation_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    crate::trace::QueryTrace::record(|trace| {
+                        trace.scored_generation_cache_hit = true;
+                    });
+                    return Ok((
+                        self.generation_metrics.activate(cached_table, pin),
+                        snapshot,
+                    ));
+                }
+            }
+        }
+
         let mut table = if let Some(context) = context {
             loop {
                 context.checkpoint()?;
@@ -1594,13 +1707,62 @@ impl TableHandle {
         } else {
             self.lock()
         };
+        // Double-checked cache hit under exclusive lock (without `DerefMut`!).
+        if cacheable_handle && table.is_clean_for_cached_read_generation() {
+            let stamp = table.scored_generation_stamp();
+            if let Some((cached_table, _run_keys)) = self.scored_gen_cache.get_matching(stamp) {
+                let snapshot = table.snapshot();
+                let pin = Arc::clone(table.pin_registry())
+                    .pin(crate::retention::PinSource::ReadGeneration, snapshot.epoch);
+                self.generation_metrics
+                    .cached_read_generation_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                crate::trace::QueryTrace::record(|trace| {
+                    trace.scored_generation_cache_hit = true;
+                });
+                return Ok((
+                    self.generation_metrics.activate(cached_table, pin),
+                    snapshot,
+                ));
+            }
+        }
+        self.generation_metrics
+            .cached_read_generation_misses
+            .fetch_add(1, Ordering::Relaxed);
+        let template = Arc::new(table.clone_read_generation_template()?);
         let snapshot = table.snapshot();
-        let generation = table.clone_read_generation()?;
-        Ok((self.generation_metrics.activate(generation), snapshot))
+        if cacheable_handle && table.is_clean_for_cached_read_generation() {
+            let table_id = table.table_id();
+            let run_keys: Arc<[(u64, u128)]> = table
+                .active_run_ids()
+                .map(|run_id| (table_id, run_id))
+                .collect::<Vec<_>>()
+                .into();
+            self.scored_gen_cache.store(CachedScoredGeneration {
+                stamp: table.scored_generation_stamp(),
+                table: Arc::clone(&template),
+                run_keys,
+            });
+        }
+        let pin = Arc::clone(table.pin_registry())
+            .pin(crate::retention::PinSource::ReadGeneration, snapshot.epoch);
+        Ok((self.generation_metrics.activate(template, pin), snapshot))
     }
 
     pub fn generation_stats(&self) -> TableGenerationStats {
         self.generation_metrics.stats()
+    }
+
+    #[doc(hidden)]
+    pub fn cached_read_generation_stats(&self) -> (u64, u64) {
+        (
+            self.generation_metrics
+                .cached_read_generation_hits
+                .load(Ordering::Relaxed),
+            self.generation_metrics
+                .cached_read_generation_misses
+                .load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -1609,6 +1771,7 @@ impl From<Arc<Mutex<Table>>> for TableHandle {
         Self {
             inner: TableHandleInner::Direct(table),
             generation_metrics: Arc::new(TableGenerationMetrics::default()),
+            scored_gen_cache: Arc::new(ScoredGenCache::default()),
         }
     }
 }
@@ -1619,7 +1782,7 @@ impl std::ops::Deref for TableGuard<'_> {
     fn deref(&self) -> &Self::Target {
         match self {
             Self::CopyOnWrite { table, .. } => table.as_ref(),
-            Self::Direct { table } => table,
+            Self::Direct { table, .. } => table,
         }
     }
 }
@@ -1638,7 +1801,12 @@ impl std::ops::Deref for TableReadGuard<'_> {
 impl std::ops::DerefMut for TableGuard<'_> {
     fn deref_mut(&mut self) -> &mut Self::Target {
         match self {
-            Self::CopyOnWrite { table, metrics } => {
+            Self::CopyOnWrite {
+                table,
+                metrics,
+                scored_gen_cache,
+            } => {
+                scored_gen_cache.invalidate();
                 if Arc::strong_count(table) > 1 || Arc::weak_count(table) > 0 {
                     let estimated_bytes = table.estimated_clone_bytes();
                     let started = std::time::Instant::now();
@@ -1656,7 +1824,13 @@ impl std::ops::DerefMut for TableGuard<'_> {
                     Arc::make_mut(table)
                 }
             }
-            Self::Direct { table } => table,
+            Self::Direct {
+                table,
+                scored_gen_cache,
+            } => {
+                scored_gen_cache.invalidate();
+                table
+            }
         }
     }
 }
@@ -6879,6 +7053,64 @@ impl Database {
         crate::retention::OwnedSnapshotGuard,
         RunPins,
     )> {
+        // Wave 2 P1.2 shared-lock fast path: when a clean immutable generation
+        // is already cached, acquire ONLY the shared read lock (`RwLock::read`)
+        // so concurrent scored readers never serialize on the exclusive writer
+        // lock, seal, or clone `Table`. Snapshot guard, `PinGuard`, and
+        // `RunPins` are all registered BEFORE releasing the shared lock so no
+        // concurrent compaction/GC can reclaim referenced runs or versions.
+        let cacheable_handle = matches!(handle.inner, TableHandleInner::CopyOnWrite(_));
+        if cacheable_handle && handle.scored_gen_cache.has_cached.load(Ordering::Acquire) {
+            let table = if let Some(context) = context {
+                loop {
+                    context.checkpoint()?;
+                    let wait = context
+                        .remaining_duration()
+                        .unwrap_or(std::time::Duration::from_millis(5))
+                        .min(std::time::Duration::from_millis(5));
+                    if let Some(table) = handle.try_read_for(wait) {
+                        break table;
+                    }
+                }
+            } else {
+                handle.read()
+            };
+            if table.is_clean_for_cached_read_generation() {
+                let stamp = table.scored_generation_stamp();
+                if let Some((cached_table, run_keys)) = handle.scored_gen_cache.get_matching(stamp)
+                {
+                    let (snapshot, snapshot_guard, pin_epoch) = match snapshot_override {
+                        Some(snapshot) if snapshot == Snapshot::unbounded() => {
+                            let current = table.snapshot();
+                            let guard = self.snapshots.register_owned(current.epoch);
+                            (snapshot, guard, current.epoch)
+                        }
+                        Some(snapshot) => {
+                            let guard = self.snapshot_at_owned(snapshot.epoch)?.1;
+                            (snapshot, guard, snapshot.epoch)
+                        }
+                        None => {
+                            let snapshot = table.snapshot();
+                            let guard = self.snapshots.register_owned(snapshot.epoch);
+                            (snapshot, guard, snapshot.epoch)
+                        }
+                    };
+                    let pin = Arc::clone(table.pin_registry())
+                        .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
+                    let run_pins = self.pin_runs(&run_keys);
+                    let generation = handle.generation_metrics.activate(cached_table, pin);
+                    handle
+                        .generation_metrics
+                        .cached_read_generation_hits
+                        .fetch_add(1, Ordering::Relaxed);
+                    crate::trace::QueryTrace::record(|trace| {
+                        trace.scored_generation_cache_hit = true;
+                    });
+                    return Ok((generation, snapshot, snapshot_guard, run_pins));
+                }
+            }
+        }
+
         let mut table = if let Some(context) = context {
             loop {
                 context.checkpoint()?;
@@ -6893,31 +7125,81 @@ impl Database {
         } else {
             handle.lock()
         };
-        let (snapshot, snapshot_guard) = match snapshot_override {
+        // Double-checked cache hit under exclusive lock (uses `Deref`, never
+        // `DerefMut`, so concurrent cold missers reuse the first publisher's
+        // cached template without re-invalidating or re-cloning `Table`).
+        if cacheable_handle && table.is_clean_for_cached_read_generation() {
+            let stamp = table.scored_generation_stamp();
+            if let Some((cached_table, run_keys)) = handle.scored_gen_cache.get_matching(stamp) {
+                let (snapshot, snapshot_guard, pin_epoch) = match snapshot_override {
+                    Some(snapshot) if snapshot == Snapshot::unbounded() => {
+                        let current = table.snapshot();
+                        let guard = self.snapshots.register_owned(current.epoch);
+                        (snapshot, guard, current.epoch)
+                    }
+                    Some(snapshot) => {
+                        let guard = self.snapshot_at_owned(snapshot.epoch)?.1;
+                        (snapshot, guard, snapshot.epoch)
+                    }
+                    None => {
+                        let snapshot = table.snapshot();
+                        let guard = self.snapshots.register_owned(snapshot.epoch);
+                        (snapshot, guard, snapshot.epoch)
+                    }
+                };
+                let pin = Arc::clone(table.pin_registry())
+                    .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
+                let run_pins = self.pin_runs(&run_keys);
+                let generation = handle.generation_metrics.activate(cached_table, pin);
+                handle
+                    .generation_metrics
+                    .cached_read_generation_hits
+                    .fetch_add(1, Ordering::Relaxed);
+                crate::trace::QueryTrace::record(|trace| {
+                    trace.scored_generation_cache_hit = true;
+                });
+                return Ok((generation, snapshot, snapshot_guard, run_pins));
+            }
+        }
+
+        handle
+            .generation_metrics
+            .cached_read_generation_misses
+            .fetch_add(1, Ordering::Relaxed);
+        let template = Arc::new(table.clone_read_generation_template()?);
+        let (snapshot, snapshot_guard, pin_epoch) = match snapshot_override {
             Some(snapshot) if snapshot == Snapshot::unbounded() => {
                 let current = table.snapshot();
                 let guard = self.snapshots.register_owned(current.epoch);
-                (snapshot, guard)
+                (snapshot, guard, current.epoch)
             }
             Some(snapshot) => {
                 // Pin the epoch for retention, but keep the caller's HLC watermark.
                 let guard = self.snapshot_at_owned(snapshot.epoch)?.1;
-                (snapshot, guard)
+                (snapshot, guard, snapshot.epoch)
             }
             None => {
                 let snapshot = table.snapshot();
                 let guard = self.snapshots.register_owned(snapshot.epoch);
-                (snapshot, guard)
+                (snapshot, guard, snapshot.epoch)
             }
         };
         let table_id = table.table_id();
-        let run_keys: Vec<_> = table
+        let run_keys: Arc<[(u64, u128)]> = table
             .active_run_ids()
             .map(|run_id| (table_id, run_id))
-            .collect();
-        let generation = handle
-            .generation_metrics
-            .activate(table.clone_read_generation()?);
+            .collect::<Vec<_>>()
+            .into();
+        if cacheable_handle && table.is_clean_for_cached_read_generation() {
+            handle.scored_gen_cache.store(CachedScoredGeneration {
+                stamp: table.scored_generation_stamp(),
+                table: Arc::clone(&template),
+                run_keys: Arc::clone(&run_keys),
+            });
+        }
+        let pin = Arc::clone(table.pin_registry())
+            .pin(crate::retention::PinSource::ReadGeneration, pin_epoch);
+        let generation = handle.generation_metrics.activate(template, pin);
         let run_pins = self.pin_runs(&run_keys);
         Ok((generation, snapshot, snapshot_guard, run_pins))
     }
