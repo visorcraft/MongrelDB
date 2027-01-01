@@ -1654,14 +1654,22 @@ fn checked_fm_estimated_segments_len(
 }
 
 #[derive(Clone)]
-enum FrozenFmSegment {
+pub(crate) enum FrozenFmSegment {
     Owned(Arc<FmSegment>),
     Persisted(Arc<PersistedFmSegment>),
 }
 
 impl FrozenFmSegment {
-    fn is_persisted(&self) -> bool {
+    pub(crate) fn is_persisted(&self) -> bool {
         matches!(self, Self::Persisted(_))
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Owned(a), Self::Owned(b)) => Arc::ptr_eq(a, b),
+            (Self::Persisted(a), Self::Persisted(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     fn doc_count(&self) -> usize {
@@ -1694,7 +1702,7 @@ impl FrozenFmSegment {
         }
     }
 
-    fn try_to_snapshot(&self) -> crate::Result<Option<FmSegmentSnapshot>> {
+    pub(crate) fn try_to_snapshot(&self) -> crate::Result<Option<FmSegmentSnapshot>> {
         match self {
             Self::Owned(seg) => seg.try_to_snapshot(),
             Self::Persisted(p) => p.decode_verified_snapshot().map(Some),
@@ -1731,7 +1739,7 @@ pub struct FmIndexSnapshot {
     segments: Vec<FmSegmentSnapshot>,
 }
 
-struct FmSegment {
+pub(crate) struct FmSegment {
     /// Original documents when populated in memory (active writes or binary
     /// fallback). `None` on frozen segments loaded from a query-ready
     /// checkpoint; `docs()` recovers them on demand via inverse BWT.
@@ -1859,7 +1867,7 @@ impl FmSegment {
         }
     }
 
-    fn try_to_snapshot(&self) -> crate::Result<Option<FmSegmentSnapshot>> {
+    pub(crate) fn try_to_snapshot(&self) -> crate::Result<Option<FmSegmentSnapshot>> {
         if self.doc_count() == 0 {
             return Ok(None);
         }
@@ -2516,6 +2524,90 @@ impl FmIndex {
         next.push(merged);
         next.extend_from_slice(&self.frozen[end..]);
         self.frozen = Arc::new(next);
+    }
+
+    /// Wave 3 P2.2: capture frozen FM layers for lock-free background
+    /// compaction when >= 2 frozen segments exist.
+    pub(crate) fn snapshot_frozen_layers(&self) -> Option<Arc<Vec<FrozenFmSegment>>> {
+        if self.frozen.len() < 2 {
+            return None;
+        }
+        Some(Arc::clone(&self.frozen))
+    }
+
+    pub(crate) fn has_persisted_layers(layers: &[FrozenFmSegment]) -> bool {
+        layers.iter().any(FrozenFmSegment::is_persisted)
+    }
+
+    /// Wave 3 P2.2: recover & merge all documents from `layers` and build a
+    /// query-ready `FmSegment` completely outside any table lock (honoring
+    /// cooperative cancellation and FM size bounds).
+    pub(crate) fn compact_frozen_snapshot_to_segment_outside_lock(
+        layers: &[FrozenFmSegment],
+        control: Option<&crate::ExecutionControl>,
+    ) -> crate::Result<Option<FmSegment>> {
+        if let Some(ctrl) = control {
+            ctrl.checkpoint()?;
+        }
+        let mut docs: Vec<(Vec<u8>, RowId)> = Vec::new();
+        for seg in layers {
+            if let Some(ctrl) = control {
+                ctrl.checkpoint()?;
+            }
+            docs.extend(seg.try_docs()?);
+        }
+        if docs.is_empty() {
+            return Ok(None);
+        }
+        checked_fm_combined_text_len(&docs)?;
+        if let Some(ctrl) = control {
+            ctrl.checkpoint()?;
+        }
+        let merged = FmSegment::from_docs(docs);
+        // Pre-build BWT/Wavelet/SA outside the table lock so foreground readers
+        // never pay lazy-build latency on first query.
+        if has_two_unused_bytes(merged.docs.as_deref().unwrap_or(&[])) {
+            merged.try_ensure_built()?;
+        }
+        Ok(Some(merged))
+    }
+
+    /// Wave 3 P2.2: splice a compacted replacement segment in place of
+    /// `captured` iff the current prefix still matches via `Arc::ptr_eq`.
+    pub(crate) fn try_splice_compacted_prefix(
+        &mut self,
+        captured: &[FrozenFmSegment],
+        replacement: Option<FrozenFmSegment>,
+    ) -> bool {
+        if captured.len() < 2 || self.frozen.len() < captured.len() {
+            return false;
+        }
+        for (cur, cap) in self.frozen.iter().zip(captured.iter()) {
+            if !cur.ptr_eq(cap) {
+                return false;
+            }
+        }
+        let suffix = &self.frozen[captured.len()..];
+        let mut next = Vec::with_capacity(suffix.len() + usize::from(replacement.is_some()));
+        if let Some(seg) = replacement {
+            next.push(seg);
+        }
+        next.extend(suffix.iter().cloned());
+        self.frozen = Arc::new(next);
+        true
+    }
+
+    pub(crate) fn references_section_file(
+        &self,
+        weak: &std::sync::Weak<crate::global_idx::section::SectionFile>,
+    ) -> bool {
+        let target = weak.as_ptr();
+        self.frozen.iter().any(|seg| {
+            matches!(
+                seg,
+                FrozenFmSegment::Persisted(p) if Arc::as_ptr(&p.section_file) == target
+            )
+        })
     }
 
     #[cfg(test)]

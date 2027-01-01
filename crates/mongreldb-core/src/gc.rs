@@ -131,6 +131,7 @@ impl Table {
     pub fn gc_versions(&mut self) -> Result<GcVersionsReport> {
         let floor = self.version_gc_floor();
         let runs_reaped = self.reap_retiring(floor, &std::collections::HashSet::new())?;
+        let _ = self.reap_retired_index_files(floor);
         Ok(GcVersionsReport { floor, runs_reaped })
     }
 

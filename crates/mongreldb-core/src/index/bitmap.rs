@@ -13,8 +13,15 @@ use std::sync::Arc;
 /// removals so [`BitmapIndex::remove`] never deep-clones a large frozen base
 /// map (Wave 2 P1.5) and [`BitmapIndex::seal`] merges only bounded small
 /// delta suffixes (Wave 2 P1.3).
+pub(crate) type FrozenBitmapSnapshot = (
+    Option<Arc<Vec<Arc<BitmapSegment>>>>,
+    Option<Arc<Vec<Arc<HighBitmapSegment>>>>,
+);
+
+pub(crate) type CompactedBitmapLayer = (Option<Arc<BitmapSegment>>, Option<Arc<HighBitmapSegment>>);
+
 #[derive(Clone, Default)]
-struct BitmapSegment {
+pub(crate) struct BitmapSegment {
     added: HashMap<Vec<u8>, RoaringBitmap>,
     removed: HashMap<Vec<u8>, RoaringBitmap>,
     approx_entries: usize,
@@ -28,7 +35,7 @@ impl BitmapSegment {
 
 /// Immutable delta segment for 64-bit `RowId`s (`> u32::MAX`).
 #[derive(Clone, Default)]
-struct HighBitmapSegment {
+pub(crate) struct HighBitmapSegment {
     added: HashMap<Vec<u8>, RoaringTreemap>,
     removed: HashMap<Vec<u8>, RoaringTreemap>,
     approx_entries: usize,
@@ -491,6 +498,123 @@ impl BitmapIndex {
                 self.consolidate_high();
             }
         }
+    }
+
+    /// Wave 3 P2.2: capture frozen low/high bitmap layers for lock-free
+    /// background compaction when either tier has >= 2 frozen layers.
+    pub(crate) fn snapshot_frozen_layers(&self) -> Option<FrozenBitmapSnapshot> {
+        let low = (self.frozen.len() >= 2).then(|| Arc::clone(&self.frozen));
+        let high = (self.high_frozen.len() >= 2).then(|| Arc::clone(&self.high_frozen));
+        if low.is_none() && high.is_none() {
+            None
+        } else {
+            Some((low, high))
+        }
+    }
+
+    pub(crate) fn compact_frozen_low_outside_lock(
+        layers: &[Arc<BitmapSegment>],
+        control: Option<&crate::ExecutionControl>,
+    ) -> crate::Result<Option<Arc<BitmapSegment>>> {
+        let mut merged = BitmapSegment::default();
+        for (idx, layer) in layers.iter().enumerate() {
+            if idx & 15 == 0 {
+                if let Some(ctrl) = control {
+                    ctrl.checkpoint()?;
+                }
+            }
+            for (key, rem) in &layer.removed {
+                if let Some(add) = merged.added.get_mut(key) {
+                    *add -= rem;
+                    if add.is_empty() {
+                        merged.added.remove(key);
+                    }
+                }
+            }
+            for (key, add) in &layer.added {
+                *merged.added.entry(key.clone()).or_default() |= add;
+            }
+        }
+        merged.approx_entries = merged.added.values().map(|b| b.len() as usize).sum();
+        Ok((!merged.is_empty()).then(|| Arc::new(merged)))
+    }
+
+    pub(crate) fn compact_frozen_high_outside_lock(
+        layers: &[Arc<HighBitmapSegment>],
+        control: Option<&crate::ExecutionControl>,
+    ) -> crate::Result<Option<Arc<HighBitmapSegment>>> {
+        let mut merged = HighBitmapSegment::default();
+        for (idx, layer) in layers.iter().enumerate() {
+            if idx & 15 == 0 {
+                if let Some(ctrl) = control {
+                    ctrl.checkpoint()?;
+                }
+            }
+            for (key, rem) in &layer.removed {
+                if let Some(add) = merged.added.get_mut(key) {
+                    *add -= rem;
+                    if add.is_empty() {
+                        merged.added.remove(key);
+                    }
+                }
+            }
+            for (key, add) in &layer.added {
+                *merged.added.entry(key.clone()).or_default() |= add;
+            }
+        }
+        merged.approx_entries = merged.added.values().map(|b| b.len() as usize).sum();
+        Ok((!merged.is_empty()).then(|| Arc::new(merged)))
+    }
+
+    pub(crate) fn try_splice_compacted_prefix(
+        &mut self,
+        captured_low: Option<&[Arc<BitmapSegment>]>,
+        replacement_low: Option<Arc<BitmapSegment>>,
+        captured_high: Option<&[Arc<HighBitmapSegment>]>,
+        replacement_high: Option<Arc<HighBitmapSegment>>,
+    ) -> bool {
+        let mut changed = false;
+        if let Some(cap) = captured_low {
+            if cap.len() >= 2
+                && self.frozen.len() >= cap.len()
+                && self
+                    .frozen
+                    .iter()
+                    .zip(cap.iter())
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                let suffix = &self.frozen[cap.len()..];
+                let mut next =
+                    Vec::with_capacity(suffix.len() + usize::from(replacement_low.is_some()));
+                if let Some(seg) = replacement_low {
+                    next.push(seg);
+                }
+                next.extend(suffix.iter().cloned());
+                self.frozen = Arc::new(next);
+                changed = true;
+            }
+        }
+        if let Some(cap) = captured_high {
+            if cap.len() >= 2
+                && self.high_frozen.len() >= cap.len()
+                && self
+                    .high_frozen
+                    .iter()
+                    .zip(cap.iter())
+                    .all(|(a, b)| Arc::ptr_eq(a, b))
+            {
+                let suffix = &self.high_frozen[cap.len()..];
+                let mut next =
+                    Vec::with_capacity(suffix.len() + usize::from(replacement_high.is_some()));
+                if let Some(seg) = replacement_high {
+                    next.push(seg);
+                }
+                next.extend(suffix.iter().cloned());
+                self.high_frozen = Arc::new(next);
+                changed = true;
+            }
+        }
+        changed
     }
 
     fn consolidate(&mut self) {

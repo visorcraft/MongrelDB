@@ -1514,12 +1514,30 @@ impl DatabaseMountPins {
     }
 }
 
+/// Result of a lock-free background index-generation compaction pass (Wave 3 P2.2).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct IndexCompactionOutcome {
+    pub compacted: bool,
+    pub already_in_flight: bool,
+    pub aborted_stale_generation: bool,
+    pub ann_compacted: usize,
+    pub fm_compacted: usize,
+    pub sparse_compacted: usize,
+    pub bitmap_compacted: usize,
+    pub hot_compacted: bool,
+    pub minhash_compacted: usize,
+    pub bm25_compacted: usize,
+    pub persisted_generation_file: Option<String>,
+    pub retired_files_reaped: usize,
+}
+
 #[derive(Clone)]
 pub struct TableHandle {
     inner: TableHandleInner,
     generation_metrics: Arc<TableGenerationMetrics>,
     scored_gen_cache: Arc<ScoredGenCache>,
     mount_pins: Option<DatabaseMountPins>,
+    index_compaction_in_flight: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1644,6 +1662,7 @@ impl TableHandle {
             generation_metrics: Arc::new(TableGenerationMetrics::default()),
             scored_gen_cache: Arc::new(ScoredGenCache::default()),
             mount_pins: None,
+            index_compaction_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1653,6 +1672,7 @@ impl TableHandle {
             generation_metrics: Arc::new(TableGenerationMetrics::default()),
             scored_gen_cache: Arc::new(ScoredGenCache::default()),
             mount_pins: Some(mount_pins),
+            index_compaction_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -1746,6 +1766,117 @@ impl TableHandle {
         let guard = self.try_lock_for_generation(timeout)?;
         self.scored_gen_cache.invalidate();
         Some(guard)
+    }
+
+    /// Lock-free background index-generation compaction (Wave 3 P2.2):
+    /// 1. Captures immutable frozen-layer `Arc`s under a short shared read lock.
+    /// 2. Merges base + deltas (and writes a fresh authenticated `_idx/gen-<id>.idx`
+    ///    when compacting persisted FM/Sparse bases) COMPLETELY OUTSIDE `handle.lock()`
+    ///    so foreground readers and writers never block.
+    /// 3. Atomically splices compacted prefixes under a microsecond `handle.lock()`
+    ///    iff `index_structure_epoch`, `schema_id`, and exact layer `Arc` prefixes
+    ///    still match (preserving any concurrently sealed suffix deltas), retiring
+    ///    superseded generation files until all active generation pins drop.
+    pub fn compact_index_generations(&self) -> Result<IndexCompactionOutcome> {
+        self.compact_index_generations_with_context(None)
+    }
+
+    pub fn compact_index_generations_with_context(
+        &self,
+        control: Option<&crate::ExecutionControl>,
+    ) -> Result<IndexCompactionOutcome> {
+        self.compact_index_generations_controlled(control, || Ok(()))
+    }
+
+    #[doc(hidden)]
+    pub fn compact_index_generations_controlled<F>(
+        &self,
+        control: Option<&crate::ExecutionControl>,
+        before_swap: F,
+    ) -> Result<IndexCompactionOutcome>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        struct InFlightResetGuard {
+            flag: Arc<AtomicBool>,
+        }
+        impl Drop for InFlightResetGuard {
+            fn drop(&mut self) {
+                self.flag.store(false, Ordering::Release);
+            }
+        }
+        if self
+            .index_compaction_in_flight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Ok(IndexCompactionOutcome {
+                already_in_flight: true,
+                ..IndexCompactionOutcome::default()
+            });
+        }
+        let _in_flight = InFlightResetGuard {
+            flag: Arc::clone(&self.index_compaction_in_flight),
+        };
+        if let Some(ctrl) = control {
+            ctrl.checkpoint()?;
+        }
+
+        static NEXT_GEN_IDX_ID: AtomicU64 = AtomicU64::new(1);
+        // Phase A: capture immutable frozen layers under a short shared read
+        // lock (never holding `handle.lock()` or triggering CoW during Phase A
+        // or Phase B!) and hold `TableGenerationPin` across Phases A-C so
+        // concurrent drop + GC cannot delete `tables/<id>/` while we read
+        // persisted sections or stage generation files.
+        let (source, _table_gen_pin) = {
+            let guard = self.read();
+            guard.ensure_writable()?;
+            let table_id = guard.table_id();
+            let pin = self
+                .mount_pins
+                .as_ref()
+                .map(|m| m.pin_table_generation(table_id));
+            std::sync::atomic::fence(Ordering::SeqCst);
+            if self.is_detached() {
+                return Err(MongrelError::NotFound(format!(
+                    "table {table_id} was dropped or replaced"
+                )));
+            }
+            let gen_id = NEXT_GEN_IDX_ID.fetch_add(1, Ordering::Relaxed);
+            let source = guard.capture_index_compaction_source(gen_id);
+            (source, pin)
+        };
+        if source.is_empty() {
+            return Ok(IndexCompactionOutcome::default());
+        }
+
+        // Phase B: heavy merge + optional `_idx/gen-<id>.idx` write completely
+        // OUTSIDE `handle.lock()` — readers and writers proceed unblocked!
+        let built = Table::build_index_compaction_outside_lock(source, control)?;
+        if let Err(err) = before_swap() {
+            built.cleanup_unused_persisted_file();
+            return Err(err);
+        }
+        if let Some(ctrl) = control {
+            if let Err(err) = ctrl.checkpoint() {
+                built.cleanup_unused_persisted_file();
+                return Err(err);
+            }
+        }
+
+        // Phase C: microsecond atomic splice under `handle.lock()` (which also
+        // invalidates `scored_gen_cache` so cached templates drop any
+        // `Arc<SectionFile>` to superseded `gen-*.idx` files immediately).
+        self.scored_gen_cache.invalidate();
+        let mut guard = self.lock();
+        if self.is_detached() {
+            let tid = built.source.table_id;
+            built.cleanup_unused_persisted_file();
+            return Err(MongrelError::NotFound(format!(
+                "table {tid} was dropped or replaced"
+            )));
+        }
+        Ok(guard.apply_index_compaction_result(built))
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
@@ -1983,6 +2114,7 @@ impl From<Arc<Mutex<Table>>> for TableHandle {
             generation_metrics: Arc::new(TableGenerationMetrics::default()),
             scored_gen_cache: Arc::new(ScoredGenCache::default()),
             mount_pins: None,
+            index_compaction_in_flight: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -4342,6 +4474,16 @@ impl Database {
                 })
                 .map(|entry| entry.table_id)
                 .collect::<HashSet<_>>();
+            // Transatlantic Finding #2: replicated ClusterReplica cores (and
+            // offline validation inspecting them) legitimately carry repeated
+            // non-clustered `Op::Put(row_id)` records from idempotent Raft
+            // crash-window replay or distributed `apply_staged_txn_writes`
+            // upserts. Preserve the strict duplicate check for ordinary
+            // standalone WAL commits.
+            let allow_replicated_row_id_reuse = cluster_replica_runtime
+                || storage_mode
+                    .as_ref()
+                    .is_some_and(|mode| mode.cluster_identity().is_some());
             let (loaded_indexes, verified_runs) = validate_shared_wal_recovery_plan(
                 &durable_root,
                 &cat,
@@ -4350,6 +4492,7 @@ impl Database {
                 meta_dek.as_ref(),
                 kek.clone(),
                 &recovery_records,
+                allow_replicated_row_id_reuse,
             )?;
             preloaded_indexes = loaded_indexes;
             preverified_runs = verified_runs;
@@ -15458,7 +15601,16 @@ impl Database {
     pub fn close(&self) -> Result<()> {
         for name in self.table_names() {
             if let Ok(handle) = self.table(&name) {
-                if let Err(e) = handle.lock().close() {
+                let mut guard = handle.lock();
+                let res = if self.cluster_replica_runtime {
+                    guard.close_cluster_replica()
+                } else if self.read_only {
+                    guard.close_read_only();
+                    Ok(())
+                } else {
+                    guard.close()
+                };
+                if let Err(e) = res {
                     eprintln!("[close] flush failed for {name}: {e}");
                 }
             }
@@ -15503,6 +15655,25 @@ impl Database {
             }
         }
         Ok((compacted, skipped))
+    }
+
+    /// Background lock-free index-generation compaction for a single mounted
+    /// table (Wave 3 P2.2). Merges base + frozen deltas outside `handle.lock()`
+    /// and atomically splices matching prefixes.
+    pub fn compact_index_generations(&self, table_name: &str) -> Result<IndexCompactionOutcome> {
+        let handle = self.table(table_name)?;
+        handle.compact_index_generations()
+    }
+
+    /// Background lock-free index-generation compaction across all live tables.
+    pub fn compact_all_index_generations(&self) -> Result<Vec<(String, IndexCompactionOutcome)>> {
+        let mut outcomes = Vec::new();
+        for name in self.table_names() {
+            if let Ok(handle) = self.table(&name) {
+                outcomes.push((name, handle.compact_index_generations()?));
+            }
+        }
+        Ok(outcomes)
     }
 
     /// Compact a single table by name. Returns `Ok(true)` if it was
@@ -17318,6 +17489,7 @@ impl Database {
             .map(|(table_id, handle)| (*table_id, handle.clone()))
             .collect::<Vec<_>>();
         let mut retiring = Vec::new();
+        let mut retiring_idx_handles = Vec::new();
         for (table_index, (table_id, handle)) in tables.iter().enumerate() {
             if table_index % 256 == 0 {
                 control.checkpoint()?;
@@ -17330,11 +17502,12 @@ impl Database {
                     (*pinned_table == *table_id).then_some(*run_id)
                 })
                 .collect();
-            if handle
-                .lock()
-                .has_reapable_retiring(Epoch(min_active), &backup_pinned)
-            {
+            let guard = handle.lock();
+            if guard.has_reapable_retiring(Epoch(min_active), &backup_pinned) {
                 retiring.push((handle.clone(), backup_pinned));
+            }
+            if guard.has_reapable_retired_index_files(Epoch(min_active)) {
+                retiring_idx_handles.push(handle.clone());
             }
         }
 
@@ -17359,7 +17532,11 @@ impl Database {
                 .lock()
                 .has_gc_segments_retain_recent(retain)?;
 
-        if candidates.is_empty() && retiring.is_empty() && !reap_wal {
+        if candidates.is_empty()
+            && retiring.is_empty()
+            && retiring_idx_handles.is_empty()
+            && !reap_wal
+        {
             return Ok((0, None));
         }
         control.checkpoint()?;
@@ -17379,6 +17556,9 @@ impl Database {
             reclaimed += handle
                 .lock()
                 .reap_retiring(Epoch(min_active), &backup_pinned)?;
+        }
+        for handle in retiring_idx_handles {
+            reclaimed += handle.lock().reap_retired_index_files(Epoch(min_active));
         }
         if reap_wal {
             reclaimed += self
@@ -18448,6 +18628,7 @@ fn verify_open_run(
     Ok((identity, min_rid, max_rid, header_row_count))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn validate_shared_wal_recovery_plan(
     durable_root: &crate::durable_file::DurableRoot,
     catalog: &Catalog,
@@ -18456,6 +18637,7 @@ fn validate_shared_wal_recovery_plan(
     meta_dek: Option<&[u8; META_DEK_LEN]>,
     kek: Option<Arc<crate::encryption::Kek>>,
     records: &[crate::wal::Record],
+    allow_replicated_row_id_reuse: bool,
 ) -> Result<(PreloadedIndexMap, PreverifiedRunsMap)> {
     use crate::wal::{DdlOp, Op};
 
@@ -18602,8 +18784,11 @@ fn validate_shared_wal_recovery_plan(
                             record.txn_id
                         ),
                     })?;
+                let is_staged_txn_record = (record.txn_id & 0x8000_0000) != 0;
                 for row in &decoded {
                     if !table.schema.clustered
+                        && !allow_replicated_row_id_reuse
+                        && !is_staged_txn_record
                         && !recovered_row_ids
                             .entry(*table_id)
                             .or_default()

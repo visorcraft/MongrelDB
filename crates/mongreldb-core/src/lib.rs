@@ -195,9 +195,10 @@ pub use cursor::{drain_cursor_to_columns, Cursor, MultiRunCursor, NativePageCurs
 pub use database::{
     lock_table_with_context, AuthorizedReadSnapshot, AuthorizedReadStamp, CdcBatch, ChangeEvent,
     CheckIssue, Database, DatabaseCore, DatabaseOpenMetrics, ExternalTriggerBaseWrite,
-    ExternalTriggerBridge, ExternalTriggerWrite, ExternalTriggerWriteResult, OpenOptions,
-    ReadAuthorization, TableGenerationStats, TableGuard, TableHandle, TablePinsReport,
-    TableReadGeneration, DEFAULT_MEMORY_BUDGET_BYTES, DEFAULT_TEMP_DISK_BUDGET_BYTES,
+    ExternalTriggerBridge, ExternalTriggerWrite, ExternalTriggerWriteResult,
+    IndexCompactionOutcome, OpenOptions, ReadAuthorization, TableGenerationStats, TableGuard,
+    TableHandle, TablePinsReport, TableReadGeneration, DEFAULT_MEMORY_BUDGET_BYTES,
+    DEFAULT_TEMP_DISK_BUDGET_BYTES,
 };
 pub use embedding::{
     EmbeddingError, EmbeddingFailurePolicy, EmbeddingFuture, EmbeddingGenerationStatus,

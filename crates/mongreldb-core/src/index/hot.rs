@@ -11,7 +11,7 @@ use std::sync::Arc;
 
 /// Primary-key index: `key bytes → RowId`.
 #[derive(Clone)]
-struct HotSegment {
+pub(crate) struct HotSegment {
     inserted: BTreeMap<Vec<u8>, RowId>,
     removed: HashSet<Vec<u8>>,
 }
@@ -131,6 +131,68 @@ impl HotIndex {
         if self.frozen.len() >= crate::MAX_READ_GENERATION_LAYERS {
             self.consolidate();
         }
+    }
+
+    /// Wave 3 P2.2: capture frozen HOT segments for lock-free background
+    /// compaction when >= 2 frozen layers exist.
+    pub(crate) fn snapshot_frozen_layers(&self) -> Option<Arc<Vec<Arc<HotSegment>>>> {
+        if self.frozen.len() < 2 {
+            return None;
+        }
+        Some(Arc::clone(&self.frozen))
+    }
+
+    pub(crate) fn compact_frozen_outside_lock(
+        layers: &[Arc<HotSegment>],
+        control: Option<&crate::ExecutionControl>,
+    ) -> crate::Result<Option<Arc<HotSegment>>> {
+        let mut inserted = BTreeMap::new();
+        for (idx, segment) in layers.iter().enumerate() {
+            if idx & 15 == 0 {
+                if let Some(ctrl) = control {
+                    ctrl.checkpoint()?;
+                }
+            }
+            for key in &segment.removed {
+                inserted.remove(key);
+            }
+            for (key, row_id) in &segment.inserted {
+                inserted.insert(key.clone(), *row_id);
+            }
+        }
+        if inserted.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some(Arc::new(HotSegment {
+                inserted,
+                removed: HashSet::new(),
+            })))
+        }
+    }
+
+    pub(crate) fn try_splice_compacted_prefix(
+        &mut self,
+        captured: &[Arc<HotSegment>],
+        replacement: Option<Arc<HotSegment>>,
+    ) -> bool {
+        if captured.len() < 2
+            || self.frozen.len() < captured.len()
+            || !self
+                .frozen
+                .iter()
+                .zip(captured.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return false;
+        }
+        let suffix = &self.frozen[captured.len()..];
+        let mut next = Vec::with_capacity(suffix.len() + usize::from(replacement.is_some()));
+        if let Some(seg) = replacement {
+            next.push(seg);
+        }
+        next.extend(suffix.iter().cloned());
+        self.frozen = Arc::new(next);
+        true
     }
 
     fn consolidate(&mut self) {

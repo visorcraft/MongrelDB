@@ -572,6 +572,353 @@ fn write_atomic_root_inner(
     })
 }
 
+pub(crate) const GEN_IDX_PREFIX: &str = "gen-";
+pub(crate) const GEN_IDX_SUFFIX: &str = ".idx";
+
+/// Newly persisted FM + Sparse background-compacted index generation backed by
+/// an immutable authenticated `_idx/gen-<id>.idx` v8 file (Wave 3 P2.2).
+pub(crate) struct PersistedFmSparseGeneration {
+    pub(crate) filename: String,
+    pub(crate) section_file: std::sync::Weak<SectionFile>,
+    pub(crate) fm: HashMap<u16, crate::index::fm_index::FrozenFmSegment>,
+    pub(crate) sparse: HashMap<u16, crate::index::sparse::SparseLayer>,
+}
+
+/// Write compacted FM + Sparse base segments to a fresh authenticated v8
+/// generation file `_idx/gen-<gen_id>.idx` completely outside any table lock,
+/// then open it lazily as `PersistedFmSegment` / `PersistedSparse` backed by a
+/// shared `Arc<SectionFile>` whose lifetime ties file reclamation to active
+/// generation pins.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn write_persisted_fm_sparse_generation(
+    idx_root: &crate::durable_file::DurableRoot,
+    gen_id: u64,
+    table_id: u64,
+    schema_id: u64,
+    epoch_built: u64,
+    fm_segments: &HashMap<u16, Option<crate::index::fm_index::FmSegmentSnapshot>>,
+    sparse_entries: &HashMap<u16, crate::index::sparse::SparseTokenEntries>,
+    dek: Option<&[u8; 32]>,
+    control: Option<&crate::ExecutionControl>,
+) -> Result<PersistedFmSparseGeneration> {
+    if let Some(ctrl) = control {
+        ctrl.checkpoint()?;
+    }
+    let filename = format!("{GEN_IDX_PREFIX}{gen_id}{GEN_IDX_SUFFIX}");
+    let mut checkpoint_id = [0u8; 16];
+    getrandom::fill(&mut checkpoint_id)
+        .map_err(|e| MongrelError::Encryption(format!("v8 gen checkpoint id rng: {e}")))?;
+    let crypto = dek
+        .map(|k| V8CheckpointCrypto::derive(k, &checkpoint_id, table_id, schema_id, epoch_built));
+
+    let mut written_sections: Vec<SectionDesc> = Vec::new();
+    let mut written_fm_metas: HashMap<u16, FmSegmentMeta> = HashMap::new();
+    let mut file_length = 0u64;
+
+    idx_root.write_atomic_stream::<_, MongrelError>(&filename, |file| {
+        file.write_all(&[0u8; V8_HEADER_LEN])?;
+        let mut sw = SectionWriter {
+            file,
+            cursor: V8_HEADER_LEN as u64,
+            table_id,
+            schema_id,
+            epoch_built,
+            checkpoint_id,
+            crypto: crypto.as_ref(),
+            sections: Vec::new(),
+        };
+
+        // 1. Compacted Sparse columns (sorted by column_id).
+        let mut sp_cols: Vec<u16> = sparse_entries.keys().copied().collect();
+        sp_cols.sort_unstable();
+        for cid in sp_cols {
+            if let Some(ctrl) = control {
+                ctrl.checkpoint()?;
+            }
+            let entries = &sparse_entries[&cid];
+            if entries.is_empty() {
+                continue;
+            }
+            let mut total_postings = 0u64;
+            for (_, list) in entries {
+                total_postings =
+                    total_postings
+                        .checked_add(list.len() as u64)
+                        .ok_or_else(|| {
+                            MongrelError::InvalidArgument("sparse total postings overflow".into())
+                        })?;
+            }
+            if total_postings == 0 {
+                continue;
+            }
+            let total_stream_bytes = total_postings
+                .checked_mul(SPARSE_POSTING_WIDTH)
+                .ok_or_else(|| {
+                    MongrelError::InvalidArgument("sparse posting stream size overflow".into())
+                })?;
+            let mut block_bytes = SPARSE_DEFAULT_BLOCK_BYTES;
+            while total_stream_bytes.div_ceil(block_bytes) > 16_384 {
+                block_bytes = block_bytes.saturating_mul(2);
+            }
+            let block_cap = block_bytes as usize;
+            let mut token_dir = Vec::with_capacity(
+                SPARSE_TOKEN_DIR_HEADER_LEN + entries.len() * SPARSE_TOKEN_DIR_ENTRY_LEN,
+            );
+            token_dir.extend_from_slice(&block_bytes.to_le_bytes());
+            token_dir.extend_from_slice(&total_postings.to_le_bytes());
+            token_dir.extend_from_slice(&total_stream_bytes.to_le_bytes());
+            token_dir.extend_from_slice(&(entries.len() as u64).to_le_bytes());
+
+            let mut block_buf: Vec<u8> = Vec::with_capacity(block_cap);
+            let mut block_ord = 0u32;
+            let mut stream_offset = 0u64;
+            for (tok_idx, (token_id, postings)) in entries.iter().enumerate() {
+                if tok_idx & 255 == 0 {
+                    if let Some(ctrl) = control {
+                        ctrl.checkpoint()?;
+                    }
+                }
+                let posting_count = u32::try_from(postings.len()).map_err(|_| {
+                    MongrelError::InvalidArgument("sparse token posting count exceeds u32".into())
+                })?;
+                let byte_length = u64::from(posting_count) * SPARSE_POSTING_WIDTH;
+                token_dir.extend_from_slice(&token_id.to_le_bytes());
+                token_dir.extend_from_slice(&posting_count.to_le_bytes());
+                token_dir.extend_from_slice(&stream_offset.to_le_bytes());
+                token_dir.extend_from_slice(&byte_length.to_le_bytes());
+                stream_offset += byte_length;
+
+                for &(rid, weight) in postings {
+                    block_buf.extend_from_slice(&rid.0.to_le_bytes());
+                    block_buf.extend_from_slice(&weight.to_bits().to_le_bytes());
+                    if block_buf.len() == block_cap {
+                        sw.write_section(
+                            K_SPARSE,
+                            ROLE_SPARSE_POSTINGS,
+                            cid,
+                            block_ord,
+                            &block_buf,
+                            (block_cap as u64) / SPARSE_POSTING_WIDTH,
+                        )?;
+                        block_buf.clear();
+                        block_ord = block_ord.checked_add(1).ok_or_else(|| {
+                            MongrelError::InvalidArgument("sparse block ordinal overflow".into())
+                        })?;
+                    }
+                }
+            }
+            if !block_buf.is_empty() {
+                sw.write_section(
+                    K_SPARSE,
+                    ROLE_SPARSE_POSTINGS,
+                    cid,
+                    block_ord,
+                    &block_buf,
+                    (block_buf.len() as u64) / SPARSE_POSTING_WIDTH,
+                )?;
+            }
+            sw.write_section(
+                K_SPARSE,
+                ROLE_SPARSE_TOKEN_DIR,
+                cid,
+                0,
+                &token_dir,
+                total_postings,
+            )?;
+        }
+
+        // 2. Compacted FM columns (sorted by column_id).
+        let mut fm_cols: Vec<u16> = fm_segments.keys().copied().collect();
+        fm_cols.sort_unstable();
+        for cid in fm_cols {
+            if let Some(ctrl) = control {
+                ctrl.checkpoint()?;
+            }
+            let Some(seg_snap) = fm_segments[&cid].as_ref() else {
+                continue;
+            };
+            let meta = seg_snap.meta(0);
+            let mut manifest = Vec::with_capacity(4 + FmSegmentMeta::ENCODED_LEN);
+            manifest.extend_from_slice(&1u32.to_le_bytes());
+            meta.encode_into(&mut manifest);
+            let payload = bincode::serialize(seg_snap)?;
+            sw.write_section(K_FM, ROLE_FM_SEGMENT_DATA, cid, 0, &payload, meta.doc_count)?;
+            sw.write_section(K_FM, ROLE_FM_MANIFEST, cid, 0, &manifest, meta.doc_count)?;
+            written_fm_metas.insert(cid, meta);
+        }
+
+        // Finalize directory + header + footer.
+        let section_count = u32::try_from(sw.sections.len())
+            .map_err(|_| MongrelError::InvalidArgument("v8 section count exceeds u32".into()))?;
+        let mut dir_plain = Vec::with_capacity(sw.sections.len() * V8_DIR_ENTRY_LEN);
+        for desc in &sw.sections {
+            desc.encode_into(&mut dir_plain);
+        }
+        let directory_offset = sw.cursor;
+        let directory_length = if crypto.is_some() {
+            (dir_plain.len() as u64).checked_add(16).ok_or_else(|| {
+                MongrelError::InvalidArgument("v8 directory length overflow".into())
+            })?
+        } else {
+            dir_plain.len() as u64
+        };
+        file_length = directory_offset
+            .checked_add(directory_length)
+            .and_then(|v| v.checked_add(V8_FOOTER_LEN as u64))
+            .ok_or_else(|| MongrelError::InvalidArgument("v8 file length overflow".into()))?;
+        let header = V8Header {
+            flags: V8_FLAG_BITMAP_CURRENT_ONLY
+                | V8_FLAG_CLEAN_SECONDARY_INDEXES
+                | if crypto.is_some() {
+                    V8_FLAG_ENCRYPTED
+                } else {
+                    0
+                },
+            table_id,
+            schema_id,
+            epoch_built,
+            checkpoint_id,
+            directory_offset,
+            directory_length,
+            section_count,
+            file_length,
+        };
+        let header_bytes = header.encode();
+        let (dir_stored, auth_tag) = if let Some(crypto) = &crypto {
+            let ct = crate::encryption::encrypt_section_with_aad(
+                &crypto.aead_key,
+                &directory_nonce(),
+                &dir_plain,
+                &directory_aad(&header_bytes),
+            )?;
+            let mac = crate::encryption::v8_directory_mac(&crypto.mac_key, &header_bytes, &ct);
+            (ct, mac)
+        } else {
+            let mut hasher = Sha256::new();
+            hasher.update(header_bytes);
+            hasher.update(&dir_plain);
+            let hash: [u8; 32] = hasher.finalize().into();
+            (dir_plain, hash)
+        };
+        let mut footer = [0u8; V8_FOOTER_LEN];
+        footer[0..8].copy_from_slice(&V8_MAGIC);
+        footer[8..16].copy_from_slice(&directory_offset.to_le_bytes());
+        footer[16..48].copy_from_slice(&auth_tag);
+
+        written_sections = sw.sections;
+        let file = sw.file;
+        file.write_all(&dir_stored)?;
+        file.write_all(&footer)?;
+        file.seek(SeekFrom::Start(0))?;
+        file.write_all(&header_bytes)?;
+        file.flush()?;
+        Ok(())
+    })?;
+
+    let opened = match idx_root.open_regular(&filename) {
+        Ok(file) => file,
+        Err(err) => {
+            let _ = idx_root.remove_file(&filename);
+            return Err(MongrelError::Io(err));
+        }
+    };
+    let section_file = Arc::new(SectionFile::new(
+        opened,
+        file_length,
+        table_id,
+        schema_id,
+        epoch_built,
+        checkpoint_id,
+        crypto.map(Arc::new),
+    ));
+    let weak = Arc::downgrade(&section_file);
+
+    let mut sparse_dirs: HashMap<u16, SectionDesc> = HashMap::new();
+    let mut sparse_blocks: HashMap<u16, std::collections::BTreeMap<u32, SectionDesc>> =
+        HashMap::new();
+    let mut fm_data_descs: HashMap<u16, SectionDesc> = HashMap::new();
+    for desc in written_sections {
+        match (desc.index_kind, desc.section_role) {
+            (K_SPARSE, ROLE_SPARSE_TOKEN_DIR) => {
+                sparse_dirs.insert(desc.column_id, desc);
+            }
+            (K_SPARSE, ROLE_SPARSE_POSTINGS) => {
+                sparse_blocks
+                    .entry(desc.column_id)
+                    .or_default()
+                    .insert(desc.segment_ordinal, desc);
+            }
+            (K_FM, ROLE_FM_SEGMENT_DATA) => {
+                fm_data_descs.insert(desc.column_id, desc);
+            }
+            _ => {}
+        }
+    }
+
+    let mut sparse = HashMap::new();
+    for (cid, dir_desc) in sparse_dirs {
+        let blocks: Vec<SectionDesc> = sparse_blocks
+            .remove(&cid)
+            .unwrap_or_default()
+            .into_values()
+            .collect();
+        let persisted = Arc::new(PersistedSparse::new(
+            Arc::clone(&section_file),
+            dir_desc,
+            blocks,
+            dir_desc.aux_u64,
+        ));
+        sparse.insert(cid, crate::index::sparse::SparseLayer::Persisted(persisted));
+    }
+
+    let mut fm = HashMap::new();
+    for (cid, data_desc) in fm_data_descs {
+        if let Some(meta) = written_fm_metas.remove(&cid) {
+            let persisted = Arc::new(PersistedFmSegment::new(
+                Arc::clone(&section_file),
+                data_desc,
+                meta,
+            ));
+            fm.insert(
+                cid,
+                crate::index::fm_index::FrozenFmSegment::Persisted(persisted),
+            );
+        }
+    }
+
+    Ok(PersistedFmSparseGeneration {
+        filename,
+        section_file: weak,
+        fm,
+        sparse,
+    })
+}
+
+/// Remove any leftover `_idx/gen-*.idx` files from a prior process crash on
+/// writable open (never touching the authoritative `_idx/global.idx`).
+pub(crate) fn sweep_stale_generation_files(
+    idx_root: Option<&crate::durable_file::DurableRoot>,
+    table_dir: &std::path::Path,
+) {
+    let idx_dir = table_dir.join(super::IDX_DIR);
+    let Ok(entries) = std::fs::read_dir(&idx_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(GEN_IDX_PREFIX) && name_str.ends_with(GEN_IDX_SUFFIX) {
+            if let Some(root) = idx_root {
+                let _ = root.remove_file(name_str);
+            } else {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// Outcome of attempting to decode a file as a v8 checkpoint.
 ///
 /// Distinguishes a file that is structurally NOT a v8 envelope (e.g., an

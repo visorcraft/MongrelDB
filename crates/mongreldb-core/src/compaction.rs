@@ -482,6 +482,7 @@ impl Table {
         }
         self.clear_result_cache();
         self.bump_data_generation();
+        self.reset_historical_deltas_now();
 
         // The replacement topology is durable.  Index rebuild failures do not
         // make row data uncertain: keep the indexes marked incomplete so the

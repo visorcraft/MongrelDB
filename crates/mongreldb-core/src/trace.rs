@@ -364,6 +364,18 @@ pub struct QueryTrace {
     /// Number of decoded native/embedding page misses coalesced onto an
     /// in-flight single-flight leader instead of duplicating decode (Wave 2 P1.4).
     pub singleflight_coalesced_decodes: usize,
+    /// True when historical bitmap filtering used delta-aware changed-RowId
+    /// re-evaluation instead of full-table snapshot scanning (Wave 3 P2.3).
+    pub historical_delta_bitmap_used: bool,
+    /// True when historical Sparse retrieval used delta-aware unchanged-index
+    /// + changed-RowId merge instead of rescoring all matching rows (Wave 3 P2.3).
+    pub historical_delta_sparse_used: bool,
+    /// True when historical ANN retrieval used delta-aware DenseHnsw vector
+    /// reuse / HNSW search + changed-RowId exact merge (Wave 3 P2.3).
+    pub historical_delta_ann_used: bool,
+    /// Maximum changed-RowId window size observed by delta-aware historical
+    /// retrieval during this query (Wave 3 P2.3).
+    pub historical_delta_changed_rows: usize,
 }
 
 /// Stage-by-stage timing and counter profile for [`crate::Database::open`] and

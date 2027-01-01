@@ -671,6 +671,77 @@ fn cancellation_inside_streaming_fallback_rls_ddl_and_vanishing_hydration() {
             .unwrap();
     }
     table.commit().unwrap();
+    // Install a legacy pre-P2.1 trapped 33+33 checkpoint so ordinary HNSW
+    // widening deterministically hits the 33-node plateau and enters
+    // `streaming_exact_ann_fallback` (since Wave 3 P2.1 eliminates absorbing
+    // sinks on freshly built graphs).
+    {
+        let schema = table.schema().clone();
+        table.force_flush().unwrap();
+        drop(table);
+        let mut loaded = mongreldb_core::global_idx::read(dir.path(), 1, &schema, None)
+            .unwrap()
+            .expect("checkpoint after force_flush");
+        let mut vectors = Vec::with_capacity(66);
+        let mut row_ids = Vec::with_capacity(66);
+        let mut graph: Vec<Vec<Vec<usize>>> = Vec::with_capacity(66);
+        for i in 0..33usize {
+            vectors.push(vec![1.0f32, 0.0]);
+            row_ids.push((i + 1) as u64);
+            let l0: Vec<usize> = (0..33).filter(|&j| j != i).collect();
+            if i == 0 {
+                graph.push(vec![l0, vec![33]]);
+            } else {
+                graph.push(vec![l0]);
+            }
+        }
+        for i in 33..66usize {
+            vectors.push(vec![0.0f32, 1.0]);
+            row_ids.push((i + 1) as u64);
+            let l0: Vec<usize> = (33..66).filter(|&j| j != i).collect();
+            if i == 33 {
+                graph.push(vec![l0, vec![]]);
+            } else {
+                graph.push(vec![l0]);
+            }
+        }
+        let trapped: mongreldb_core::index::hnsw::DenseHnsw =
+            serde_json::from_value(serde_json::json!({
+                "dim": 2,
+                "m": 16,
+                "ef_construction": 64,
+                "entry": 0,
+                "max_level": 1,
+                "vectors": vectors,
+                "row_ids": row_ids,
+                "graph": graph,
+                "rng_state": 1,
+            }))
+            .unwrap();
+        loaded.ann.insert(
+            3,
+            mongreldb_core::index::AnnIndex::from_dense_graph(trapped, 64),
+        );
+        let snap = mongreldb_core::global_idx::IndexSnapshot {
+            hot: &loaded.hot,
+            bitmap: &loaded.bitmap,
+            ann: &loaded.ann,
+            fm: &loaded.fm,
+            sparse: &loaded.sparse,
+            minhash: &loaded.minhash,
+            learned_range: &loaded.learned_range,
+        };
+        mongreldb_core::global_idx::write_atomic_with_schema(
+            dir.path(),
+            1,
+            schema.schema_id,
+            loaded.epoch_built,
+            snap,
+            None,
+        )
+        .unwrap();
+        table = Table::open(dir.path()).unwrap();
+    }
     let snap = table.snapshot();
 
     let fallback_req = SearchRequest {

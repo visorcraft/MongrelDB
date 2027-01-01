@@ -115,7 +115,7 @@ type Bm25CorpusStats = (usize, u64);
 type Bm25Totals = Arc<HashMap<Bm25SnapshotKey, Bm25CorpusStats>>;
 
 #[derive(Clone, Default)]
-struct Bm25Layer {
+pub(crate) struct Bm25Layer {
     postings: HashMap<Arc<str>, Postings>,
     documents: Vec<Document>,
     latest: HashMap<RowId, (Document, Vec<Arc<str>>)>,
@@ -626,6 +626,66 @@ impl Bm25Index {
             }
             self.frozen.insert(start, Arc::new(merged));
         }
+    }
+
+    /// Wave 3 P2.2: capture frozen BM25 layers for lock-free background
+    /// compaction when >= 2 frozen layers exist.
+    pub(crate) fn snapshot_frozen_layers(&self) -> Option<Vec<Arc<Bm25Layer>>> {
+        if self.frozen.len() < 2 {
+            return None;
+        }
+        Some(self.frozen.clone())
+    }
+
+    pub(crate) fn compact_frozen_outside_lock(
+        layers: &[Arc<Bm25Layer>],
+        control: Option<&crate::ExecutionControl>,
+    ) -> crate::Result<Arc<Bm25Layer>> {
+        let mut merged = Bm25Layer::default();
+        for (idx, layer) in layers.iter().enumerate() {
+            if idx & 15 == 0 {
+                if let Some(ctrl) = control {
+                    ctrl.checkpoint()?;
+                }
+            }
+            let base = merged.documents.len();
+            merged.documents.extend(layer.documents.iter().copied());
+            merged.latest.extend(
+                layer
+                    .latest
+                    .iter()
+                    .map(|(&rid, (doc, terms))| (rid, (*doc, terms.clone()))),
+            );
+            for (term, list) in &layer.postings {
+                let dest = merged.postings.entry(term.clone()).or_default();
+                dest.df_delta += list.df_delta;
+                dest.entries
+                    .extend(list.entries.iter().map(|&(slot, tf)| (base + slot, tf)));
+            }
+        }
+        Ok(Arc::new(merged))
+    }
+
+    pub(crate) fn try_splice_compacted_prefix(
+        &mut self,
+        captured: &[Arc<Bm25Layer>],
+        replacement: Arc<Bm25Layer>,
+    ) -> bool {
+        if captured.len() < 2
+            || self.frozen.len() < captured.len()
+            || !self
+                .frozen
+                .iter()
+                .zip(captured.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return false;
+        }
+        let suffix = self.frozen.split_off(captured.len());
+        self.frozen.clear();
+        self.frozen.push(replacement);
+        self.frozen.extend(suffix);
+        true
     }
 
     #[cfg(test)]

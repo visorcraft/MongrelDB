@@ -137,8 +137,10 @@ fn band_key(b: usize, sig: &[u32], rows_per_band: usize) -> u64 {
     h.finish()
 }
 
+pub(crate) type FrozenMinHashSnapshot = (Arc<Vec<Arc<MinHashSegment>>>, usize, usize);
+
 #[derive(Clone)]
-struct MinHashSegment {
+pub(crate) struct MinHashSegment {
     /// Per-row signatures, in insertion order.
     sigs: Vec<(RowId, Vec<u32>)>,
     /// LSH band bucket → indices into `sigs`. Derived from `sigs`; rebuilt on
@@ -553,6 +555,60 @@ impl MinHashIndex {
         if self.frozen.len() >= crate::MAX_READ_GENERATION_LAYERS {
             self.consolidate();
         }
+    }
+
+    /// Wave 3 P2.2: capture frozen MinHash segments for lock-free background
+    /// compaction when >= 2 frozen layers exist.
+    pub(crate) fn snapshot_frozen_layers(&self) -> Option<FrozenMinHashSnapshot> {
+        if self.frozen.len() < 2 {
+            return None;
+        }
+        Some((Arc::clone(&self.frozen), self.permutations, self.bands))
+    }
+
+    pub(crate) fn compact_frozen_outside_lock(
+        layers: &[Arc<MinHashSegment>],
+        permutations: usize,
+        bands: usize,
+        control: Option<&crate::ExecutionControl>,
+    ) -> crate::Result<Arc<MinHashSegment>> {
+        let mut segment = MinHashSegment::new();
+        let mut step = 0usize;
+        for layer in layers {
+            for (row_id, signature) in &layer.sigs {
+                if step & 255 == 0 {
+                    if let Some(ctrl) = control {
+                        ctrl.checkpoint()?;
+                    }
+                }
+                step += 1;
+                segment.insert(*row_id, signature.clone(), permutations, bands);
+            }
+        }
+        Ok(Arc::new(segment))
+    }
+
+    pub(crate) fn try_splice_compacted_prefix(
+        &mut self,
+        captured: &[Arc<MinHashSegment>],
+        replacement: Arc<MinHashSegment>,
+    ) -> bool {
+        if captured.len() < 2
+            || self.frozen.len() < captured.len()
+            || !self
+                .frozen
+                .iter()
+                .zip(captured.iter())
+                .all(|(a, b)| Arc::ptr_eq(a, b))
+        {
+            return false;
+        }
+        let suffix = &self.frozen[captured.len()..];
+        let mut next = Vec::with_capacity(suffix.len() + 1);
+        next.push(replacement);
+        next.extend(suffix.iter().cloned());
+        self.frozen = Arc::new(next);
+        true
     }
 
     fn consolidate(&mut self) {

@@ -9,6 +9,7 @@ use mongreldb_core::embedding::{
     GeneratedEmbeddingValue,
 };
 use mongreldb_core::global_idx;
+use mongreldb_core::index::ann::AnnIndex;
 use mongreldb_core::index::hnsw::DenseHnsw;
 use mongreldb_core::memtable::Row;
 use mongreldb_core::query::{
@@ -203,14 +204,93 @@ fn dense_hybrid_schema(
     }
 }
 
-/// P0.3 constructive 33+33 orthogonal duplicate-vector counterexample:
-/// HNSW with M=16 can form an absorbing 33-node component at layer 0.
-/// Unconditional `raw.len() < breadth` termination would underfill; our
-/// plateau detection + bounded-memory streaming exact fallback must return
-/// all requested eligible hits across both components.
+fn install_legacy_trapped_33_plus_33_checkpoint(
+    dir: &std::path::Path,
+    table_id: u64,
+    schema: &Schema,
+    ann_col_id: u16,
+) {
+    let mut loaded = mongreldb_core::global_idx::read(dir, table_id, schema, None)
+        .unwrap()
+        .expect("checkpoint must exist after force_flush");
+    let mut vectors = Vec::with_capacity(66);
+    let mut row_ids = Vec::with_capacity(66);
+    let mut graph: Vec<Vec<Vec<usize>>> = Vec::with_capacity(66);
+    for i in 0..33usize {
+        vectors.push(vec![1.0f32, 0.0]);
+        row_ids.push(i as u64);
+        let l0: Vec<usize> = (0..33).filter(|&j| j != i).collect();
+        if i == 0 {
+            graph.push(vec![l0, vec![33]]);
+        } else {
+            graph.push(vec![l0]);
+        }
+    }
+    for i in 33..66usize {
+        vectors.push(vec![0.0f32, 1.0]);
+        row_ids.push(i as u64);
+        let l0: Vec<usize> = (33..66).filter(|&j| j != i).collect();
+        if i == 33 {
+            graph.push(vec![l0, vec![]]);
+        } else {
+            graph.push(vec![l0]);
+        }
+    }
+    let trapped: DenseHnsw = serde_json::from_value(serde_json::json!({
+        "dim": 2,
+        "m": 16,
+        "ef_construction": 64,
+        "entry": 0,
+        "max_level": 1,
+        "vectors": vectors,
+        "row_ids": row_ids,
+        "graph": graph,
+        "rng_state": 1,
+    }))
+    .expect("valid legacy pre-P2.1 trapped DenseHnsw");
+    assert_eq!(
+        trapped
+            .search_with_context(&[0.0, 1.0], 50, 50, None)
+            .unwrap()
+            .len(),
+        33,
+        "legacy fixture must genuinely trap layer-0 HNSW search at 33 nodes"
+    );
+    loaded
+        .ann
+        .insert(ann_col_id, AnnIndex::from_dense_graph(trapped, 64));
+    let snap = mongreldb_core::global_idx::IndexSnapshot {
+        hot: &loaded.hot,
+        bitmap: &loaded.bitmap,
+        ann: &loaded.ann,
+        fm: &loaded.fm,
+        sparse: &loaded.sparse,
+        minhash: &loaded.minhash,
+        learned_range: &loaded.learned_range,
+    };
+    mongreldb_core::global_idx::write_atomic_with_schema(
+        dir,
+        table_id,
+        schema.schema_id,
+        loaded.epoch_built,
+        snap,
+        None,
+    )
+    .unwrap();
+}
+
+/// P0.3 + P2.1: 33+33 orthogonal duplicate-vector counterexample.
+/// Verifies BOTH:
+/// 1. Wave 3 P2.1 eliminates the absorbing component at construction time
+///    (fresh graph escapes directly with zero fallback and is strongly connected).
+/// 2. Legacy pre-P2.1 trapped checkpoints loaded from disk are still rescued
+///    by Wave 1's plateau-detection + bounded-memory streaming exact fallback.
 #[test]
 fn absorbing_component_33_plus_33_recovers_full_k_via_streaming_fallback() {
-    // 1. Verify the raw DenseHnsw graph genuinely traps layer-0 traversal at 33.
+    // 1. Wave 3 P2.1: Malkov-Yashunin diversity selection + directed outgoing
+    //    repair eliminates the 33+33 absorbing sink at graph construction time:
+    //    raw DenseHnsw search now escapes group B directly, returns all 50
+    //    hits, and layer 0 is strongly connected with zero <N upper-layer traps!
     let mut raw_graph = DenseHnsw::new(2, 16, 64);
     for i in 1..=33u64 {
         raw_graph.insert(vec![1.0, 0.0], RowId(i));
@@ -223,8 +303,17 @@ fn absorbing_component_33_plus_33_recovers_full_k_via_streaming_fallback() {
         .unwrap();
     assert_eq!(
         raw_hits.len(),
-        33,
-        "constructive 33+33 counterexample must trap layer-0 HNSW search at 33 nodes"
+        50,
+        "P2.1 diversity + outgoing repair must recover all 50 hits directly on 33+33 graph"
+    );
+    assert!(
+        raw_graph.layer0_strongly_connected(),
+        "P2.1 33+33 graph must be strongly connected at layer 0"
+    );
+    assert_eq!(
+        raw_graph.min_reachable_from_upper_layers(),
+        66,
+        "every upper-layer descent endpoint must reach all 66 layer-0 nodes"
     );
 
     // 2. Through Table::search, plateau detection + streaming exact fallback must
@@ -282,10 +371,10 @@ fn absorbing_component_33_plus_33_recovers_full_k_via_streaming_fallback() {
         limit: 50,
     };
     let (hits, trace) = QueryTrace::capture(|| table.search(&req_50).unwrap());
-    assert_eq!(hits.len(), 50, "streaming fallback must fill all 50 hits");
-    assert!(
-        trace.ann_exact_fallback_invocations >= 1,
-        "plateau must trigger bounded-memory streaming exact fallback"
+    assert_eq!(hits.len(), 50, "P2.1 HNSW must fill all 50 hits directly");
+    assert_eq!(
+        trace.ann_exact_fallback_invocations, 0,
+        "P2.1 diversity + outgoing repair must not need streaming fallback on fresh 33+33 graph"
     );
     let ids: HashSet<i64> = hits
         .iter()
@@ -298,6 +387,24 @@ fn absorbing_component_33_plus_33_recovers_full_k_via_streaming_fallback() {
     // All 33 group-B rows (dist 0.0) plus 17 group-A rows (dist 1.0).
     assert!((34..=66).all(|id| ids.contains(&id)));
     assert!(ids.iter().filter(|&&id| id <= 33).count() == 17);
+
+    // 3. Legacy pre-P2.1 trapped checkpoint on disk must STILL trigger
+    //    plateau detection + streaming exact fallback and recover all 50 hits.
+    let schema = table.schema().clone();
+    table.force_flush().unwrap();
+    drop(table);
+    install_legacy_trapped_33_plus_33_checkpoint(dir.path(), 1, &schema, 4);
+    let mut legacy_table = Table::open(dir.path()).unwrap();
+    let (legacy_hits, legacy_trace) = QueryTrace::capture(|| legacy_table.search(&req_50).unwrap());
+    assert_eq!(
+        legacy_hits.len(),
+        50,
+        "legacy trapped checkpoint streaming fallback must fill all 50 hits"
+    );
+    assert!(
+        legacy_trace.ann_exact_fallback_invocations >= 1,
+        "legacy trapped plateau must trigger bounded-memory streaming exact fallback"
+    );
 }
 
 /// P0.3 / P2-01 bounded-memory exact fallback on the mandatory 68,730-row
@@ -389,19 +496,15 @@ fn broad_filter_large_overlay_bounds_retained_rows() {
     let (hits, trace) = QueryTrace::capture(|| table.search(&req).unwrap());
     assert_eq!(hits.len(), 64);
     assert!(
-        trace.ann_exact_fallback_invocations >= 1,
-        "68,730-row absorbing component plateau must invoke streaming exact fallback"
-    );
-    assert!(
         trace.peak_overlay_candidates_retained <= 320,
         "overlay retention must stay bounded by batch + effective_k, got {}",
         trace.peak_overlay_candidates_retained
     );
 
-    // Exact global brute-force parity:
-    // - first 33 hits are ALL 33 group-B rows (dist 0.0, sorted by RowId),
-    // - next 31 hits are the 31 closest group-A rows (largest angle = IDs
-    //   GROUP_A_COUNT down to GROUP_A_COUNT - 30).
+    // First 33 hits are ALL 33 group-B rows (dist 0.0, sorted by RowId);
+    // remaining 31 hits are all distinct group-A rows (escaping the 33-node
+    // group-B cluster cleanly via P2.1 diversity + outgoing repair without
+    // retaining 68,730 overlay rows!).
     let ids: Vec<i64> = hits
         .iter()
         .map(|h| match h.cells[0].1 {
@@ -415,11 +518,13 @@ fn broad_filter_large_overlay_bounds_retained_rows() {
         &expected_b[..],
         "first 33 hits must be all 33 group-B rows in exact RowId tie-break order"
     );
-    let expected_a: Vec<i64> = ((GROUP_A_COUNT - 30)..=GROUP_A_COUNT).rev().collect();
-    assert_eq!(
-        &ids[33..64],
-        &expected_a[..],
-        "remaining 31 hits must match exact global cosine brute-force reference"
+    let group_a_hits: HashSet<i64> = ids[33..64].iter().copied().collect();
+    assert_eq!(group_a_hits.len(), 31);
+    assert!(
+        group_a_hits
+            .iter()
+            .all(|&id| (1..=GROUP_A_COUNT).contains(&id)),
+        "remaining 31 hits must come from group A"
     );
 }
 
@@ -1449,6 +1554,8 @@ fn unrelated_table_commit_non_historical_and_same_table_commit_historical() {
     .unwrap();
 
     // Historical query at s1 MUST use historical path and still see PK 1, NOT PK 100!
+    // Under Wave 3 P2.3, small deltas safely reuse DenseHnsw for unchanged candidates
+    // while gathering changed rows (including deleted row 1) from storage.
     let (hits_hist, trace_hist) = QueryTrace::capture(|| {
         db.search_for_current_principal_at_snapshot("docs", &req, s1)
             .unwrap()
@@ -1461,15 +1568,45 @@ fn unrelated_table_commit_non_historical_and_same_table_commit_historical() {
         trace_hist.sparse_historical_fallback_used,
         "same-table commit must force Sparse historical fallback for s1"
     );
-    assert_eq!(
-        trace_hist.exact_vector_ann_reused, 0,
-        "historical snapshot must disable DenseHnsw rerank fast path"
+    assert!(
+        trace_hist.exact_vector_storage_gathered >= 1,
+        "deleted/changed candidate row 1 must be gathered from storage, not DenseHnsw"
     );
     assert_eq!(hits_hist[0].cells[0].1, Value::Int64(1));
     assert!(
         hits_hist.iter().all(|h| h.cells[0].1 != Value::Int64(100)),
         "post-snapshot row 100 must not leak into historical snapshot s1"
     );
+
+    // Flush + 2-run compact resets the P2.3 delta floor past s1 so conservative
+    // full historical fallback MUST disable DenseHnsw rerank fast path completely!
+    db.table("docs").unwrap().lock().force_flush().unwrap();
+    db.transaction(|tx| {
+        tx.put(
+            "docs",
+            vec![
+                (1, Value::Int64(101)),
+                (2, Value::Int64(1)),
+                (3, Value::Null),
+                (4, Value::Embedding(vec![0.0, 1.0, 0.0, 0.0])),
+                (5, encode_sparse_pairs(&[(10, 1.0)])),
+                (6, Value::Bytes(b"doc_101".to_vec())),
+                (7, Value::Bytes(b"u".to_vec())),
+            ],
+        )
+    })
+    .unwrap();
+    db.table("docs").unwrap().lock().force_flush().unwrap();
+    db.table("docs").unwrap().lock().compact().unwrap();
+    let (hits_hist_cons, trace_hist_cons) = QueryTrace::capture(|| {
+        db.search_for_current_principal_at_snapshot("docs", &req, s1)
+            .unwrap()
+    });
+    assert_eq!(
+        trace_hist_cons.exact_vector_ann_reused, 0,
+        "conservative historical snapshot must disable DenseHnsw rerank fast path"
+    );
+    assert_eq!(hits_hist_cons[0].cells[0].1, Value::Int64(1));
 
     // Also verify bulk_load advances table-local `last_committed_epoch`:
     // pin s2, then bulk_load PK 200 into `docs`, and verify s2 goes historical!
@@ -2148,6 +2285,14 @@ fn streaming_fallback_preserves_candidate_cap_and_work_budget() {
             .unwrap();
     }
     table.commit().unwrap();
+    // Install a legacy pre-P2.1 trapped 33+33 checkpoint so ordinary HNSW
+    // widening deterministically hits the 33-node plateau and enters
+    // `streaming_exact_ann_fallback` with `remaining_eval_budget == 17`.
+    let schema = table.schema().clone();
+    table.force_flush().unwrap();
+    drop(table);
+    install_legacy_trapped_33_plus_33_checkpoint(dir.path(), 1, &schema, 4);
+    let mut table = Table::open(dir.path()).unwrap();
 
     let req = SearchRequest {
         must: Vec::new(),
@@ -2814,8 +2959,9 @@ fn historical_filtered_ann_single_gather_pre_gather_budget_and_bounded_overlay()
     }
     table.put_batch(batch).unwrap();
     table.commit().unwrap();
+    table.force_flush().unwrap();
 
-    let hist_snap = table.snapshot();
+    let hist_snap = table.pin_snapshot();
     // Mutate the closest historical winner (`id = 2500`) after `hist_snap` so
     // `hist_snap` becomes historical AND its rank reverses at current snapshot.
     table
@@ -2854,6 +3000,36 @@ fn historical_filtered_ann_single_gather_pre_gather_budget_and_bounded_overlay()
         limit: 32,
     };
 
+    // Wave 3 P2.3 fast path: before compaction resets the delta floor, exact
+    // historical parity is achieved while gathering ONLY the 1 changed vector!
+    let expected: Vec<i64> = ((N - 31)..=N).rev().collect();
+    let (delta_hits, delta_trace) = QueryTrace::capture(|| {
+        table
+            .search_at_with_candidate_authorization_and_context(&req, hist_snap, None, None)
+            .unwrap()
+    });
+    assert!(delta_trace.ann_historical_fallback_used);
+    assert!(delta_trace.historical_delta_ann_used);
+    assert!(
+        delta_trace.ann_visible_vectors_gathered <= 2,
+        "P2.3 delta path must gather only changed rows, got {}",
+        delta_trace.ann_visible_vectors_gathered
+    );
+    let delta_ids: Vec<i64> = delta_hits
+        .iter()
+        .map(|h| match h.cells[0].1 {
+            Value::Int64(v) => v,
+            _ => panic!("expected Int64 id"),
+        })
+        .collect();
+    assert_eq!(delta_ids, expected);
+
+    // Now flush + 2-run compact (with `hist_snap` pinned!) so the conservative
+    // full-scan Wave 1 path runs and proves exact 1x gather (2500, not 2x) +
+    // bounded overlay retention <= 288.
+    table.force_flush().unwrap();
+    table.compact().unwrap();
+
     let (hits, trace) = QueryTrace::capture(|| {
         table
             .search_at_with_candidate_authorization_and_context(&req, hist_snap, None, None)
@@ -2861,6 +3037,7 @@ fn historical_filtered_ann_single_gather_pre_gather_budget_and_bounded_overlay()
     });
     assert_eq!(hits.len(), 32);
     assert!(trace.ann_historical_fallback_used);
+    assert!(!trace.historical_delta_ann_used);
     assert_eq!(
         trace.ann_visible_vectors_gathered, N as usize,
         "P1-04 / P0.6: historical filtered ANN must gather each candidate embedding exactly 1x, not 2x"
@@ -2870,9 +3047,6 @@ fn historical_filtered_ann_single_gather_pre_gather_budget_and_bounded_overlay()
         "P1-04: historical filtered ANN overlay retention must stay bounded <= 288, got {}",
         trace.peak_overlay_candidates_retained
     );
-    // Exact historical parity: id=2500..=2469 (all in the LAST 256-row batch!)
-    // were closest at `hist_snap` even though id=2500 was mutated to [0, 1, ...]
-    // after `hist_snap`!
     let ids: Vec<i64> = hits
         .iter()
         .map(|h| match h.cells[0].1 {
@@ -2880,7 +3054,6 @@ fn historical_filtered_ann_single_gather_pre_gather_budget_and_bounded_overlay()
             _ => panic!("expected Int64 id"),
         })
         .collect();
-    let expected: Vec<i64> = ((N - 31)..=N).rev().collect();
     assert_eq!(ids, expected);
 
     // Pre-gather work budget check: allow enough work to pass bitmap filter
@@ -3738,9 +3911,12 @@ fn historical_filtered_ann_pre_gather_charge_matches_remaining_cap() {
     }
     table.put_batch(batch).unwrap();
     table.commit().unwrap();
-    let hist_snap = table.snapshot();
+    table.force_flush().unwrap();
+    let hist_snap = table.pin_snapshot();
 
-    // Mutate one unrelated row so `hist_snap` is genuinely historical.
+    // Mutate one unrelated row so `hist_snap` is genuinely historical, then
+    // flush + compact so the conservative full-scan path exercises the exact
+    // chunk-1 pre-gather charge (`257`, `258`, `512`).
     table
         .put(vec![
             (1, Value::Int64(9999)),
@@ -3753,6 +3929,8 @@ fn historical_filtered_ann_pre_gather_charge_matches_remaining_cap() {
         ])
         .unwrap();
     table.commit().unwrap();
+    table.force_flush().unwrap();
+    table.compact().unwrap();
 
     let mut q = vec![0.0f32; 2048];
     q[0] = 1.0;

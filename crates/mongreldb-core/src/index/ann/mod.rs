@@ -89,13 +89,13 @@ impl AnnDistance {
 }
 
 #[derive(Clone)]
-struct FrozenAnnLayer {
-    backend: Arc<dyn AnnBackend>,
+pub(crate) struct FrozenAnnLayer {
+    pub(crate) backend: Arc<dyn AnnBackend>,
     /// Row IDs whose embedding was cleared/invalidated (e.g., replaced by NULL
     /// or excluded by a partial predicate) in this layer, shadowing any vector
     /// stored for that `RowId` in this layer or older layers. Empty on ordinary
     /// append/monotonic tables.
-    invalidated: Arc<HashSet<RowId>>,
+    pub(crate) invalidated: Arc<HashSet<RowId>>,
 }
 
 /// Vector store keyed by [`RowId`], backed by an ANN backend in the S1C-003
@@ -1330,6 +1330,155 @@ impl AnnIndex {
             backend: consolidated,
             invalidated: Arc::new(net_invalidated),
         }]);
+    }
+
+    /// Construct a Dense HNSW `AnnIndex` directly from an already-built (or
+    /// deserialized legacy) `DenseHnsw` graph. Used by regression tests to
+    /// exercise recovery paths against pre-P2.1 serialized checkpoints.
+    #[doc(hidden)]
+    pub fn from_dense_graph(graph: crate::index::hnsw::DenseHnsw, ef_search: usize) -> Self {
+        let dim = graph.dim();
+        let (m, ef_construction) = graph.options();
+        let options = AnnOptions {
+            m,
+            ef_construction,
+            ef_search: ef_search.max(1),
+            quantization: AnnQuantization::Dense,
+            ..AnnOptions::default()
+        };
+        let backend: Box<dyn AnnBackend> = Box::new(graph);
+        Self {
+            dim,
+            m,
+            ef_construction,
+            ef_search: ef_search.max(1),
+            quantization: AnnQuantization::Dense,
+            options: options.clone(),
+            semantic_identity: None,
+            frozen: Arc::new(vec![FrozenAnnLayer {
+                backend: Arc::from(backend),
+                invalidated: Arc::new(HashSet::new()),
+            }]),
+            active: new_backend(dim, m, ef_construction, &options),
+            active_invalidated: HashSet::new(),
+        }
+    }
+
+    /// Wave 3 P2.2: capture an O(1) `Arc`-shared snapshot of frozen ANN layers
+    /// for lock-free background compaction when at least 2 frozen layers exist.
+    pub(crate) fn snapshot_frozen_layers(&self) -> Option<Arc<Vec<FrozenAnnLayer>>> {
+        if self.frozen.len() < 2 {
+            return None;
+        }
+        Some(Arc::clone(&self.frozen))
+    }
+
+    /// Wave 3 P2.2: merge a captured frozen-layer slice into one consolidated
+    /// immutable `FrozenAnnLayer` completely outside any table lock.
+    pub(crate) fn compact_frozen_snapshot_outside_lock(
+        layers: &[FrozenAnnLayer],
+        control: Option<&crate::ExecutionControl>,
+    ) -> Result<Option<FrozenAnnLayer>> {
+        if layers.len() < 2 {
+            return Ok(layers.first().cloned());
+        }
+        if let Some(ctrl) = control {
+            ctrl.checkpoint()?;
+        }
+        let any_invalidated = layers.iter().any(|l| !l.invalidated.is_empty());
+        if !any_invalidated {
+            let mut base = layers[0].backend.clone_box();
+            let mut incremental = true;
+            let mut step = 0usize;
+            for layer in layers.iter().skip(1) {
+                for (bytes, row_id) in layer.backend.entries() {
+                    if step & 63 == 0 {
+                        if let Some(ctrl) = control {
+                            ctrl.checkpoint()?;
+                        }
+                    }
+                    step += 1;
+                    if base.insert_native_entry(&bytes, row_id).is_err() {
+                        incremental = false;
+                        break;
+                    }
+                }
+                if !incremental {
+                    break;
+                }
+            }
+            if incremental {
+                return Ok(Some(FrozenAnnLayer {
+                    backend: Arc::from(base),
+                    invalidated: Arc::new(HashSet::new()),
+                }));
+            }
+        }
+        let template = layers[0].backend.clone();
+        let mut latest: HashMap<RowId, (usize, Vec<u8>)> = HashMap::new();
+        let mut serial = 0usize;
+        for layer in layers {
+            for (bytes, row_id) in layer.backend.entries() {
+                if serial & 63 == 0 {
+                    if let Some(ctrl) = control {
+                        ctrl.checkpoint()?;
+                    }
+                }
+                latest.insert(row_id, (serial, bytes));
+                serial += 1;
+            }
+            for &row_id in layer.invalidated.iter() {
+                latest.remove(&row_id);
+            }
+        }
+        if latest.is_empty() {
+            return Ok(None);
+        }
+        let mut ordered: Vec<(usize, Vec<u8>, RowId)> = latest
+            .into_iter()
+            .map(|(row_id, (ord, bytes))| (ord, bytes, row_id))
+            .collect();
+        ordered.sort_by_key(|(ord, _, _)| *ord);
+        let entries: Vec<(Vec<u8>, RowId)> = ordered
+            .into_iter()
+            .map(|(_, bytes, row_id)| (bytes, row_id))
+            .collect();
+        if let Some(ctrl) = control {
+            ctrl.checkpoint()?;
+        }
+        let consolidated: Arc<dyn AnnBackend> = Arc::from(template.rebuild_from_entries(&entries));
+        Ok(Some(FrozenAnnLayer {
+            backend: consolidated,
+            invalidated: Arc::new(HashSet::new()),
+        }))
+    }
+
+    /// Wave 3 P2.2: atomically splice `replacement` in place of `captured` iff
+    /// the current `self.frozen` prefix still matches `captured` element-by-element
+    /// via `Arc::ptr_eq`, preserving any newly sealed suffix deltas.
+    pub(crate) fn try_splice_compacted_prefix(
+        &mut self,
+        captured: &[FrozenAnnLayer],
+        replacement: Option<FrozenAnnLayer>,
+    ) -> bool {
+        if captured.len() < 2 || self.frozen.len() < captured.len() {
+            return false;
+        }
+        for (cur, cap) in self.frozen.iter().zip(captured.iter()) {
+            if !Arc::ptr_eq(&cur.backend, &cap.backend)
+                || !Arc::ptr_eq(&cur.invalidated, &cap.invalidated)
+            {
+                return false;
+            }
+        }
+        let suffix = &self.frozen[captured.len()..];
+        let mut next = Vec::with_capacity(suffix.len() + usize::from(replacement.is_some()));
+        if let Some(layer) = replacement {
+            next.push(layer);
+        }
+        next.extend(suffix.iter().cloned());
+        self.frozen = Arc::new(next);
+        true
     }
 
     /// Number of immutable layers (base + frozen deltas). `0` when nothing

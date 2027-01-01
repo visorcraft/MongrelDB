@@ -1124,6 +1124,8 @@ struct DenseInsertScratch {
     candidates: BinaryHeap<Reverse<(DistF32, usize)>>,
     results: BinaryHeap<(DistF32, RowId, usize)>,
     scored: Vec<(f32, usize)>,
+    selected: Vec<(f32, usize)>,
+    discarded: Vec<(f32, usize)>,
     evicted: Vec<usize>,
 }
 
@@ -1384,10 +1386,23 @@ impl DenseHnsw {
                 &mut checkpoint,
             )?;
             let m_layer = if lc == 0 { self.m * 2 } else { self.m };
-            let mut chosen = candidates.clone();
-            chosen.sort_by(|(da, _), (db, _)| da.total_cmp(db));
-            chosen.truncate(m_layer);
-            let neighbors: Vec<usize> = chosen.iter().map(|(_, n)| *n).collect();
+            // Wave 3 P2.1: Malkov-Yashunin diversity selection (Algorithm 4 with
+            // `keepPrunedConnections = true` and exact-duplicate collapse) so
+            // tight duplicate/near-duplicate clusters cannot crowd out diverse
+            // escape bridges at graph construction time.
+            self.scratch.scored.clear();
+            self.scratch.scored.extend_from_slice(&candidates);
+            Self::select_neighbors_heuristic_dense(
+                &self.vectors,
+                &self.norms,
+                node,
+                m_layer,
+                &mut self.scratch.scored,
+                &mut self.scratch.selected,
+                &mut self.scratch.discarded,
+                &mut checkpoint,
+            )?;
+            let neighbors: Vec<usize> = self.scratch.selected.iter().map(|&(_, n)| n).collect();
             // Bridge-owner invariant (spec §7.4): closest selected neighbor is
             // the designated bridge. If every old neighbor prunes the
             // reciprocal edge, force the bridge to retain the new node while
@@ -1399,8 +1414,10 @@ impl DenseHnsw {
             self.graph[node][layer] = neighbors.clone();
             for &n in &neighbors {
                 checkpoint()?;
-                self.graph[n][layer].push(node);
-                self.in_degree[node][layer] += 1;
+                if !self.graph[n][layer].contains(&node) {
+                    self.graph[n][layer].push(node);
+                    self.in_degree[node][layer] += 1;
+                }
                 if self.graph[n][layer].len() > m_layer {
                     self.scratch.scored.clear();
                     {
@@ -1413,24 +1430,39 @@ impl DenseHnsw {
                             ));
                         }
                     }
-                    self.scratch
-                        .scored
-                        .sort_by(|(da, _), (db, _)| da.total_cmp(db));
+                    Self::select_neighbors_heuristic_dense(
+                        &self.vectors,
+                        &self.norms,
+                        n,
+                        m_layer,
+                        &mut self.scratch.scored,
+                        &mut self.scratch.selected,
+                        &mut self.scratch.discarded,
+                        &mut checkpoint,
+                    )?;
                     self.scratch.evicted.clear();
-                    self.scratch
-                        .evicted
-                        .extend(self.scratch.scored.iter().skip(m_layer).map(|(_, x)| *x));
+                    for &old_x in &self.graph[n][layer] {
+                        if !self.scratch.selected.iter().any(|&(_, keep)| keep == old_x) {
+                            self.scratch.evicted.push(old_x);
+                        }
+                    }
                     let adj = &mut self.graph[n][layer];
                     adj.clear();
-                    adj.extend(self.scratch.scored.iter().take(m_layer).map(|(_, x)| *x));
+                    adj.extend(self.scratch.selected.iter().map(|&(_, x)| x));
                     for idx in 0..self.scratch.evicted.len() {
                         let e = self.scratch.evicted[idx];
                         debug_assert!(self.in_degree[e][layer] > 0);
                         self.in_degree[e][layer] -= 1;
                     }
-                    // Cascading connectivity preservation (spec §7.4): if an
-                    // evicted old node would lose its only incoming edge at
-                    // this layer, re-establish a back-edge into the new node.
+                    // Cascading connectivity preservation (spec §7.4) + Wave 3
+                    // P2.1 directed outgoing-edge repair:
+                    // 1. If an evicted node lost its only incoming edge, restore
+                    //    `node -> e`.
+                    // 2. If `n` kept `n -> node` and evicting `e` broke BOTH
+                    //    1-hop and 2-hop directed reachability `n -> * -> e`,
+                    //    restore a 2-hop directed bridge `n -> node -> e` by
+                    //    displacing a redundant intra-cluster neighbor of `node`.
+                    let n_kept_new = self.graph[n][layer].contains(&node);
                     for idx in 0..self.scratch.evicted.len() {
                         let e = self.scratch.evicted[idx];
                         if e == node {
@@ -1438,6 +1470,8 @@ impl DenseHnsw {
                         }
                         if !self.has_incoming_edge(e, layer) {
                             self.preserve_into_new_node_adj_dense(node, e, layer, m_layer);
+                        } else if n_kept_new && !self.has_two_hop_path_dense(n, e, layer) {
+                            self.preserve_outgoing_bridge_dense(node, e, layer, m_layer);
                         }
                     }
                 }
@@ -1448,8 +1482,12 @@ impl DenseHnsw {
                     let force_evicted =
                         self.force_bounded_edge_cosine(bridge, node, layer, m_layer);
                     if let Some(e) = force_evicted {
-                        if e != node && !self.has_incoming_edge(e, layer) {
-                            self.preserve_into_new_node_adj_dense(node, e, layer, m_layer);
+                        if e != node {
+                            if !self.has_incoming_edge(e, layer) {
+                                self.preserve_into_new_node_adj_dense(node, e, layer, m_layer);
+                            } else if !self.has_two_hop_path_dense(bridge, e, layer) {
+                                self.preserve_outgoing_bridge_dense(node, e, layer, m_layer);
+                            }
                         }
                     }
                 }
@@ -1461,6 +1499,129 @@ impl DenseHnsw {
             self.entry = Some(node);
         }
         Ok(())
+    }
+
+    /// Malkov-Yashunin Algorithm 4 (`SELECT-NEIGHBORS-HEURISTIC` with
+    /// `keepPrunedConnections = true`) plus exact-duplicate collapse so dense
+    /// duplicate clusters retain diverse long-range escape edges.
+    #[allow(clippy::too_many_arguments)]
+    fn select_neighbors_heuristic_dense<F>(
+        vectors: &[Vec<f32>],
+        norms: &[f64],
+        base: usize,
+        m_layer: usize,
+        scored: &mut Vec<(f32, usize)>,
+        selected: &mut Vec<(f32, usize)>,
+        discarded: &mut Vec<(f32, usize)>,
+        checkpoint: &mut F,
+    ) -> Result<()>
+    where
+        F: FnMut() -> Result<()>,
+    {
+        selected.clear();
+        discarded.clear();
+        if m_layer == 0 || scored.is_empty() {
+            return Ok(());
+        }
+        scored.retain(|&(_, n)| n != base);
+        scored.sort_by(|(da, na), (db, nb)| da.total_cmp(db).then_with(|| na.cmp(nb)));
+        let mut write = 0usize;
+        for read in 0..scored.len() {
+            let cand = scored[read];
+            if !scored[..write].iter().any(|&(_, seen)| seen == cand.1) {
+                scored[write] = cand;
+                write += 1;
+            }
+        }
+        scored.truncate(write);
+
+        for &(dist_to_base, cand) in scored.iter() {
+            checkpoint()?;
+            let cand_vec = &vectors[cand];
+            let cand_norm = norms[cand];
+            let mut occluded = false;
+            for &(_, r) in selected.iter() {
+                let d_cr = cosine_distance_with_norms(cand_vec, cand_norm, &vectors[r], norms[r]);
+                if d_cr < dist_to_base || (dist_to_base == 0.0 && d_cr == 0.0) {
+                    occluded = true;
+                    break;
+                }
+            }
+            if !occluded {
+                selected.push((dist_to_base, cand));
+                if selected.len() == m_layer {
+                    break;
+                }
+            } else {
+                discarded.push((dist_to_base, cand));
+            }
+        }
+        if selected.len() < m_layer {
+            let need = m_layer - selected.len();
+            selected.extend(discarded.iter().take(need).copied());
+        }
+        Ok(())
+    }
+
+    /// True when `src` can reach `dst` at `layer` in 1 or 2 directed hops.
+    fn has_two_hop_path_dense(&self, src: usize, dst: usize, layer: usize) -> bool {
+        let adj = &self.graph[src][layer];
+        if adj.contains(&dst) {
+            return true;
+        }
+        adj.iter().any(|&mid| self.graph[mid][layer].contains(&dst))
+    }
+
+    /// True when `candidate` in `graph[owner][layer]` is still reachable in 2
+    /// directed hops from `owner` via some OTHER neighbor `mid != candidate`.
+    fn is_two_hop_redundant_neighbor(&self, owner: usize, candidate: usize, layer: usize) -> bool {
+        self.graph[owner][layer]
+            .iter()
+            .any(|&mid| mid != candidate && self.graph[mid][layer].contains(&candidate))
+    }
+
+    /// Restore a directed 2-hop escape bridge `n -> new_node -> target` at
+    /// `layer` while strictly preserving `degree_limit` and never isolating any
+    /// neighbor (`in_degree > 1`). Only displaces a neighbor that is already
+    /// 2-hop redundant from `new_node` (e.g., an intra-cluster peer).
+    fn preserve_outgoing_bridge_dense(
+        &mut self,
+        new_node: usize,
+        target: usize,
+        layer: usize,
+        degree_limit: usize,
+    ) {
+        if target == new_node || degree_limit == 0 || self.graph[new_node][layer].contains(&target)
+        {
+            return;
+        }
+        if self.graph[new_node][layer].len() < degree_limit {
+            self.graph[new_node][layer].push(target);
+            self.in_degree[target][layer] += 1;
+            return;
+        }
+        let nv = &self.vectors[new_node];
+        let nn = self.norms[new_node];
+        let mut victim: Option<(usize, f32)> = None;
+        for (pos, &x) in self.graph[new_node][layer].iter().enumerate() {
+            if self.in_degree[x][layer] <= 1 {
+                continue;
+            }
+            if !self.is_two_hop_redundant_neighbor(new_node, x, layer) {
+                continue;
+            }
+            let d = cosine_distance_with_norms(nv, nn, &self.vectors[x], self.norms[x]);
+            if victim.is_none_or(|(_, best_d)| d >= best_d) {
+                victim = Some((pos, d));
+            }
+        }
+        if let Some((victim_pos, _)) = victim {
+            let displaced = self.graph[new_node][layer][victim_pos];
+            self.graph[new_node][layer][victim_pos] = target;
+            debug_assert!(self.in_degree[displaced][layer] > 0);
+            self.in_degree[displaced][layer] -= 1;
+            self.in_degree[target][layer] += 1;
+        }
     }
 
     /// Force the bridge owner to retain `new_node` at `layer` while preserving
@@ -1522,7 +1683,10 @@ impl DenseHnsw {
         layer: usize,
         degree_limit: usize,
     ) {
-        if self.graph[new_node][layer].contains(&evicted_node) {
+        if evicted_node == new_node
+            || degree_limit == 0
+            || self.graph[new_node][layer].contains(&evicted_node)
+        {
             return;
         }
         if self.graph[new_node][layer].len() < degree_limit {
@@ -1532,20 +1696,36 @@ impl DenseHnsw {
         }
         let nv = &self.vectors[new_node];
         let nn = self.norms[new_node];
+        let mut redundant_pos: Option<(usize, f32)> = None;
+        let mut safe_pos: Option<(usize, f32)> = None;
         let mut worst_pos: usize = 0;
         let mut worst_d: f32 = -1.0;
         for (pos, &x) in self.graph[new_node][layer].iter().enumerate() {
             let d = cosine_distance_with_norms(nv, nn, &self.vectors[x], self.norms[x]);
+            if self.in_degree[x][layer] > 1 {
+                if self.is_two_hop_redundant_neighbor(new_node, x, layer)
+                    && redundant_pos.is_none_or(|(_, bd)| d >= bd)
+                {
+                    redundant_pos = Some((pos, d));
+                }
+                if safe_pos.is_none_or(|(_, bd)| d >= bd) {
+                    safe_pos = Some((pos, d));
+                }
+            }
             if d >= worst_d {
                 worst_d = d;
                 worst_pos = pos;
             }
         }
+        let chosen_pos = redundant_pos
+            .or(safe_pos)
+            .map(|(pos, _)| pos)
+            .unwrap_or(worst_pos);
         // Always replace — the connectivity invariant requires the evicted
         // node to remain reachable from the new node regardless of distance
         // (spec §7.4).
-        let displaced = self.graph[new_node][layer][worst_pos];
-        self.graph[new_node][layer][worst_pos] = evicted_node;
+        let displaced = self.graph[new_node][layer][chosen_pos];
+        self.graph[new_node][layer][chosen_pos] = evicted_node;
         debug_assert!(self.in_degree[displaced][layer] > 0);
         self.in_degree[displaced][layer] -= 1;
         self.in_degree[evicted_node][layer] += 1;
@@ -1998,6 +2178,112 @@ impl DenseHnsw {
     /// Number of nodes in the graph. Test-only convenience.
     pub fn node_count(&self) -> usize {
         self.vectors.len()
+    }
+
+    /// True iff layer 0 forms a single strongly connected component (every
+    /// node can reach every other node along directed outgoing edges). Uses
+    /// iterative Tarjan SCC so arbitrarily large graphs never overflow the
+    /// stack. Empty and single-node graphs are trivially strongly connected.
+    pub fn layer0_strongly_connected(&self) -> bool {
+        let n = self.vectors.len();
+        if n <= 1 {
+            return true;
+        }
+        let mut index = vec![u32::MAX; n];
+        let mut lowlink = vec![u32::MAX; n];
+        let mut on_stack = vec![false; n];
+        let mut tarjan_stack = Vec::with_capacity(n);
+        let mut call_stack: Vec<(usize, usize)> = Vec::new();
+        let mut next_index = 0u32;
+        let mut scc_count = 0usize;
+
+        for start in 0..n {
+            if index[start] != u32::MAX {
+                continue;
+            }
+            index[start] = next_index;
+            lowlink[start] = next_index;
+            next_index += 1;
+            tarjan_stack.push(start);
+            on_stack[start] = true;
+            call_stack.push((start, 0));
+
+            while let Some((v, next_edge)) = call_stack.last_mut() {
+                let v_node = *v;
+                let adj = &self.graph[v_node][0];
+                if *next_edge < adj.len() {
+                    let w = adj[*next_edge];
+                    *next_edge += 1;
+                    if index[w] == u32::MAX {
+                        index[w] = next_index;
+                        lowlink[w] = next_index;
+                        next_index += 1;
+                        tarjan_stack.push(w);
+                        on_stack[w] = true;
+                        call_stack.push((w, 0));
+                    } else if on_stack[w] {
+                        lowlink[v_node] = lowlink[v_node].min(index[w]);
+                    }
+                } else {
+                    let completed = v_node;
+                    call_stack.pop();
+                    if let Some(&(parent, _)) = call_stack.last() {
+                        lowlink[parent] = lowlink[parent].min(lowlink[completed]);
+                    }
+                    if lowlink[completed] == index[completed] {
+                        scc_count += 1;
+                        while let Some(member) = tarjan_stack.pop() {
+                            on_stack[member] = false;
+                            if member == completed {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        scc_count == 1
+    }
+
+    /// Minimum number of layer-0 nodes reachable along outgoing edges from any
+    /// upper-layer descent endpoint (nodes with height >= 1 plus `entry`).
+    /// Directly checks for `<N` absorbing components reachable after upper-
+    /// layer greedy descent.
+    pub fn min_reachable_from_upper_layers(&self) -> usize {
+        let n = self.vectors.len();
+        if n == 0 {
+            return 0;
+        }
+        let mut starts = Vec::new();
+        if let Some(entry) = self.entry {
+            starts.push(entry);
+        }
+        for (node, layers) in self.graph.iter().enumerate() {
+            if layers.len() > 1 && !starts.contains(&node) {
+                starts.push(node);
+            }
+        }
+        let mut min_reach = n;
+        let mut visited = vec![false; n];
+        let mut queue = std::collections::VecDeque::new();
+        for start in starts {
+            visited.fill(false);
+            queue.clear();
+            visited[start] = true;
+            queue.push_back(start);
+            let mut count = 0usize;
+            while let Some(v) = queue.pop_front() {
+                count += 1;
+                for &w in &self.graph[v][0] {
+                    if !visited[w] {
+                        visited[w] = true;
+                        queue.push_back(w);
+                    }
+                }
+            }
+            min_reach = min_reach.min(count);
+        }
+        min_reach
     }
 
     #[cfg(test)]

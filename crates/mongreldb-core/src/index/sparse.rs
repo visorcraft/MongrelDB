@@ -534,8 +534,10 @@ fn select_owned_delta_merge_range(sizes: &[usize], delta_start: usize) -> Option
     (end - start >= 2).then_some((start, end))
 }
 
+pub(crate) type SparseTokenEntries = Vec<(u32, Vec<(RowId, f32)>)>;
+
 #[derive(Clone)]
-enum SparseLayer {
+pub(crate) enum SparseLayer {
     Owned {
         postings: Arc<Postings>,
         approx_bytes: usize,
@@ -544,8 +546,16 @@ enum SparseLayer {
 }
 
 impl SparseLayer {
-    fn is_persisted(&self) -> bool {
+    pub(crate) fn is_persisted(&self) -> bool {
         matches!(self, Self::Persisted(_))
+    }
+
+    pub(crate) fn ptr_eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Owned { postings: a, .. }, Self::Owned { postings: b, .. }) => Arc::ptr_eq(a, b),
+            (Self::Persisted(a), Self::Persisted(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -1165,6 +1175,122 @@ impl SparseIndex {
         });
         next.extend_from_slice(&self.frozen[end..]);
         self.frozen = Arc::new(next);
+    }
+
+    /// Wave 3 P2.2: capture frozen Sparse layers for lock-free background
+    /// compaction when >= 2 frozen layers exist.
+    pub(crate) fn snapshot_frozen_layers(&self) -> Option<Arc<Vec<SparseLayer>>> {
+        if self.frozen.len() < 2 {
+            return None;
+        }
+        Some(Arc::clone(&self.frozen))
+    }
+
+    pub(crate) fn has_persisted_layers(layers: &[SparseLayer]) -> bool {
+        layers.iter().any(SparseLayer::is_persisted)
+    }
+
+    /// Wave 3 P2.2: merge all frozen Sparse layers into sorted `(token_id,
+    /// postings)` pairs outside any table lock (using Wave 1 P0.4 single-pass
+    /// sequential block decoding for persisted layers).
+    pub(crate) fn compact_frozen_snapshot_outside_lock(
+        layers: &[SparseLayer],
+        control: Option<&crate::ExecutionControl>,
+    ) -> Result<SparseTokenEntries> {
+        if let Some(ctrl) = control {
+            ctrl.checkpoint()?;
+        }
+        let mut merged: Postings = HashMap::new();
+        for layer in layers {
+            if let Some(ctrl) = control {
+                ctrl.checkpoint()?;
+            }
+            match layer {
+                SparseLayer::Owned { postings, .. } => {
+                    for (idx, (&token, list)) in postings.as_ref().iter().enumerate() {
+                        if idx & 255 == 0 {
+                            if let Some(ctrl) = control {
+                                ctrl.checkpoint()?;
+                            }
+                        }
+                        merged.entry(token).or_default().extend(list);
+                    }
+                }
+                SparseLayer::Persisted(persisted) => {
+                    for (idx, (token, list)) in persisted.try_all_entries()?.into_iter().enumerate()
+                    {
+                        if idx & 255 == 0 {
+                            if let Some(ctrl) = control {
+                                ctrl.checkpoint()?;
+                            }
+                        }
+                        merged.entry(token).or_default().extend(list);
+                    }
+                }
+            }
+        }
+        let mut entries: Vec<(u32, Vec<(RowId, f32)>)> = merged
+            .into_iter()
+            .filter(|(_, list)| !list.is_empty())
+            .collect();
+        entries.sort_unstable_by_key(|(token, _)| *token);
+        Ok(entries)
+    }
+
+    pub(crate) fn owned_layer_from_entries(entries: SparseTokenEntries) -> Option<SparseLayer> {
+        if entries.is_empty() {
+            return None;
+        }
+        let mut postings: Postings = HashMap::with_capacity(entries.len());
+        let mut approx_bytes = 0usize;
+        for (token, list) in entries {
+            approx_bytes = approx_bytes
+                .saturating_add(32)
+                .saturating_add(list.len().saturating_mul(SPARSE_POSTING_APPROX_BYTES));
+            postings.insert(token, list);
+        }
+        Some(SparseLayer::Owned {
+            postings: Arc::new(postings),
+            approx_bytes,
+        })
+    }
+
+    /// Wave 3 P2.2: atomically splice `replacement` in place of `captured` iff
+    /// the current `self.frozen` prefix still matches via `Arc::ptr_eq`.
+    pub(crate) fn try_splice_compacted_prefix(
+        &mut self,
+        captured: &[SparseLayer],
+        replacement: Option<SparseLayer>,
+    ) -> bool {
+        if captured.len() < 2 || self.frozen.len() < captured.len() {
+            return false;
+        }
+        for (cur, cap) in self.frozen.iter().zip(captured.iter()) {
+            if !cur.ptr_eq(cap) {
+                return false;
+            }
+        }
+        let suffix = &self.frozen[captured.len()..];
+        let mut next = Vec::with_capacity(suffix.len() + usize::from(replacement.is_some()));
+        if let Some(layer) = replacement {
+            next.push(layer);
+        }
+        next.extend(suffix.iter().cloned());
+        self.frozen = Arc::new(next);
+        true
+    }
+
+    pub(crate) fn references_section_file(
+        &self,
+        weak: &std::sync::Weak<crate::global_idx::section::SectionFile>,
+    ) -> bool {
+        let target = weak.as_ptr();
+        self.frozen.iter().any(|layer| {
+            matches!(
+                layer,
+                SparseLayer::Persisted(p) if Arc::as_ptr(&p.section_file) == target
+            )
+        })
     }
 
     #[cfg(test)]

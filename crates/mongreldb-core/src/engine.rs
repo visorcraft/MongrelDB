@@ -2099,6 +2099,248 @@ pub struct Table {
     /// (the existing range-scan fallback stays the safety net).
     run_lookup: RunLookupState,
     active_run_fingerprint: u64,
+    /// Monotonically bumped on destructive/structural index resets (rebuild,
+    /// truncate, schema change, bulk load, background compaction swap) so
+    /// lock-free background index-generation compaction (Wave 3 P2.2) can
+    /// verify generation identity atomically before splicing.
+    index_structure_epoch: u64,
+    /// Persisted `_idx/gen-<id>.idx` files currently backing live FM/Sparse
+    /// segments on this table.
+    active_gen_idx_files: Vec<ActiveIdxGenFile>,
+    /// Superseded `_idx/gen-<id>.idx` files awaiting pin-tied reclamation once
+    /// both `section_file.strong_count() == 0` AND `min_active_snapshot > retire_epoch`.
+    retired_idx_files: Vec<RetiredIdxGenFile>,
+    /// Bounded exact changed-RowId delta log per recent commit epoch window
+    /// for delta-aware historical retrieval with conservative fallback (Wave 3 P2.3).
+    historical_deltas: HistoricalDeltaLog,
+}
+
+#[derive(Clone)]
+pub(crate) struct ActiveIdxGenFile {
+    pub(crate) filename: String,
+    pub(crate) section_file: std::sync::Weak<crate::global_idx::section::SectionFile>,
+}
+
+#[derive(Clone)]
+pub(crate) struct RetiredIdxGenFile {
+    pub(crate) filename: String,
+    pub(crate) retire_epoch: u64,
+    pub(crate) section_file: std::sync::Weak<crate::global_idx::section::SectionFile>,
+}
+
+/// Bounded per-epoch changed-RowId delta log (Wave 3 P2.3).
+/// Guarantees complete coverage of every row mutated after `snapshot` whenever
+/// `valid && snapshot.epoch.0 >= coverage_floor_epoch` and pre-floor HLC
+/// watermarks are `<= snapshot.commit_ts`; falls back conservatively to `None`
+/// on any overflow, truncation, schema/TTL change, or HLC ambiguity.
+const HISTORICAL_DELTA_MAX_ROWS: usize = 4_096;
+
+#[derive(Clone, Debug)]
+struct HistoricalDeltaEntry {
+    epoch: u64,
+    max_commit_ts: Option<mongreldb_types::hlc::HlcTimestamp>,
+    has_unknown_ts: bool,
+    changed_rids: Vec<RowId>,
+}
+
+#[derive(Clone, Debug)]
+struct HistoricalDeltaLog {
+    valid: bool,
+    coverage_floor_epoch: u64,
+    floor_strict_gt: bool,
+    floor_max_commit_ts: Option<mongreldb_types::hlc::HlcTimestamp>,
+    floor_has_unprovable_ts: bool,
+    floor_run_ids: Vec<u128>,
+    entries: std::collections::VecDeque<HistoricalDeltaEntry>,
+    total_row_entries: usize,
+}
+
+impl HistoricalDeltaLog {
+    fn new_empty() -> Self {
+        Self {
+            valid: true,
+            coverage_floor_epoch: 0,
+            floor_strict_gt: false,
+            floor_max_commit_ts: None,
+            floor_has_unprovable_ts: false,
+            floor_run_ids: Vec::new(),
+            entries: std::collections::VecDeque::new(),
+            total_row_entries: 0,
+        }
+    }
+
+    fn reset_at(
+        &mut self,
+        floor_epoch: u64,
+        floor_strict_gt: bool,
+        floor_max_commit_ts: Option<mongreldb_types::hlc::HlcTimestamp>,
+        floor_run_ids: Vec<u128>,
+    ) {
+        self.valid = true;
+        self.coverage_floor_epoch = floor_epoch;
+        self.floor_strict_gt = floor_strict_gt;
+        self.floor_max_commit_ts = floor_max_commit_ts;
+        self.floor_has_unprovable_ts = false;
+        self.floor_run_ids = floor_run_ids;
+        self.entries.clear();
+        self.total_row_entries = 0;
+    }
+
+    fn record_row(
+        &mut self,
+        row_id: RowId,
+        epoch: Epoch,
+        commit_ts: Option<mongreldb_types::hlc::HlcTimestamp>,
+    ) {
+        if !self.valid || epoch.0 == 0 {
+            return;
+        }
+        if epoch.0 < self.coverage_floor_epoch {
+            self.valid = false;
+            self.entries.clear();
+            self.total_row_entries = 0;
+            return;
+        }
+        if epoch.0 == self.coverage_floor_epoch {
+            // Either we are still inside a single >HISTORICAL_DELTA_MAX_ROWS
+            // epoch that already overflowed into the floor, or a second batch
+            // arrived at the floor epoch: fold its HLC watermark into the floor
+            // without poisoning delta tracking for future epochs (E + 1, ...).
+            if !self.entries.is_empty() {
+                self.valid = false;
+                self.entries.clear();
+                self.total_row_entries = 0;
+                return;
+            }
+            if let Some(ts) = commit_ts {
+                self.floor_max_commit_ts =
+                    Some(self.floor_max_commit_ts.map_or(ts, |cur| cur.max(ts)));
+            } else {
+                self.floor_has_unprovable_ts = true;
+            }
+            return;
+        }
+        if let Some(back) = self.entries.back_mut() {
+            if back.epoch == epoch.0 {
+                if let Some(ts) = commit_ts {
+                    back.max_commit_ts = Some(back.max_commit_ts.map_or(ts, |cur| cur.max(ts)));
+                } else {
+                    back.has_unknown_ts = true;
+                }
+                if back.changed_rids.last() != Some(&row_id) {
+                    back.changed_rids.push(row_id);
+                    self.total_row_entries = self.total_row_entries.saturating_add(1);
+                }
+            } else if epoch.0 < back.epoch {
+                self.valid = false;
+                self.entries.clear();
+                self.total_row_entries = 0;
+                return;
+            } else {
+                self.entries.push_back(HistoricalDeltaEntry {
+                    epoch: epoch.0,
+                    max_commit_ts: commit_ts,
+                    has_unknown_ts: commit_ts.is_none(),
+                    changed_rids: vec![row_id],
+                });
+                self.total_row_entries = self.total_row_entries.saturating_add(1);
+            }
+        } else {
+            self.entries.push_back(HistoricalDeltaEntry {
+                epoch: epoch.0,
+                max_commit_ts: commit_ts,
+                has_unknown_ts: commit_ts.is_none(),
+                changed_rids: vec![row_id],
+            });
+            self.total_row_entries = self.total_row_entries.saturating_add(1);
+        }
+
+        while self.total_row_entries > HISTORICAL_DELTA_MAX_ROWS {
+            let Some(evicted) = self.entries.pop_front() else {
+                self.total_row_entries = 0;
+                break;
+            };
+            self.coverage_floor_epoch = self.coverage_floor_epoch.max(evicted.epoch);
+            self.floor_strict_gt = false;
+            if let Some(ts) = evicted.max_commit_ts {
+                self.floor_max_commit_ts =
+                    Some(self.floor_max_commit_ts.map_or(ts, |cur| cur.max(ts)));
+            }
+            if evicted.has_unknown_ts {
+                self.floor_has_unprovable_ts = true;
+            }
+            self.total_row_entries = self
+                .total_row_entries
+                .saturating_sub(evicted.changed_rids.len());
+        }
+    }
+}
+
+/// Snapshot of immutable frozen index layers captured under a short shared read
+/// lock for lock-free background index-generation compaction (Wave 3 P2.2).
+pub(crate) struct CapturedIndexCompactionSource {
+    pub(crate) table_id: u64,
+    pub(crate) schema_id: u64,
+    pub(crate) index_structure_epoch: u64,
+    pub(crate) epoch_built: u64,
+    pub(crate) gen_id: u64,
+    pub(crate) read_only: bool,
+    pub(crate) dir: PathBuf,
+    pub(crate) root_guard: Option<Arc<crate::durable_file::DurableRoot>>,
+    pub(crate) idx_root: Option<Arc<crate::durable_file::DurableRoot>>,
+    pub(crate) idx_dek: Option<Zeroizing<[u8; DEK_LEN]>>,
+    pub(crate) ann: HashMap<u16, Arc<Vec<crate::index::ann::FrozenAnnLayer>>>,
+    pub(crate) fm: HashMap<u16, Arc<Vec<crate::index::fm_index::FrozenFmSegment>>>,
+    pub(crate) sparse: HashMap<u16, Arc<Vec<crate::index::sparse::SparseLayer>>>,
+    pub(crate) bitmap: HashMap<u16, crate::index::bitmap::FrozenBitmapSnapshot>,
+    pub(crate) hot: Option<Arc<Vec<Arc<crate::index::hot::HotSegment>>>>,
+    pub(crate) minhash: HashMap<u16, crate::index::minhash::FrozenMinHashSnapshot>,
+    pub(crate) bm25: HashMap<u16, Vec<Arc<crate::index::bm25::Bm25Layer>>>,
+}
+
+impl CapturedIndexCompactionSource {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.ann.is_empty()
+            && self.fm.is_empty()
+            && self.sparse.is_empty()
+            && self.bitmap.is_empty()
+            && self.hot.is_none()
+            && self.minhash.is_empty()
+            && self.bm25.is_empty()
+    }
+}
+
+/// Prepared compacted index layers built completely outside `handle.lock()`
+/// ready for atomic prefix-verified splice (Wave 3 P2.2).
+pub(crate) struct BuiltIndexCompaction {
+    pub(crate) source: CapturedIndexCompactionSource,
+    pub(crate) ann: HashMap<u16, Option<crate::index::ann::FrozenAnnLayer>>,
+    pub(crate) fm: HashMap<u16, Option<crate::index::fm_index::FrozenFmSegment>>,
+    pub(crate) sparse: HashMap<u16, Option<crate::index::sparse::SparseLayer>>,
+    pub(crate) bitmap: HashMap<u16, crate::index::bitmap::CompactedBitmapLayer>,
+    pub(crate) hot: Option<Option<Arc<crate::index::hot::HotSegment>>>,
+    pub(crate) minhash: HashMap<u16, Arc<crate::index::minhash::MinHashSegment>>,
+    pub(crate) bm25: HashMap<u16, Arc<crate::index::bm25::Bm25Layer>>,
+    pub(crate) persisted_file: Option<(
+        String,
+        std::sync::Weak<crate::global_idx::section::SectionFile>,
+        Option<Arc<crate::durable_file::DurableRoot>>,
+    )>,
+}
+
+impl BuiltIndexCompaction {
+    /// Remove any newly created `_idx/gen-<id>.idx` file if Phase C aborts
+    /// before installation (e.g. stale generation or detached table).
+    pub(crate) fn cleanup_unused_persisted_file(&self) {
+        if let Some((filename, _, idx_root)) = &self.persisted_file {
+            if let Some(root) = idx_root.as_deref() {
+                let _ = root.remove_file(filename);
+            } else {
+                let _ =
+                    std::fs::remove_file(self.source.dir.join(global_idx::IDX_DIR).join(filename));
+            }
+        }
+    }
 }
 
 /// Per-table row-to-run lookup directory state (Issue 4 / spec §8.4).
@@ -4332,6 +4574,10 @@ impl Table {
             lookup_metrics: LookupMetrics::default(),
             run_lookup: RunLookupState::default(),
             active_run_fingerprint: 0,
+            index_structure_epoch: 0,
+            active_gen_idx_files: Vec::new(),
+            retired_idx_files: Vec::new(),
+            historical_deltas: HistoricalDeltaLog::new_empty(),
         })
     }
 
@@ -4722,6 +4968,10 @@ impl Table {
             lookup_metrics: LookupMetrics::default(),
             run_lookup: RunLookupState::default(),
             active_run_fingerprint: 0,
+            index_structure_epoch: 0,
+            active_gen_idx_files: Vec::new(),
+            retired_idx_files: Vec::new(),
+            historical_deltas: HistoricalDeltaLog::new_empty(),
         };
 
         // Advance the (possibly shared) epoch authority to this table's manifest
@@ -4985,6 +5235,10 @@ impl Table {
         // open succeeds, the read path falls back to range scans, and the
         // next flush/compaction rebuilds + publishes a fresh directory.
         db.load_run_lookup_directory();
+        if !db.read_only {
+            crate::global_idx::v8::sweep_stale_generation_files(db.idx_root.as_deref(), &db.dir);
+        }
+        db.init_historical_deltas_after_open();
         Ok(db)
     }
 
@@ -5867,6 +6121,8 @@ impl Table {
         if staged.clear_reused_nonclustered_row_ids {
             self.reused_nonclustered_row_ids = false;
         }
+        self.bump_index_structure_epoch();
+        self.retire_unreferenced_gen_idx_files();
     }
 
     /// Pick the earliest committed live `Ready` generated-embedding semantic
@@ -6343,7 +6599,7 @@ impl Table {
         Ok(())
     }
 
-    fn ensure_writable(&self) -> Result<()> {
+    pub(crate) fn ensure_writable(&self) -> Result<()> {
         if self.read_only || matches!(self.wal, WalSink::ReadOnly) {
             return Err(MongrelError::ReadOnlyReplica);
         }
@@ -7021,7 +7277,10 @@ impl Table {
             }
             self.reservoir.offer(r.row_id.0);
             let row_epoch = r.committed_epoch;
+            let row_id = r.row_id;
+            let row_ts = r.commit_ts;
             self.memtable.upsert(r);
+            self.record_historical_delta(row_id, row_epoch, row_ts);
             self.note_table_epoch(row_epoch);
             // Count as each row lands so a later duplicate's tombstone
             // decrement (in `tombstone_row`) sees an up-to-date value.
@@ -7131,7 +7390,10 @@ impl Table {
             self.index_row(&row);
         }
         self.reservoir.offer(row.row_id.0);
+        let row_id = row.row_id;
+        let row_ts = row.commit_ts;
         self.memtable.upsert(row);
+        self.record_historical_delta(row_id, epoch, row_ts);
         self.note_table_epoch(epoch);
         if !in_place_replace {
             self.live_count = self.live_count.saturating_add(1);
@@ -7564,6 +7826,7 @@ impl Table {
             }
         }
         for r in rows {
+            self.record_historical_delta(r.row_id, epoch, group_ts);
             if !losers.contains(&r.row_id) {
                 self.reservoir.offer(r.row_id.0);
             }
@@ -7657,6 +7920,7 @@ impl Table {
                             self.index_non_bitmap_secondary_only(r);
                             self.index_bm25_row(r);
                             self.memtable.upsert(r.clone());
+                            self.record_historical_delta(r.row_id, r.committed_epoch, r.commit_ts);
                         }
                     }
                 }
@@ -7681,6 +7945,7 @@ impl Table {
                         }
                         self.memtable.tombstone(rid, epoch);
                         self.remove_hot_for_row(rid, epoch);
+                        self.record_historical_delta(rid, epoch, None);
                     }
                 }
             }
@@ -7948,6 +8213,9 @@ impl Table {
         self.invalidate_index_checkpoint();
         self.note_table_epoch(epoch);
         self.data_generation = self.data_generation.wrapping_add(1);
+        self.bump_index_structure_epoch();
+        self.retire_unreferenced_gen_idx_files();
+        self.reset_historical_deltas_now();
     }
 
     /// Apply a tombstone (already-durable on the WAL) at `epoch` without
@@ -8203,31 +8471,49 @@ impl Table {
     }
 
     /// Strict eligibility contract for reusing resident borrowed `DenseHnsw`
-    /// `[f32]` vectors during `Rerank::ExactVector`:
+    /// `[f32]` vectors during `Rerank::ExactVector` (Wave 1 P0.2 + Wave 3 P2.3):
     /// - non-clustered table with proven unique monotonic RowIds (no reused
     ///   non-clustered RowIds via replicated/staged apply)
     /// - complete, coherent ANN generation with no pending mutations
-    /// - table-local non-historical snapshot (including HLC watermarks)
     /// - exact lossless Dense HNSW backend matching column and dimension
     /// - no partial ANN predicate on this column
     /// - no generated embedding source or bound semantic identity
+    /// - either table-local non-historical snapshot (`changed = None`), OR
+    ///   historical snapshot with complete `HistoricalDeltaLog` coverage
+    ///   (`changed = Some(set)` — every row in `set` falls back to storage!).
     ///
-    /// Any candidate missing from the ANN index or failing length verification
-    /// still falls back to storage gather.
+    /// Any candidate in `changed`, missing from the ANN index, or failing
+    /// length verification still falls back to storage gather.
+    #[allow(clippy::type_complexity)]
     fn eligible_dense_hnsw_for_exact_rerank(
         &self,
         embedding_column: u16,
         dim: usize,
         snapshot: Snapshot,
         context: Option<&crate::query::AiExecutionContext>,
-    ) -> Result<Option<&AnnIndex>> {
+    ) -> Result<Option<(&AnnIndex, Option<HashSet<RowId>>)>> {
+        if !self.dense_hnsw_column_is_exact_full(embedding_column, dim) {
+            return Ok(None);
+        }
+        let Some(ann) = self.ann.get(&embedding_column) else {
+            return Ok(None);
+        };
+        if self.table_snapshot_is_historical(snapshot, context)? {
+            let Some(changed) = self.historical_delta_changed_rids(snapshot, context)? else {
+                return Ok(None);
+            };
+            return Ok(Some((ann, Some(changed))));
+        }
+        Ok(Some((ann, None)))
+    }
+
+    fn dense_hnsw_column_is_exact_full(&self, embedding_column: u16, dim: usize) -> bool {
         if self.schema.clustered
             || self.reused_nonclustered_row_ids
             || !self.indexes_complete
             || self.has_pending_mutations()
-            || self.table_snapshot_is_historical(snapshot, context)?
         {
-            return Ok(None);
+            return false;
         }
         let Some(column) = self
             .schema
@@ -8235,30 +8521,27 @@ impl Table {
             .iter()
             .find(|col| col.id == embedding_column)
         else {
-            return Ok(None);
+            return false;
         };
         if column.embedding_source.is_some() {
-            return Ok(None);
+            return false;
         }
         let mut has_full_ann = false;
         for idef in &self.schema.indexes {
             if idef.kind == IndexKind::Ann && idef.column_id == embedding_column {
                 if idef.predicate.is_some() {
-                    return Ok(None);
+                    return false;
                 }
                 has_full_ann = true;
             }
         }
         if !has_full_ann {
-            return Ok(None);
+            return false;
         }
         let Some(ann) = self.ann.get(&embedding_column) else {
-            return Ok(None);
+            return false;
         };
-        if !ann.is_exact_dense_hnsw() || ann.dim() != dim || ann.semantic_identity().is_some() {
-            return Ok(None);
-        }
-        Ok(Some(ann))
+        ann.is_exact_dense_hnsw() && ann.dim() == dim && ann.semantic_identity().is_none()
     }
 
     /// Reference `f64` exact-vector rerank arithmetic shared identically by
@@ -8386,6 +8669,137 @@ impl Table {
         Ok(false)
     }
 
+    fn init_historical_deltas_after_open(&mut self) {
+        let overlay_max_ts = match (
+            self.memtable.max_commit_ts(),
+            self.mutable_run.max_commit_ts(),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let floor_runs: Vec<u128> = self.run_refs.iter().map(|r| r.run_id).collect();
+        self.historical_deltas.reset_at(
+            self.last_committed_epoch.0,
+            false,
+            overlay_max_ts,
+            floor_runs,
+        );
+    }
+
+    pub(crate) fn reset_historical_deltas_now(&mut self) {
+        let overlay_max_ts = match (
+            self.memtable.max_commit_ts(),
+            self.mutable_run.max_commit_ts(),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let floor_runs: Vec<u128> = self.run_refs.iter().map(|r| r.run_id).collect();
+        self.historical_deltas.reset_at(
+            self.last_committed_epoch.0,
+            false,
+            overlay_max_ts,
+            floor_runs,
+        );
+    }
+
+    fn invalidate_historical_deltas_across_metadata_change(&mut self) {
+        let overlay_max_ts = match (
+            self.memtable.max_commit_ts(),
+            self.mutable_run.max_commit_ts(),
+        ) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        let floor_runs: Vec<u128> = self.run_refs.iter().map(|r| r.run_id).collect();
+        self.historical_deltas
+            .reset_at(self.current_epoch().0, true, overlay_max_ts, floor_runs);
+    }
+
+    fn record_historical_delta(
+        &mut self,
+        row_id: RowId,
+        epoch: Epoch,
+        commit_ts: Option<mongreldb_types::hlc::HlcTimestamp>,
+    ) {
+        self.historical_deltas.record_row(row_id, epoch, commit_ts);
+    }
+
+    /// Wave 3 P2.3: return the COMPLETE set of `RowId`s mutated after
+    /// `snapshot` iff delta coverage is provably airtight (including HLC
+    /// watermarks); return `Ok(None)` to fall back to the conservative
+    /// full-table historical path on any ambiguity, overflow, pending
+    /// mutations, clustered table, or non-clustered RowId reuse.
+    fn historical_delta_changed_rids(
+        &self,
+        snapshot: Snapshot,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<Option<HashSet<RowId>>> {
+        let before_floor = if self.historical_deltas.floor_strict_gt {
+            snapshot.epoch.0 <= self.historical_deltas.coverage_floor_epoch
+        } else {
+            snapshot.epoch.0 < self.historical_deltas.coverage_floor_epoch
+        };
+        if self.schema.clustered
+            || self.reused_nonclustered_row_ids
+            || !self.indexes_complete
+            || self.has_pending_mutations()
+            || !self.historical_deltas.valid
+            || before_floor
+        {
+            return Ok(None);
+        }
+        let check_hlc = snapshot.uses_hlc_authority()
+            && snapshot.commit_ts != mongreldb_types::hlc::HlcTimestamp::MAX;
+        if check_hlc {
+            if snapshot.epoch.0 > self.epoch.visible().0
+                || self.historical_deltas.floor_has_unprovable_ts
+            {
+                return Ok(None);
+            }
+            if self
+                .historical_deltas
+                .floor_max_commit_ts
+                .is_some_and(|ts| ts > snapshot.commit_ts)
+            {
+                return Ok(None);
+            }
+            for &run_id in &self.historical_deltas.floor_run_ids {
+                if let Some(context) = context {
+                    context.checkpoint()?;
+                }
+                let cached = self.run_max_commit_ts.lock().get(&run_id).copied();
+                let max_ts = match cached {
+                    Some(ts) => ts,
+                    None => {
+                        let ts = self.open_reader(run_id)?.max_commit_ts()?;
+                        self.run_max_commit_ts.lock().insert(run_id, ts);
+                        ts
+                    }
+                };
+                if max_ts.is_some_and(|ts| ts > snapshot.commit_ts) {
+                    return Ok(None);
+                }
+            }
+        }
+        let mut changed = HashSet::new();
+        for entry in &self.historical_deltas.entries {
+            let after_snapshot = entry.epoch > snapshot.epoch.0
+                || (check_hlc
+                    && (entry.has_unknown_ts
+                        || entry
+                            .max_commit_ts
+                            .is_some_and(|ts| ts > snapshot.commit_ts)));
+            if after_snapshot {
+                changed.extend(entry.changed_rids.iter().copied());
+            }
+        }
+        if changed.len() > HISTORICAL_DELTA_MAX_ROWS {
+            return Ok(None);
+        }
+        Ok(Some(changed))
+    }
+
     fn bitmap_needs_snapshot_scan(
         &self,
         snapshot: Snapshot,
@@ -8473,6 +8887,57 @@ impl Table {
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<RowIdSet> {
         if self.bitmap_needs_snapshot_scan(snapshot, context)? {
+            // Wave 3 P2.3: delta-aware historical bitmap resolution. When our
+            // changed-RowId window is complete, every unchanged row has
+            // identical membership & partial-predicate evaluation to current
+            // `self.bitmap[column_id]`; exclude `changed`, re-evaluate ONLY
+            // `changed` at `snapshot`, and union results!
+            if let Some(b) = self.bitmap.get(&column_id) {
+                if let Some(changed) = self.historical_delta_changed_rids(snapshot, context)? {
+                    let lookups: Vec<Vec<u8>> = values
+                        .iter()
+                        .map(|v| self.index_lookup_key_bytes(column_id, v))
+                        .collect();
+                    let mut set = if lookups.len() == 1 {
+                        b.get_row_id_set(&lookups[0])
+                    } else {
+                        b.union_keys_row_id_set(lookups.iter().map(Vec::as_slice))
+                    };
+                    if !changed.is_empty() {
+                        let mut changed_sorted: Vec<RowId> = changed.into_iter().collect();
+                        changed_sorted.sort_unstable();
+                        for &rid in &changed_sorted {
+                            set.remove(rid.0);
+                        }
+                        if let Some(ctx) = context {
+                            ctx.checkpoint()?;
+                            ctx.consume(changed_sorted.len().max(1))?;
+                        }
+                        let lookup_set: HashSet<Vec<u8>> = lookups.into_iter().collect();
+                        let delta_matches = self.filter_bitmap_candidates_at(
+                            column_id,
+                            &changed_sorted,
+                            snapshot,
+                            context,
+                            |lookup| lookup_set.contains(lookup),
+                        )?;
+                        for rid in delta_matches.into_sorted_vec() {
+                            set.insert(rid);
+                        }
+                        crate::trace::QueryTrace::record(|trace| {
+                            trace.historical_delta_bitmap_used = true;
+                            trace.historical_delta_changed_rows = trace
+                                .historical_delta_changed_rows
+                                .max(changed_sorted.len());
+                        });
+                    } else {
+                        crate::trace::QueryTrace::record(|trace| {
+                            trace.historical_delta_bitmap_used = true;
+                        });
+                    }
+                    return Ok(set);
+                }
+            }
             return self.scan_visible_bitmap_keys(column_id, values, snapshot, context);
         }
         let lookups: Vec<Vec<u8>> = values
@@ -8526,6 +8991,49 @@ impl Table {
         context: Option<&crate::query::AiExecutionContext>,
     ) -> Result<RowIdSet> {
         if self.bitmap_needs_snapshot_scan(snapshot, context)? {
+            if let Some(b) = self.bitmap.get(&column_id) {
+                if let Some(changed) = self.historical_delta_changed_rids(snapshot, context)? {
+                    let lookup_prefix = self.index_lookup_key_bytes(column_id, prefix);
+                    let matching: Vec<Vec<u8>> = b
+                        .keys()
+                        .into_iter()
+                        .filter(|key| key.starts_with(&lookup_prefix))
+                        .collect();
+                    let mut set = b.union_keys_row_id_set(matching.iter().map(Vec::as_slice));
+                    if !changed.is_empty() {
+                        let mut changed_sorted: Vec<RowId> = changed.into_iter().collect();
+                        changed_sorted.sort_unstable();
+                        for &rid in &changed_sorted {
+                            set.remove(rid.0);
+                        }
+                        if let Some(ctx) = context {
+                            ctx.checkpoint()?;
+                            ctx.consume(changed_sorted.len().max(1))?;
+                        }
+                        let delta_matches = self.filter_bitmap_candidates_at(
+                            column_id,
+                            &changed_sorted,
+                            snapshot,
+                            context,
+                            |lookup| lookup.starts_with(&lookup_prefix),
+                        )?;
+                        for rid in delta_matches.into_sorted_vec() {
+                            set.insert(rid);
+                        }
+                        crate::trace::QueryTrace::record(|trace| {
+                            trace.historical_delta_bitmap_used = true;
+                            trace.historical_delta_changed_rows = trace
+                                .historical_delta_changed_rows
+                                .max(changed_sorted.len());
+                        });
+                    } else {
+                        crate::trace::QueryTrace::record(|trace| {
+                            trace.historical_delta_bitmap_used = true;
+                        });
+                    }
+                    return Ok(set);
+                }
+            }
             return self.scan_visible_bytes_prefix(column_id, prefix, snapshot, context);
         }
         let lookup_prefix = self.index_lookup_key_bytes(column_id, prefix);
@@ -9097,6 +9605,7 @@ impl Table {
         };
         self.index_bm25_row(&tombstone);
         self.memtable.upsert(tombstone);
+        self.record_historical_delta(row_id, epoch, commit_ts);
         self.pk_by_row.remove(&row_id);
         if prev_was_live {
             self.live_count = self.live_count.saturating_sub(1);
@@ -9823,7 +10332,110 @@ impl Table {
         self.result_cache
             .lock()
             .shutdown_persistent_cache(std::time::Duration::from_secs(5));
+        let floor = self.version_gc_floor();
+        let _ = self.reap_retired_index_files(floor);
         Ok(())
+    }
+
+    /// Clean read-only / offline-validation close: shut down background caches
+    /// without attempting any disk writes or WAL flushes.
+    pub(crate) fn close_read_only(&mut self) {
+        self.result_cache
+            .lock()
+            .shutdown_persistent_cache(std::time::Duration::from_secs(5));
+    }
+
+    /// Transatlantic Finding #3: internal shutdown flush for a writable
+    /// `StorageMode::ClusterReplica` core owned by the cluster node runtime.
+    /// Flushes already-committed, WAL-durable replicated memtable/mutable-run
+    /// rows to an immutable `.sr` run and advances the manifest `flushed_epoch`
+    /// WITHOUT allocating a new commit epoch or relaxing user-write
+    /// `ReadOnlyReplica` guards.
+    pub(crate) fn close_cluster_replica(&mut self) -> Result<()> {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
+        if self.is_detached_mounted() {
+            self.close_read_only();
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                self.table_id
+            )));
+        }
+        if self.durable_commit_failed {
+            self.close_read_only();
+            return Err(MongrelError::Other(
+                "table poisoned by post-commit failure; reopen required".into(),
+            ));
+        }
+        if let WalSink::Shared(s) = &self.wal {
+            if s.poisoned.load(std::sync::atomic::Ordering::Relaxed) {
+                self.close_read_only();
+                return Err(MongrelError::Other(
+                    "database poisoned by post-commit failure; reopen required".into(),
+                ));
+            }
+        }
+        if self.has_pending_mutations() {
+            self.close_read_only();
+            return Err(MongrelError::ReadOnlyReplica);
+        }
+        let flush_res: Result<()> = if self.memtable_len() > 0 || self.mutable_run_len() > 0 {
+            (|| {
+                self.ensure_indexes_complete()?;
+                if self.is_detached_mounted() {
+                    return Err(MongrelError::NotFound(format!(
+                        "table {} was dropped or replaced",
+                        self.table_id
+                    )));
+                }
+                let epoch = self.current_epoch();
+                self.drain_committed_memtable_rows(epoch);
+                if !self.mutable_run.is_empty() {
+                    if self.is_detached_mounted() {
+                        return Err(MongrelError::NotFound(format!(
+                            "table {} was dropped or replaced",
+                            self.table_id
+                        )));
+                    }
+                    self.spill_mutable_run(epoch, crate::columnar::Compress::Zstd(3))?;
+                    let publish_res: Result<()> = (|| {
+                        if !self.wal_is_read_only() {
+                            self.mark_flushed(epoch)?;
+                        } else {
+                            self.flushed_epoch = self.flushed_epoch.max(epoch.0);
+                        }
+                        if self.is_detached_mounted() {
+                            return Err(MongrelError::NotFound(format!(
+                                "table {} was dropped or replaced",
+                                self.table_id
+                            )));
+                        }
+                        self.persist_manifest(epoch)?;
+                        Ok(())
+                    })();
+                    if let Err(err) = publish_res {
+                        if matches!(err, MongrelError::NotFound(_)) || self.is_detached_mounted() {
+                            return Err(MongrelError::NotFound(format!(
+                                "table {} was dropped or replaced",
+                                self.table_id
+                            )));
+                        }
+                        self.poison_after_maintenance_publish_failure();
+                        return Err(err);
+                    }
+                    self.build_learned_ranges()?;
+                    self.checkpoint_indexes(epoch);
+                    let _ = self.publish_run_lookup_directory();
+                    let _ = self.publish_read_generation();
+                }
+                Ok(())
+            })()
+        } else {
+            Ok(())
+        };
+        let floor = self.version_gc_floor();
+        let _ = self.reap_retired_index_files(floor);
+        self.close_read_only();
+        flush_res
     }
 
     /// Mark `epoch` as flushed: append a `Flush` marker to the WAL, advance
@@ -10233,6 +10845,8 @@ impl Table {
         self.clear_result_cache();
         self.note_table_epoch(epoch);
         self.data_generation = self.data_generation.wrapping_add(1);
+        self.bump_index_structure_epoch();
+        self.reset_historical_deltas_now();
         let _ = self.publish_run_lookup_directory();
         if eager_index_build {
             let _ = self.publish_read_generation();
@@ -10351,6 +10965,8 @@ impl Table {
         self.clear_result_cache();
         self.note_table_epoch(epoch);
         self.data_generation = self.data_generation.wrapping_add(1);
+        self.bump_index_structure_epoch();
+        self.reset_historical_deltas_now();
         let _ = self.publish_run_lookup_directory();
         if eager_index_build {
             let _ = self.publish_read_generation();
@@ -10683,6 +11299,7 @@ impl Table {
         self.indexes_complete = false;
         self.global_idx_epoch = 0;
         self.checkpoint_format_needs_upgrade = false;
+        self.bump_index_structure_epoch();
         self.refresh_active_run_fingerprint();
         if let Some(root) = self.idx_root.as_deref() {
             let _ = root.remove_file(global_idx::IDX_FILENAME);
@@ -12387,6 +13004,7 @@ impl Table {
         snapshot: Snapshot,
         hard_filter: Option<&RowIdSet>,
         allowed: Option<&std::collections::HashSet<RowId>>,
+        excluded: Option<&std::collections::HashSet<RowId>>,
         candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
         read_ctx: &mut SearchReadContext<'_>,
@@ -12458,6 +13076,7 @@ impl Table {
             }) = index.exact_scan_filtered_with_context(query, pass_k, context, |row_id| {
                 hard_filter.is_none_or(|filter| filter.contains(row_id.0))
                     && allowed.is_none_or(|allowed| allowed.contains(&row_id))
+                    && excluded.is_none_or(|excl| !excl.contains(&row_id))
                     && !streaming_seen.contains(&row_id)
                     && !eligibility.contains_key(&row_id)
             })?
@@ -12748,6 +13367,7 @@ impl Table {
         snapshot: Snapshot,
         hard_filter: Option<&RowIdSet>,
         allowed: Option<&std::collections::HashSet<RowId>>,
+        excluded: Option<&std::collections::HashSet<RowId>>,
         candidate_authorization: Option<&crate::security::CandidateAuthorization<'_>>,
         context: Option<&crate::query::AiExecutionContext>,
         read_ctx: &mut SearchReadContext<'_>,
@@ -12802,6 +13422,7 @@ impl Table {
             let mut emitted: std::collections::HashSet<RowId> = std::collections::HashSet::new();
             let prefiltered = raw.into_iter().filter(|&(row_id, _)| {
                 seen.insert(row_id)
+                    && excluded.is_none_or(|excl| !excl.contains(&row_id))
                     && hard_filter.is_none_or(|filter| filter.contains(row_id.0))
                     && allowed.is_none_or(|allowed| allowed.contains(&row_id))
             });
@@ -12870,6 +13491,7 @@ impl Table {
                     snapshot,
                     hard_filter,
                     allowed,
+                    excluded,
                     candidate_authorization,
                     context,
                     read_ctx,
@@ -12965,12 +13587,190 @@ impl Table {
                         trace.ann_historical_fallback_used = true;
                     });
                 }
+                let historical_delta_ann: Option<HashSet<RowId>> = if is_historical
+                    && self.dense_hnsw_column_is_exact_full(*column_id, query.len())
+                {
+                    self.historical_delta_changed_rids(snapshot, context)?
+                } else {
+                    None
+                };
                 let filter_bound = match (hard_filter, allowed) {
                     (Some(filter), Some(allowed)) => Some(filter.len().min(allowed.len())),
                     (Some(filter), None) => Some(filter.len()),
                     (None, Some(allowed)) => Some(allowed.len()),
                     (None, None) => None,
                 };
+                let broad_historical_delta = historical_delta_ann.as_ref().is_some_and(|_| {
+                    index.len() > ANN_FILTERED_EXACT_WIDE_CANDIDATES
+                        && filter_bound.is_none_or(|b| b > ANN_FILTERED_EXACT_WIDE_CANDIDATES)
+                });
+                if broad_historical_delta {
+                    let changed = historical_delta_ann.as_ref().expect("checked Some above");
+                    let cap = ann_candidate_cap(index.len(), context);
+                    crate::trace::QueryTrace::record(|trace| {
+                        trace.candidate_cap = cap;
+                        trace.historical_delta_ann_used = true;
+                        trace.historical_delta_changed_rows =
+                            trace.historical_delta_changed_rows.max(changed.len());
+                    });
+                    let exact_bound = match (hard_filter, allowed) {
+                        (Some(filter), Some(allowed)) => Some(if allowed.len() <= filter.len() {
+                            allowed
+                                .iter()
+                                .filter(|row_id| filter.contains(row_id.0))
+                                .count()
+                        } else {
+                            filter.count_in(allowed)
+                        }),
+                        (Some(filter), None) => Some(filter.len()),
+                        (None, Some(allowed)) => Some(allowed.len()),
+                        (None, None) => None,
+                    };
+                    let effective_k = match exact_bound {
+                        Some(bound) => (*k).min(bound),
+                        None => *k,
+                    };
+                    if effective_k == 0 {
+                        break 'ann Vec::new();
+                    }
+                    if cap >= effective_k {
+                        let mut changed_cands: Vec<RowId> = changed
+                            .iter()
+                            .copied()
+                            .filter(|row_id| {
+                                hard_filter.is_none_or(|f| f.contains(row_id.0))
+                                    && allowed.is_none_or(|a| a.contains(row_id))
+                            })
+                            .collect();
+                        changed_cands.sort_unstable();
+                        let mut changed_scored: Vec<(RowId, crate::index::AnnDistance)> =
+                            Vec::new();
+                        let mut changed_scored_count = 0usize;
+                        let mut changed_cap_limited = false;
+                        for chunk in changed_cands.chunks(256) {
+                            if let Some(ctx) = context {
+                                ctx.checkpoint()?;
+                            }
+                            let visible = self.eligible_candidate_ids_with_ctx(
+                                chunk, *column_id, context, read_ctx,
+                            )?;
+                            let mut vis_vec: Vec<RowId> = Vec::with_capacity(visible.len());
+                            for &rid in chunk {
+                                if visible.contains(&rid) {
+                                    vis_vec.push(rid);
+                                } else {
+                                    read_ctx.evict_candidate(rid);
+                                }
+                            }
+                            let eligible = if let Some(auth) = candidate_authorization {
+                                if auth.security.rls_enabled(auth.table)
+                                    && !auth.principal.is_admin
+                                    && !vis_vec.is_empty()
+                                {
+                                    self.policy_allowed_candidate_ids_with_ctx(
+                                        &vis_vec, snapshot, auth, context, read_ctx,
+                                    )?
+                                } else {
+                                    visible
+                                }
+                            } else {
+                                visible
+                            };
+                            let mut chunk_elig: Vec<RowId> = Vec::with_capacity(eligible.len());
+                            for &rid in &vis_vec {
+                                if eligible.contains(&rid) {
+                                    chunk_elig.push(rid);
+                                } else {
+                                    read_ctx.evict_candidate(rid);
+                                }
+                            }
+                            if chunk_elig.is_empty() {
+                                continue;
+                            }
+                            let remaining_cap = cap.saturating_sub(changed_scored_count);
+                            let sub_len =
+                                chunk_elig.len().min(remaining_cap.saturating_add(1).max(1));
+                            let sub = &chunk_elig[..sub_len];
+                            Self::charge_ann_vector_work(index, sub.len(), context)?;
+                            let gathered_raw = read_ctx
+                                .gather_column_for_rids_with_context(sub, *column_id, context)?;
+                            crate::trace::QueryTrace::record(|trace| {
+                                trace.ann_visible_vectors_gathered = trace
+                                    .ann_visible_vectors_gathered
+                                    .saturating_add(gathered_raw.len());
+                            });
+                            let mut eligible_vecs: Vec<(RowId, Value)> =
+                                Vec::with_capacity(gathered_raw.len());
+                            for (rid, val) in gathered_raw {
+                                if val.as_embedding().is_some() {
+                                    eligible_vecs.push((rid, val));
+                                }
+                            }
+                            if changed_scored_count.saturating_add(eligible_vecs.len()) > cap {
+                                changed_cap_limited = true;
+                                eligible_vecs.truncate(remaining_cap);
+                            }
+                            changed_scored_count =
+                                changed_scored_count.saturating_add(eligible_vecs.len());
+                            if !eligible_vecs.is_empty() {
+                                let n = eligible_vecs.len();
+                                changed_scored.extend(self.score_visible_ann_gathered(
+                                    index,
+                                    query,
+                                    eligible_vecs,
+                                    n,
+                                    context,
+                                )?);
+                            }
+                            if changed_cap_limited {
+                                break;
+                            }
+                        }
+                        let remaining_cap = cap.saturating_sub(changed_scored_count);
+                        let mut merged: Vec<(RowId, crate::index::AnnDistance)> = changed_scored;
+                        if remaining_cap > 0 {
+                            let unchanged_hits = self.widen_filtered_ann(
+                                index,
+                                query,
+                                effective_k,
+                                remaining_cap,
+                                exact_bound,
+                                snapshot,
+                                hard_filter,
+                                allowed,
+                                Some(changed),
+                                candidate_authorization,
+                                context,
+                                read_ctx,
+                            )?;
+                            for (rid, score) in unchanged_hits {
+                                let dist = match score {
+                                    RetrieverScore::AnnCosineDistance(d) => {
+                                        crate::index::AnnDistance::Cosine(d)
+                                    }
+                                    RetrieverScore::AnnHammingDistance(d) => {
+                                        crate::index::AnnDistance::Hamming(d)
+                                    }
+                                    _ => continue,
+                                };
+                                merged.push((rid, dist));
+                            }
+                        } else if changed_cap_limited {
+                            crate::trace::QueryTrace::record(|trace| {
+                                trace.candidate_cap_hit = true;
+                                trace.ann_candidate_cap_hit = true;
+                            });
+                        }
+                        merged.sort_unstable_by(|left, right| {
+                            left.1.cmp_rank(&right.1).then_with(|| left.0.cmp(&right.0))
+                        });
+                        merged.truncate(effective_k);
+                        break 'ann merged
+                            .into_iter()
+                            .map(|(rid, d)| (rid, Self::ann_distance_to_retriever_score(d)))
+                            .collect();
+                    }
+                }
                 let use_exact_subset = if needs_visible {
                     // P1-02: whenever visible-version rescoring is required
                     // (historical snapshot, clustered PK table, reused
@@ -13196,7 +13996,87 @@ impl Table {
                         if chunk_eligible.is_empty() {
                             return Ok(false);
                         }
-                        let chunk_scored = if use_visible_gather {
+                        let chunk_scored = if let Some(changed_set) =
+                            historical_delta_ann.as_ref().filter(|_| use_visible_gather)
+                        {
+                            crate::trace::QueryTrace::record(|trace| {
+                                trace.historical_delta_ann_used = true;
+                                trace.historical_delta_changed_rows =
+                                    trace.historical_delta_changed_rows.max(changed_set.len());
+                            });
+                            let mut unchanged_rids = Vec::with_capacity(chunk_eligible.len());
+                            let mut changed_rids = Vec::new();
+                            for &rid in &chunk_eligible {
+                                if changed_set.contains(&rid) {
+                                    changed_rids.push(rid);
+                                } else if index.contains_row(rid) {
+                                    unchanged_rids.push(rid);
+                                } else {
+                                    read_ctx.evict_candidate(rid);
+                                }
+                            }
+                            let mut sub_scored = Vec::new();
+                            if !unchanged_rids.is_empty() && !cap_limited {
+                                let remaining_cap = cap.saturating_sub(scored_seen);
+                                if scored_seen.saturating_add(unchanged_rids.len()) > cap {
+                                    cap_limited = true;
+                                    for &dropped in &unchanged_rids[remaining_cap..] {
+                                        read_ctx.evict_candidate(dropped);
+                                    }
+                                    unchanged_rids.truncate(remaining_cap);
+                                }
+                                scored_seen = scored_seen.saturating_add(unchanged_rids.len());
+                                if !unchanged_rids.is_empty() {
+                                    sub_scored.extend(index.score_subset_with_context(
+                                        query,
+                                        &unchanged_rids,
+                                        unchanged_rids.len(),
+                                        context,
+                                    )?);
+                                }
+                            }
+                            let mut pos = 0usize;
+                            while pos < changed_rids.len() && !cap_limited {
+                                let remaining_cap = cap.saturating_sub(scored_seen);
+                                let sub_len = (changed_rids.len() - pos)
+                                    .min(remaining_cap.saturating_add(1).max(1));
+                                let sub = &changed_rids[pos..pos + sub_len];
+                                pos += sub_len;
+                                Self::charge_ann_vector_work(index, sub.len(), context)?;
+                                let gathered_raw = read_ctx.gather_column_for_rids_with_context(
+                                    sub, *column_id, context,
+                                )?;
+                                crate::trace::QueryTrace::record(|trace| {
+                                    trace.ann_visible_vectors_gathered = trace
+                                        .ann_visible_vectors_gathered
+                                        .saturating_add(gathered_raw.len());
+                                });
+                                let mut eligible_vecs: Vec<(RowId, Value)> =
+                                    Vec::with_capacity(gathered_raw.len());
+                                for (row_id, value) in gathered_raw {
+                                    if value.as_embedding().is_none() {
+                                        continue;
+                                    }
+                                    eligible_vecs.push((row_id, value));
+                                }
+                                if scored_seen.saturating_add(eligible_vecs.len()) > cap {
+                                    cap_limited = true;
+                                    eligible_vecs.truncate(remaining_cap);
+                                }
+                                scored_seen = scored_seen.saturating_add(eligible_vecs.len());
+                                let non_null_len = eligible_vecs.len();
+                                if non_null_len > 0 {
+                                    sub_scored.extend(self.score_visible_ann_gathered(
+                                        index,
+                                        query,
+                                        eligible_vecs,
+                                        non_null_len,
+                                        context,
+                                    )?);
+                                }
+                            }
+                            sub_scored
+                        } else if use_visible_gather {
                             let mut pos = 0usize;
                             let mut sub_scored = Vec::new();
                             while pos < chunk_eligible.len() && !cap_limited {
@@ -13429,6 +14309,7 @@ impl Table {
                         snapshot,
                         hard_filter,
                         allowed,
+                        None,
                         candidate_authorization,
                         context,
                         read_ctx,
@@ -13450,9 +14331,276 @@ impl Table {
                         trace.sparse_historical_fallback_used = true;
                     });
                 }
+                let historical_delta_sparse: Option<HashSet<RowId>> =
+                    if is_historical && read_ctx.completion.is_none() {
+                        self.historical_delta_changed_rids(snapshot, context)?
+                    } else {
+                        None
+                    };
                 self.sparse
                     .get(column_id)
                     .map(|index| -> Result<Vec<_>> {
+                        if let Some(changed_set) = historical_delta_sparse.as_ref() {
+                            crate::trace::QueryTrace::record(|trace| {
+                                trace.historical_delta_sparse_used = true;
+                                trace.historical_delta_changed_rows =
+                                    trace.historical_delta_changed_rows.max(changed_set.len());
+                            });
+                            let mut changed_cands: Vec<RowId> = changed_set
+                                .iter()
+                                .copied()
+                                .filter(|row_id| {
+                                    hard_filter.is_none_or(|f| f.contains(row_id.0))
+                                        && allowed.is_none_or(|a| a.contains(row_id))
+                                })
+                                .collect();
+                            changed_cands.sort_unstable();
+                            let mut merged_scores: Vec<(RowId, f64)> = Vec::new();
+                            if !changed_cands.is_empty() {
+                                let mut query_weights: HashMap<u32, f64> = HashMap::new();
+                                for &(token, weight) in query {
+                                    *query_weights.entry(token).or_insert(0.0) += f64::from(weight);
+                                }
+                                let predicate_column =
+                                    self.index_predicate_column(IndexKind::Sparse, *column_id);
+                                for chunk in changed_cands.chunks(256) {
+                                    if let Some(ctx) = context {
+                                        ctx.checkpoint()?;
+                                    }
+                                    let visible = self.eligible_candidate_ids_with_ctx(
+                                        chunk, *column_id, context, read_ctx,
+                                    )?;
+                                    let mut visible_vec: Vec<RowId> =
+                                        Vec::with_capacity(visible.len());
+                                    for &rid in chunk {
+                                        if visible.contains(&rid) {
+                                            visible_vec.push(rid);
+                                        } else {
+                                            read_ctx.evict_candidate(rid);
+                                        }
+                                    }
+                                    let eligible = if let Some(auth) = candidate_authorization {
+                                        if auth.security.rls_enabled(auth.table)
+                                            && !auth.principal.is_admin
+                                            && !visible_vec.is_empty()
+                                        {
+                                            self.policy_allowed_candidate_ids_with_ctx(
+                                                &visible_vec,
+                                                snapshot,
+                                                auth,
+                                                context,
+                                                read_ctx,
+                                            )?
+                                        } else {
+                                            visible
+                                        }
+                                    } else {
+                                        visible
+                                    };
+                                    let mut eligible_vec: Vec<RowId> =
+                                        Vec::with_capacity(eligible.len());
+                                    for &rid in &visible_vec {
+                                        if eligible.contains(&rid) {
+                                            eligible_vec.push(rid);
+                                        } else {
+                                            read_ctx.evict_candidate(rid);
+                                        }
+                                    }
+                                    if eligible_vec.is_empty() {
+                                        continue;
+                                    }
+                                    let gathered = read_ctx.gather_column_for_rids_with_context(
+                                        &eligible_vec,
+                                        *column_id,
+                                        context,
+                                    )?;
+                                    let predicate_values: HashMap<RowId, Value> =
+                                        if let Some(pred_column) = predicate_column {
+                                            read_ctx
+                                                .gather_column_for_rids_with_context(
+                                                    &eligible_vec,
+                                                    pred_column,
+                                                    context,
+                                                )?
+                                                .into_iter()
+                                                .collect()
+                                        } else {
+                                            HashMap::new()
+                                        };
+                                    for (row_id, cell) in gathered {
+                                        if let Some(pred_column) = predicate_column {
+                                            let pred = predicate_values
+                                                .get(&row_id)
+                                                .unwrap_or(&Value::Null);
+                                            if !self.index_predicate_value_allows(
+                                                IndexKind::Sparse,
+                                                *column_id,
+                                                pred_column,
+                                                pred,
+                                            ) {
+                                                continue;
+                                            }
+                                        }
+                                        let Value::Bytes(bytes) = cell else {
+                                            continue;
+                                        };
+                                        if let Some(ctx) = context {
+                                            ctx.consume(crate::query::work_units(
+                                                bytes.len(),
+                                                crate::query::PARSE_WORK_QUANTUM,
+                                            ))?;
+                                        }
+                                        let Ok(terms) =
+                                            bincode::deserialize::<Vec<(u32, f32)>>(&bytes)
+                                        else {
+                                            continue;
+                                        };
+                                        if let Some(ctx) = context {
+                                            ctx.consume(crate::query::work_units(
+                                                terms.len(),
+                                                crate::query::VECTOR_WORK_QUANTUM,
+                                            ))?;
+                                        }
+                                        let mut score = 0.0f64;
+                                        let mut matched = false;
+                                        for (token, weight) in terms {
+                                            if let Some(&qw) = query_weights.get(&token) {
+                                                score += qw * f64::from(weight);
+                                                matched = true;
+                                            }
+                                        }
+                                        if matched {
+                                            merged_scores.push((row_id, score));
+                                        }
+                                    }
+                                }
+                            }
+                            let mut candidates = index.score_candidates(query, context)?;
+                            let total_candidates = candidates.len();
+                            let mut breadth = (*k).max(1);
+                            let mut checked_prefix = 0usize;
+                            let mut unchanged_hits: Vec<(RowId, f64)> =
+                                Vec::with_capacity((*k).min(total_candidates));
+                            let mut unique_seen: std::collections::HashSet<RowId> =
+                                std::collections::HashSet::new();
+                            let mut hard_filter_rejected_seen: std::collections::HashSet<RowId> =
+                                std::collections::HashSet::new();
+                            let mut allowed_rejected_seen: std::collections::HashSet<RowId> =
+                                std::collections::HashSet::new();
+                            let mut raw_candidates_total: usize = 0;
+                            let mut visibility_rejected_total: usize = 0;
+                            let mut authorization_rejected_total: usize = 0;
+                            loop {
+                                if let Some(ctx) = context {
+                                    ctx.checkpoint()?;
+                                }
+                                let raw = candidates.select_prefix(breadth, context)?;
+                                raw_candidates_total =
+                                    raw_candidates_total.saturating_add(raw.len());
+                                for &(row_id, _) in raw {
+                                    unique_seen.insert(row_id);
+                                    if allowed.is_some_and(|a| !a.contains(&row_id)) {
+                                        allowed_rejected_seen.insert(row_id);
+                                    }
+                                    if hard_filter.is_some_and(|f| !f.contains(row_id.0)) {
+                                        hard_filter_rejected_seen.insert(row_id);
+                                    }
+                                }
+                                let newly_exposed = &raw[checked_prefix..];
+                                checked_prefix = raw.len();
+                                let unchecked: Vec<RowId> = newly_exposed
+                                    .iter()
+                                    .map(|(row_id, _)| *row_id)
+                                    .filter(|row_id| {
+                                        !changed_set.contains(row_id)
+                                            && hard_filter.is_none_or(|f| f.contains(row_id.0))
+                                            && allowed.is_none_or(|a| a.contains(row_id))
+                                    })
+                                    .collect();
+                                let visible = self.eligible_candidate_ids_with_ctx(
+                                    &unchecked, *column_id, context, read_ctx,
+                                )?;
+                                visibility_rejected_total = visibility_rejected_total
+                                    .saturating_add(unchecked.len().saturating_sub(visible.len()));
+                                let visible_vec: Vec<RowId> = unchecked
+                                    .iter()
+                                    .copied()
+                                    .filter(|row_id| visible.contains(row_id))
+                                    .collect();
+                                let eligible = if let Some(auth) = candidate_authorization {
+                                    if auth.security.rls_enabled(auth.table)
+                                        && !auth.principal.is_admin
+                                        && !visible_vec.is_empty()
+                                    {
+                                        let allowed_ids = self
+                                            .policy_allowed_candidate_ids_with_ctx(
+                                                &visible_vec,
+                                                snapshot,
+                                                auth,
+                                                context,
+                                                read_ctx,
+                                            )?;
+                                        authorization_rejected_total = authorization_rejected_total
+                                            .saturating_add(
+                                                visible_vec.len().saturating_sub(allowed_ids.len()),
+                                            );
+                                        allowed_ids
+                                    } else {
+                                        visible
+                                    }
+                                } else {
+                                    visible
+                                };
+                                for &(row_id, score) in newly_exposed {
+                                    if eligible.contains(&row_id) {
+                                        unchanged_hits.push((row_id, score));
+                                        if unchanged_hits.len() >= *k {
+                                            break;
+                                        }
+                                    }
+                                }
+                                if unchanged_hits.len() >= *k || checked_prefix >= total_candidates
+                                {
+                                    break;
+                                }
+                                let next = breadth.saturating_mul(2);
+                                if next == breadth {
+                                    break;
+                                }
+                                breadth = next;
+                            }
+                            merged_scores.extend(unchanged_hits);
+                            merged_scores
+                                .sort_unstable_by(crate::index::sparse::cmp_sparse_candidate);
+                            merged_scores.truncate(*k);
+                            let unique_count = unique_seen.len();
+                            let duplicate_count = raw_candidates_total.saturating_sub(unique_count);
+                            crate::trace::QueryTrace::record(|trace| {
+                                trace.raw_candidates =
+                                    trace.raw_candidates.saturating_add(raw_candidates_total);
+                                trace.unique_candidates =
+                                    trace.unique_candidates.saturating_add(unique_count);
+                                trace.duplicate_candidates =
+                                    trace.duplicate_candidates.saturating_add(duplicate_count);
+                                trace.hard_filter_rejected = trace
+                                    .hard_filter_rejected
+                                    .saturating_add(hard_filter_rejected_seen.len());
+                                trace.visibility_rejected = trace
+                                    .visibility_rejected
+                                    .saturating_add(visibility_rejected_total);
+                                trace.authorization_rejected =
+                                    trace.authorization_rejected.saturating_add(
+                                        authorization_rejected_total
+                                            .saturating_add(allowed_rejected_seen.len()),
+                                    );
+                            });
+                            return Ok(merged_scores
+                                .into_iter()
+                                .map(|(row_id, score)| {
+                                    (row_id, RetrieverScore::SparseDotProduct(score))
+                                })
+                                .collect());
+                        }
                         if needs_visible {
                             let all_rids = index.candidate_row_ids_with_context(query, context)?;
                             let total_candidates = all_rids.len();
@@ -14876,7 +16024,7 @@ impl Table {
             let mut ann_reused: usize = 0;
             let mut storage_gathered: usize = 0;
 
-            let fallback_row_ids = if let Some(ann_index) = dense_ann {
+            let fallback_row_ids = if let Some((ann_index, changed_rids)) = dense_ann {
                 let score_started = std::time::Instant::now();
                 let mut fallback = Vec::new();
                 for (idx, &row_id) in row_ids.iter().enumerate() {
@@ -14884,6 +16032,13 @@ impl Table {
                         if let Some(ctx) = context {
                             ctx.checkpoint()?;
                         }
+                    }
+                    if changed_rids
+                        .as_ref()
+                        .is_some_and(|changed| changed.contains(&row_id))
+                    {
+                        fallback.push(row_id);
+                        continue;
                     }
                     if !read_ctx.resolved.contains_key(&row_id) {
                         let _ = read_ctx.resolve_live(row_id)?;
@@ -17960,6 +19115,7 @@ pub(crate) struct ScoredGenerationStamp {
     pub has_pending_mutations: bool,
     pub ttl: Option<crate::manifest::TtlPolicy>,
     pub reused_nonclustered_row_ids: bool,
+    pub index_structure_epoch: u64,
 }
 
 impl Table {
@@ -17989,7 +19145,443 @@ impl Table {
             has_pending_mutations: self.has_pending_mutations(),
             ttl: self.ttl,
             reused_nonclustered_row_ids: self.reused_nonclustered_row_ids,
+            index_structure_epoch: self.index_structure_epoch,
         }
+    }
+
+    pub(crate) fn bump_index_structure_epoch(&mut self) {
+        self.index_structure_epoch = self.index_structure_epoch.wrapping_add(1);
+    }
+
+    /// Move any `active_gen_idx_files` no longer referenced by live `self.fm`
+    /// or `self.sparse` layers into `retired_idx_files` stamped at the current
+    /// epoch so pin-tied reclamation can unlink them once all active
+    /// `TableReadGeneration`s & snapshot pins release.
+    pub(crate) fn retire_unreferenced_gen_idx_files(&mut self) {
+        if self.active_gen_idx_files.is_empty() {
+            return;
+        }
+        let retire_epoch = self.current_epoch().0;
+        let active = std::mem::take(&mut self.active_gen_idx_files);
+        for entry in active {
+            let still_live = self
+                .fm
+                .values()
+                .any(|fm| fm.references_section_file(&entry.section_file))
+                || self
+                    .sparse
+                    .values()
+                    .any(|sp| sp.references_section_file(&entry.section_file));
+            if still_live {
+                self.active_gen_idx_files.push(entry);
+            } else {
+                self.retired_idx_files.push(RetiredIdxGenFile {
+                    filename: entry.filename,
+                    retire_epoch,
+                    section_file: entry.section_file,
+                });
+            }
+        }
+    }
+
+    fn is_retired_idx_file_reapable(&self, retired: &RetiredIdxGenFile, min_active: Epoch) -> bool {
+        if retired.section_file.strong_count() > 0 {
+            return false;
+        }
+        let effective_floor = self
+            .min_active_snapshot()
+            .map_or(min_active, |local| local.min(min_active));
+        retired.retire_epoch < effective_floor.0
+            || (self.min_active_snapshot().is_none() && min_active.0 >= retired.retire_epoch)
+    }
+
+    pub(crate) fn has_reapable_retired_index_files(&self, min_active: Epoch) -> bool {
+        self.retired_idx_files
+            .iter()
+            .any(|r| self.is_retired_idx_file_reapable(r, min_active))
+    }
+
+    /// Unlink retired `_idx/gen-*.idx` generation files whose `SectionFile`
+    /// strong count has reached 0 AND whose `retire_epoch` is behind every
+    /// active snapshot/generation pin (Wave 3 P2.2).
+    pub(crate) fn reap_retired_index_files(&mut self, min_active: Epoch) -> usize {
+        if self.retired_idx_files.is_empty() {
+            return 0;
+        }
+        let mut reaped = 0usize;
+        let mut kept = Vec::new();
+        let retired = std::mem::take(&mut self.retired_idx_files);
+        for entry in retired {
+            if self.is_retired_idx_file_reapable(&entry, min_active) {
+                let removed = if let Some(root) = self.idx_root.as_deref() {
+                    root.remove_file(&entry.filename).is_ok()
+                } else {
+                    std::fs::remove_file(self.dir.join(global_idx::IDX_DIR).join(&entry.filename))
+                        .is_ok()
+                };
+                if removed {
+                    reaped += 1;
+                } else if !self
+                    .dir
+                    .join(global_idx::IDX_DIR)
+                    .join(&entry.filename)
+                    .exists()
+                {
+                    // Already gone on disk.
+                } else {
+                    kept.push(entry);
+                }
+            } else {
+                kept.push(entry);
+            }
+        }
+        self.retired_idx_files = kept;
+        reaped
+    }
+
+    /// Wave 3 P2.2 Phase A: capture immutable frozen-layer `Arc`s under a
+    /// short shared read lock (zero heavy work under lock).
+    pub(crate) fn capture_index_compaction_source(
+        &self,
+        gen_id: u64,
+    ) -> CapturedIndexCompactionSource {
+        let mut ann = HashMap::new();
+        for (&cid, idx) in &self.ann {
+            if let Some(layers) = idx.snapshot_frozen_layers() {
+                ann.insert(cid, layers);
+            }
+        }
+        let mut fm = HashMap::new();
+        for (&cid, idx) in &self.fm {
+            if let Some(layers) = idx.snapshot_frozen_layers() {
+                fm.insert(cid, layers);
+            }
+        }
+        let mut sparse = HashMap::new();
+        for (&cid, idx) in &self.sparse {
+            if let Some(layers) = idx.snapshot_frozen_layers() {
+                sparse.insert(cid, layers);
+            }
+        }
+        let mut bitmap = HashMap::new();
+        for (&cid, idx) in &self.bitmap {
+            if let Some(layers) = idx.snapshot_frozen_layers() {
+                bitmap.insert(cid, layers);
+            }
+        }
+        let hot = self.hot.snapshot_frozen_layers();
+        let mut minhash = HashMap::new();
+        for (&cid, idx) in &self.minhash {
+            if let Some(layers) = idx.snapshot_frozen_layers() {
+                minhash.insert(cid, layers);
+            }
+        }
+        let mut bm25 = HashMap::new();
+        for (&cid, idx) in &self.bm25 {
+            if let Some(layers) = idx.snapshot_frozen_layers() {
+                bm25.insert(cid, layers);
+            }
+        }
+        CapturedIndexCompactionSource {
+            table_id: self.table_id,
+            schema_id: self.schema.schema_id,
+            index_structure_epoch: self.index_structure_epoch,
+            epoch_built: self.current_epoch().0,
+            gen_id,
+            read_only: self.read_only,
+            dir: self.dir.clone(),
+            root_guard: self._root_guard.clone(),
+            idx_root: self.idx_root.clone(),
+            idx_dek: self.idx_dek(),
+            ann,
+            fm,
+            sparse,
+            bitmap,
+            hot,
+            minhash,
+            bm25,
+        }
+    }
+
+    /// Wave 3 P2.2 Phase B: merge base + frozen deltas across all captured
+    /// index families COMPLETELY OUTSIDE `handle.lock()`. Persisted FM/Sparse
+    /// bases stay disk-backed by writing a fresh authenticated `_idx/gen-<id>.idx`
+    /// file (never de-persisting 127 MiB FM into RAM!).
+    pub(crate) fn build_index_compaction_outside_lock(
+        source: CapturedIndexCompactionSource,
+        control: Option<&crate::ExecutionControl>,
+    ) -> Result<BuiltIndexCompaction> {
+        if let Some(ctrl) = control {
+            ctrl.checkpoint()?;
+        }
+        let mut ann = HashMap::with_capacity(source.ann.len());
+        for (&cid, layers) in &source.ann {
+            ann.insert(
+                cid,
+                AnnIndex::compact_frozen_snapshot_outside_lock(layers, control)?,
+            );
+        }
+
+        let mut bitmap = HashMap::with_capacity(source.bitmap.len());
+        for (&cid, (low, high)) in &source.bitmap {
+            let merged_low = match low.as_deref() {
+                Some(layers) => BitmapIndex::compact_frozen_low_outside_lock(layers, control)?,
+                None => None,
+            };
+            let merged_high = match high.as_deref() {
+                Some(layers) => BitmapIndex::compact_frozen_high_outside_lock(layers, control)?,
+                None => None,
+            };
+            bitmap.insert(cid, (merged_low, merged_high));
+        }
+
+        let hot = match source.hot.as_deref() {
+            Some(layers) => Some(HotIndex::compact_frozen_outside_lock(layers, control)?),
+            None => None,
+        };
+
+        let mut minhash = HashMap::with_capacity(source.minhash.len());
+        for (&cid, (layers, perms, bands)) in &source.minhash {
+            minhash.insert(
+                cid,
+                MinHashIndex::compact_frozen_outside_lock(layers, *perms, *bands, control)?,
+            );
+        }
+
+        let mut bm25 = HashMap::with_capacity(source.bm25.len());
+        for (&cid, layers) in &source.bm25 {
+            bm25.insert(
+                cid,
+                Bm25Index::compact_frozen_outside_lock(layers, control)?,
+            );
+        }
+
+        let mut persist_fm_snaps: HashMap<u16, Option<crate::index::fm_index::FmSegmentSnapshot>> =
+            HashMap::new();
+        let mut fm_owned: HashMap<u16, Option<crate::index::fm_index::FrozenFmSegment>> =
+            HashMap::new();
+        for (&cid, layers) in &source.fm {
+            let merged_seg =
+                FmIndex::compact_frozen_snapshot_to_segment_outside_lock(layers, control)?;
+            if !source.read_only && FmIndex::has_persisted_layers(layers) {
+                let snap = match merged_seg.as_ref() {
+                    Some(seg) => seg.try_to_snapshot()?,
+                    None => None,
+                };
+                persist_fm_snaps.insert(cid, snap);
+            } else {
+                fm_owned.insert(
+                    cid,
+                    merged_seg
+                        .map(|seg| crate::index::fm_index::FrozenFmSegment::Owned(Arc::new(seg))),
+                );
+            }
+        }
+
+        let mut persist_sparse_entries: HashMap<u16, crate::index::sparse::SparseTokenEntries> =
+            HashMap::new();
+        let mut sparse_owned: HashMap<u16, Option<crate::index::sparse::SparseLayer>> =
+            HashMap::new();
+        for (&cid, layers) in &source.sparse {
+            let entries = SparseIndex::compact_frozen_snapshot_outside_lock(layers, control)?;
+            if !source.read_only && SparseIndex::has_persisted_layers(layers) {
+                persist_sparse_entries.insert(cid, entries);
+            } else {
+                sparse_owned.insert(cid, SparseIndex::owned_layer_from_entries(entries));
+            }
+        }
+
+        let mut fm = fm_owned;
+        let mut sparse = sparse_owned;
+        let mut persisted_file = None;
+        let has_nonempty_persisted = persist_fm_snaps.values().any(Option::is_some)
+            || persist_sparse_entries.values().any(|e| !e.is_empty());
+        if has_nonempty_persisted {
+            let idx_root = match source.idx_root.as_ref() {
+                Some(root) => Arc::clone(root),
+                None => match source.root_guard.as_ref() {
+                    Some(table_root) => {
+                        Arc::new(table_root.create_directory_all_pinned(global_idx::IDX_DIR)?)
+                    }
+                    None => {
+                        let table_root = crate::durable_file::DurableRoot::open(&source.dir)?;
+                        Arc::new(table_root.create_directory_all_pinned(global_idx::IDX_DIR)?)
+                    }
+                },
+            };
+            let gen = crate::global_idx::v8::write_persisted_fm_sparse_generation(
+                &idx_root,
+                source.gen_id,
+                source.table_id,
+                source.schema_id,
+                source.epoch_built,
+                &persist_fm_snaps,
+                &persist_sparse_entries,
+                source.idx_dek.as_deref(),
+                control,
+            )?;
+            for (&cid, snap) in &persist_fm_snaps {
+                if snap.is_none() {
+                    fm.insert(cid, None);
+                }
+            }
+            for (cid, seg) in gen.fm {
+                fm.insert(cid, Some(seg));
+            }
+            for (&cid, entries) in &persist_sparse_entries {
+                if entries.is_empty() {
+                    sparse.insert(cid, None);
+                }
+            }
+            for (cid, layer) in gen.sparse {
+                sparse.insert(cid, Some(layer));
+            }
+            persisted_file = Some((gen.filename, gen.section_file, Some(idx_root)));
+        } else {
+            for &cid in persist_fm_snaps.keys() {
+                fm.insert(cid, None);
+            }
+            for &cid in persist_sparse_entries.keys() {
+                sparse.insert(cid, None);
+            }
+        }
+
+        Ok(BuiltIndexCompaction {
+            source,
+            ann,
+            fm,
+            sparse,
+            bitmap,
+            hot,
+            minhash,
+            bm25,
+            persisted_file,
+        })
+    }
+
+    /// Wave 3 P2.2 Phase C: atomically splice compacted prefixes under a
+    /// microsecond exclusive `handle.lock()` iff `index_structure_epoch`,
+    /// `schema_id`, and exact per-index frozen-layer `Arc` prefixes still match.
+    pub(crate) fn apply_index_compaction_result(
+        &mut self,
+        built: BuiltIndexCompaction,
+    ) -> crate::database::IndexCompactionOutcome {
+        let mut outcome = crate::database::IndexCompactionOutcome::default();
+        if self.index_structure_epoch != built.source.index_structure_epoch
+            || self.schema.schema_id != built.source.schema_id
+        {
+            built.cleanup_unused_persisted_file();
+            outcome.aborted_stale_generation = true;
+            return outcome;
+        }
+        for (cid, replacement) in built.ann {
+            if let (Some(captured), Some(idx)) =
+                (built.source.ann.get(&cid), self.ann.get_mut(&cid))
+            {
+                if idx.try_splice_compacted_prefix(captured, replacement) {
+                    outcome.ann_compacted += 1;
+                }
+            }
+        }
+        for (cid, (rep_low, rep_high)) in built.bitmap {
+            if let (Some((cap_low, cap_high)), Some(idx)) =
+                (built.source.bitmap.get(&cid), self.bitmap.get_mut(&cid))
+            {
+                if idx.try_splice_compacted_prefix(
+                    cap_low.as_deref().map(Vec::as_slice),
+                    rep_low,
+                    cap_high.as_deref().map(Vec::as_slice),
+                    rep_high,
+                ) {
+                    outcome.bitmap_compacted += 1;
+                }
+            }
+        }
+        if let (Some(captured), Some(replacement)) = (built.source.hot.as_deref(), built.hot) {
+            if self.hot.try_splice_compacted_prefix(captured, replacement) {
+                outcome.hot_compacted = true;
+            }
+        }
+        for (cid, replacement) in built.minhash {
+            if let (Some((captured, _, _)), Some(idx)) =
+                (built.source.minhash.get(&cid), self.minhash.get_mut(&cid))
+            {
+                if idx.try_splice_compacted_prefix(captured, replacement) {
+                    outcome.minhash_compacted += 1;
+                }
+            }
+        }
+        for (cid, replacement) in built.bm25 {
+            if let (Some(captured), Some(idx)) =
+                (built.source.bm25.get(&cid), self.bm25.get_mut(&cid))
+            {
+                if idx.try_splice_compacted_prefix(captured, replacement) {
+                    outcome.bm25_compacted += 1;
+                }
+            }
+        }
+        let mut persisted_used = false;
+        for (cid, replacement) in built.fm {
+            if let (Some(captured), Some(idx)) = (built.source.fm.get(&cid), self.fm.get_mut(&cid))
+            {
+                let is_persisted = replacement
+                    .as_ref()
+                    .is_some_and(crate::index::fm_index::FrozenFmSegment::is_persisted);
+                if idx.try_splice_compacted_prefix(captured, replacement) {
+                    outcome.fm_compacted += 1;
+                    persisted_used |= is_persisted;
+                }
+            }
+        }
+        for (cid, replacement) in built.sparse {
+            if let (Some(captured), Some(idx)) =
+                (built.source.sparse.get(&cid), self.sparse.get_mut(&cid))
+            {
+                let is_persisted = replacement
+                    .as_ref()
+                    .is_some_and(crate::index::sparse::SparseLayer::is_persisted);
+                if idx.try_splice_compacted_prefix(captured, replacement) {
+                    outcome.sparse_compacted += 1;
+                    persisted_used |= is_persisted;
+                }
+            }
+        }
+
+        if let Some((filename, weak, idx_root)) = built.persisted_file {
+            if persisted_used {
+                if self.idx_root.is_none() {
+                    self.idx_root = idx_root;
+                }
+                self.active_gen_idx_files.push(ActiveIdxGenFile {
+                    filename: filename.clone(),
+                    section_file: weak,
+                });
+                outcome.persisted_generation_file = Some(filename);
+            } else if let Some(root) = idx_root.as_deref() {
+                let _ = root.remove_file(&filename);
+            } else {
+                let _ = std::fs::remove_file(self.dir.join(global_idx::IDX_DIR).join(&filename));
+            }
+        }
+
+        let any_compacted = outcome.ann_compacted > 0
+            || outcome.fm_compacted > 0
+            || outcome.sparse_compacted > 0
+            || outcome.bitmap_compacted > 0
+            || outcome.hot_compacted
+            || outcome.minhash_compacted > 0
+            || outcome.bm25_compacted > 0;
+        outcome.compacted = any_compacted;
+        if any_compacted {
+            self.bump_index_structure_epoch();
+            if !self.has_pending_mutations() {
+                let _ = self.publish_read_generation();
+            }
+            self.retire_unreferenced_gen_idx_files();
+            let floor = self.version_gc_floor();
+            outcome.retired_files_reaped = self.reap_retired_index_files(floor);
+        }
+        outcome
     }
 
     /// Publish active deltas and clone an immutable, read-only template `Table`
@@ -18237,6 +19829,7 @@ impl Table {
         self.ttl = policy;
         self.agg_cache = Arc::new(HashMap::new());
         self.clear_result_cache();
+        self.invalidate_historical_deltas_across_metadata_change();
         let _ = std::fs::remove_dir_all(self.dir.join("_shadow"));
         if let Err(err) = self.persist_manifest(epoch) {
             if self.is_detached_mounted() {
@@ -18544,6 +20137,8 @@ impl Table {
         self.clear_result_cache();
         self.note_table_epoch(epoch);
         self.data_generation = self.data_generation.wrapping_add(1);
+        self.bump_index_structure_epoch();
+        self.reset_historical_deltas_now();
         Ok(epoch)
     }
 
@@ -20961,6 +22556,8 @@ impl Table {
             let learned = Arc::make_mut(&mut self.learned_range);
             learned.retain(|column_id, _| keep_learned.contains(column_id));
         }
+        self.bump_index_structure_epoch();
+        self.invalidate_historical_deltas_across_metadata_change();
     }
 
     pub(crate) fn checkpoint_altered_schema(&mut self) -> Result<()> {
