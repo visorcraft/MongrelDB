@@ -97,6 +97,10 @@ impl AiExecutionContext {
         self.control.checkpoint()
     }
 
+    pub(crate) fn control(&self) -> &crate::ExecutionControl {
+        &self.control
+    }
+
     pub fn consume(&self, work: usize) -> crate::Result<()> {
         self.checkpoint()?;
         let result = self.remaining_work.try_update(

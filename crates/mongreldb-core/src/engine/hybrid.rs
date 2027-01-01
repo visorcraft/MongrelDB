@@ -181,15 +181,7 @@ impl Table {
             {
                 let index = &self.ann[column_id];
                 let distances = if self.ann_subset_needs_visible_vectors(read.snapshot)? {
-                    self.score_visible_ann_subset(
-                        index,
-                        query,
-                        *column_id,
-                        &ids,
-                        ids.len(),
-                        context,
-                        read,
-                    )?
+                    self.score_visible_ann_subset(index, query, *column_id, &ids, context, read)?
                 } else {
                     index.score_subset_with_context(query, &ids, ids.len(), context)?
                 };

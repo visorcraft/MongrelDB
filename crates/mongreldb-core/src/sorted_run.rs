@@ -3642,6 +3642,11 @@ impl RunReader {
         let mmap = self.mmap.as_ref().ok_or_else(|| {
             MongrelError::InvalidArgument("parallel page decode requires an mmap-backed run".into())
         })?;
+        crate::trace::QueryTrace::record(|trace| {
+            trace
+                .first_page_miss
+                .get_or_insert((self.header.run_id, column_id, page_seq));
+        });
         let end = stat
             .offset
             .checked_add(stat.compressed_len as u64)

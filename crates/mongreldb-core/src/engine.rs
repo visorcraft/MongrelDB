@@ -254,6 +254,17 @@ impl<'a> SearchReadContext<'a> {
         }
     }
 
+    /// Evict any cached resolution (`Overlay`, `Run`, or `Absent`) for a
+    /// non-winning candidate so `self.resolved` itself stays strictly `O(batch
+    /// + k)` during streaming and broad filtered scans.
+    fn evict_candidate(&mut self, row_id: RowId) {
+        if let Some(prev) = self.resolved.remove(&row_id) {
+            if matches!(prev, ResolvedCandidate::Overlay(_)) {
+                self.overlay_retained = self.overlay_retained.saturating_sub(1);
+            }
+        }
+    }
+
     fn reader(&mut self, run_idx: usize) -> Result<&mut RunReader> {
         if self.readers[run_idx].is_none() {
             let run_id = self.table.run_refs[run_idx].run_id;
@@ -615,6 +626,131 @@ impl<'a> SearchReadContext<'a> {
             out.push(Some(cells));
         }
         Ok(out)
+    }
+}
+
+/// Bounded-memory k-way streaming iterator yielding deduplicated live `RowId`s
+/// visible at `snapshot` across sorted runs, `mutable_run`, and `memtable`.
+///
+/// Holds at most one PAX system page per run, never allocates a table-wide
+/// `HashSet` or `Vec<RowId>`, checkpoints `control` on every page load and
+/// every 256 scanned rows, and lets callers stop early the instant
+/// `candidate_cap` is exhausted.
+struct StreamingVisibleRowIds<'a> {
+    runs: Vec<(RunVisibleVersionCursor, Option<RunVisibleVersion>)>,
+    mutable_iter: crate::mutable_run::MutableRunVisibleVersionCursor<'a>,
+    mutable_head: Option<&'a Row>,
+    memtable_iter: crate::memtable::MemtableVisibleVersionCursor<'a>,
+    memtable_head: Option<Cow<'a, Row>>,
+    exhausted: bool,
+}
+
+impl<'a> StreamingVisibleRowIds<'a> {
+    fn new(
+        table: &'a Table,
+        snapshot: Snapshot,
+        control: &crate::ExecutionControl,
+    ) -> Result<Self> {
+        let mut runs = Vec::with_capacity(table.run_refs.len());
+        for rr in &table.run_refs {
+            control.checkpoint()?;
+            let reader = table.open_reader(rr.run_id)?;
+            let mut cursor = RunVisibleVersionCursor::new(reader, snapshot)?;
+            let head = cursor.next_visible_version(control)?;
+            runs.push((cursor, head));
+        }
+        let mut mutable_iter = table.mutable_run.newest_visible_iter(&snapshot);
+        let mutable_head = mutable_iter.next().map(|(_, _, row)| row);
+        let mut memtable_iter = table.memtable.newest_visible_iter(&snapshot);
+        let memtable_head = memtable_iter
+            .next_controlled(control)?
+            .map(|(_, _, row)| row);
+        Ok(Self {
+            runs,
+            mutable_iter,
+            mutable_head,
+            memtable_iter,
+            memtable_head,
+            exhausted: false,
+        })
+    }
+
+    fn next_batch(
+        &mut self,
+        out: &mut Vec<RowId>,
+        max_len: usize,
+        control: &crate::ExecutionControl,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> Result<bool> {
+        out.clear();
+        let mut skipped_tombstones = 0usize;
+        while out.len() < max_len && !self.exhausted {
+            let mut min_rid: Option<RowId> = None;
+            for (_, head) in &self.runs {
+                if let Some(v) = head {
+                    min_rid = Some(min_rid.map_or(v.row_id, |cur| cur.min(v.row_id)));
+                }
+            }
+            if let Some(r) = self.mutable_head {
+                min_rid = Some(min_rid.map_or(r.row_id, |cur| cur.min(r.row_id)));
+            }
+            if let Some(r) = &self.memtable_head {
+                min_rid = Some(min_rid.map_or(r.row_id, |cur| cur.min(r.row_id)));
+            }
+            let Some(rid) = min_rid else {
+                self.exhausted = true;
+                break;
+            };
+
+            let mut best: Option<(Epoch, Option<HlcTimestamp>, bool)> = None;
+            let consider = |best: &mut Option<(Epoch, Option<HlcTimestamp>, bool)>,
+                            epoch: Epoch,
+                            commit_ts: Option<HlcTimestamp>,
+                            deleted: bool| {
+                if best.is_none_or(|(be, bts, _)| {
+                    crate::epoch::version_supersedes(epoch, commit_ts, be, bts)
+                }) {
+                    *best = Some((epoch, commit_ts, deleted));
+                }
+            };
+            for (cursor, head) in &mut self.runs {
+                if let Some(v) = *head {
+                    if v.row_id == rid {
+                        consider(&mut best, v.committed_epoch, v.commit_ts, v.deleted);
+                        *head = cursor.next_visible_version(control)?;
+                    }
+                }
+            }
+            if let Some(r) = self.mutable_head {
+                if r.row_id == rid {
+                    consider(&mut best, r.committed_epoch, r.commit_ts, r.deleted);
+                    self.mutable_head = self.mutable_iter.next().map(|(_, _, row)| row);
+                }
+            }
+            if let Some(r) = self.memtable_head.as_ref() {
+                if r.row_id == rid {
+                    consider(&mut best, r.committed_epoch, r.commit_ts, r.deleted);
+                    self.memtable_head = self
+                        .memtable_iter
+                        .next_controlled(control)?
+                        .map(|(_, _, row)| row);
+                }
+            }
+            if let Some((_, _, deleted)) = best {
+                if !deleted {
+                    out.push(rid);
+                } else {
+                    skipped_tombstones += 1;
+                    if skipped_tombstones.is_multiple_of(256) {
+                        control.checkpoint()?;
+                        if let Some(ctx) = context {
+                            ctx.consume(1)?;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(!out.is_empty())
     }
 }
 
@@ -3658,6 +3794,38 @@ impl Table {
         let mut hot = HotIndex::new();
         let mut accepted = Vec::with_capacity(rows.len());
 
+        // P1-06: preserve an already-bound ANN semantic identity (or bind
+        // deterministically to the earliest committed eligible `Ready`
+        // generated embedding) so online CREATE/REPLACE INDEX never mixes
+        // incompatible providers or indexes Pending/Failed vectors.
+        if definition.kind == IndexKind::Ann {
+            if let Some(index) = ann.get_mut(&definition.column_id) {
+                if let Some(existing_id) = self
+                    .ann
+                    .get(&definition.column_id)
+                    .and_then(|existing| existing.semantic_identity())
+                {
+                    let _ = index.bind_or_check_semantic_identity(existing_id);
+                } else if let Some(earliest_id) = Self::earliest_ready_semantic_identity(
+                    rows.iter().map(|row| {
+                        (
+                            row.row_id,
+                            VersionStamp {
+                                epoch: row.committed_epoch,
+                                commit_ts: row.commit_ts,
+                            },
+                            row,
+                        )
+                    }),
+                    definition.column_id,
+                    definition.predicate.as_deref(),
+                    &name_to_id,
+                ) {
+                    let _ = index.bind_or_check_semantic_identity(&earliest_id);
+                }
+            }
+        }
+
         for (offset, row) in rows.iter().enumerate() {
             checkpoint(offset, rows.len())?;
             if row.deleted {
@@ -3680,16 +3848,29 @@ impl Table {
                 self.tokenized_for_indexes(row)
             };
             if definition.kind == IndexKind::Ann {
-                if let (Some(index), Some(vector)) = (
+                if let (Some(index), Some(val)) = (
                     ann.get_mut(&definition.column_id),
-                    effective
-                        .columns
-                        .get(&definition.column_id)
-                        .and_then(Value::as_embedding),
+                    effective.columns.get(&definition.column_id),
                 ) {
-                    index.insert_validated_with_checkpoint(vector, effective.row_id, || {
-                        checkpoint(offset, rows.len())
-                    })?;
+                    if let Some(vector) = val.as_embedding() {
+                        let mut eligible = true;
+                        if let Some(meta) = val.generated_embedding_metadata() {
+                            if !crate::embedding_jobs::embedding_status_is_ann_eligible(meta.status)
+                                || index
+                                    .bind_or_check_semantic_identity(&meta.semantic_identity)
+                                    .is_err()
+                            {
+                                eligible = false;
+                            }
+                        }
+                        if eligible {
+                            index.insert_validated_with_checkpoint(
+                                vector,
+                                effective.row_id,
+                                || checkpoint(offset, rows.len()),
+                            )?;
+                        }
+                    }
                 }
             } else {
                 index_into_single(
@@ -4569,6 +4750,8 @@ impl Table {
         //    scores and duplicate ANN nodes.
         let mut touched_rids: HashSet<RowId> = HashSet::new();
         let mut seen_in_private_replay: HashSet<RowId> = HashSet::new();
+        let replayed_delete_rids: HashSet<RowId> =
+            replayed_deletes.iter().map(|(rid, _)| *rid).collect();
         for (epoch, group) in &replayed_puts {
             let (losers, winner_pks) = db.partition_pk_winners(group);
             for (key, &row_id) in &winner_pks {
@@ -4593,10 +4776,15 @@ impl Table {
                 }
             }
             for r in group {
+                // P0-01: tombstone-aware, fail-closed reuse probe during
+                // private-WAL reopen replay so flushed tombstones or run read
+                // errors cannot leave `reused_nonclustered_row_ids == false`
+                // and let a subsequent checkpoint stamp clean secondary flags.
                 if !db.schema.clustered
                     && (!seen_in_private_replay.insert(r.row_id)
+                        || replayed_delete_rids.contains(&r.row_id)
                         || db.ann.values().any(|a| a.contains_row(r.row_id))
-                        || db.newest_live_image_in_runs(r.row_id)?.is_some())
+                        || db.row_id_exists_in_runs_skipping(r.row_id, None))
                 {
                     db.reused_nonclustered_row_ids = true;
                 }
@@ -5108,7 +5296,6 @@ impl Table {
             crate::retention::PinSource::OnlineIndexBuild,
             self.current_epoch(),
         );
-        crate::catalog::inject_hook("index.rebuild.read")?;
         // P1-01 + P1-06: build replacement indexes into local temporaries so
         // any fallible run read / decode / cancellation leaves live indexes
         // completely intact, and preserve each ANN column's already-bound
@@ -5360,6 +5547,30 @@ impl Table {
             .iter()
             .map(|c| (c.name.as_str(), c.id))
             .collect();
+        // P1-06: on a cold reopen with no endorsed checkpoint, `self.ann`
+        // starts unbound. Deterministically pre-bind each unbound ANN column
+        // to the earliest committed eligible `Ready` generated embedding
+        // (matching live first-commit binding) instead of whichever mismatched
+        // row happens to have the lowest `RowId`.
+        for idef in &self.schema.indexes {
+            if idef.kind != IndexKind::Ann {
+                continue;
+            }
+            if let Some(fresh_ann) = next_ann.get_mut(&idef.column_id) {
+                if fresh_ann.semantic_identity().is_none() {
+                    if let Some(earliest_id) = Self::earliest_ready_semantic_identity(
+                        winners
+                            .iter()
+                            .map(|(rid, (stamp, row))| (*rid, *stamp, row)),
+                        idef.column_id,
+                        idef.predicate.as_deref(),
+                        &name_to_id,
+                    ) {
+                        let _ = fresh_ann.bind_or_check_semantic_identity(&earliest_id);
+                    }
+                }
+            }
+        }
         for (_rid, (_stamp, row)) in winners {
             if row.deleted {
                 continue;
@@ -5426,6 +5637,11 @@ impl Table {
                 }
             }
         }
+        // P1-01 / P2-05: fault injection point AFTER reading runs, folding
+        // winners, and populating local `next_*` indexes (right before BM25
+        // build and atomic publication) so tests verify mid-rebuild failure
+        // leaves all live index families untouched.
+        crate::catalog::inject_hook("index.rebuild.read")?;
         let next_bm25 = self.build_all_bm25_indexes(control)?;
 
         // All fallible reads and builds succeeded — atomically publish the
@@ -5445,6 +5661,71 @@ impl Table {
             self.reused_nonclustered_row_ids = false;
         }
         Ok(())
+    }
+
+    /// Pick the earliest committed live `Ready` generated-embedding semantic
+    /// identity for `column_id` (matching `predicate` when present) using
+    /// `(committed_epoch, commit_ts, row_id)` ordering so cold rebuilds and
+    /// online ANN DDL match live first-commit binding deterministically.
+    fn earliest_ready_semantic_identity<'a>(
+        rows: impl IntoIterator<Item = (RowId, VersionStamp, &'a Row)>,
+        column_id: u16,
+        predicate: Option<&str>,
+        name_to_id: &HashMap<&str, u16>,
+    ) -> Option<crate::embedding::EmbeddingProviderRef> {
+        let mut best: Option<(VersionStamp, RowId, crate::embedding::EmbeddingProviderRef)> = None;
+        for (rid, stamp, row) in rows {
+            if row.deleted {
+                continue;
+            }
+            if let Some(pred) = predicate {
+                let columns_map: HashMap<u16, &Value> =
+                    row.columns.iter().map(|(k, v)| (*k, v)).collect();
+                if !eval_partial_predicate(pred, &columns_map, name_to_id) {
+                    continue;
+                }
+            }
+            let Some(val) = row.columns.get(&column_id) else {
+                continue;
+            };
+            if val.as_embedding().is_none() {
+                continue;
+            }
+            let Some(meta) = val.generated_embedding_metadata() else {
+                continue;
+            };
+            if !crate::embedding_jobs::embedding_status_is_ann_eligible(meta.status) {
+                continue;
+            }
+            let is_earlier = match &best {
+                None => true,
+                Some((cur_stamp, cur_rid, _)) => {
+                    let cur_supersedes_new = crate::epoch::version_supersedes(
+                        cur_stamp.epoch,
+                        cur_stamp.commit_ts,
+                        stamp.epoch,
+                        stamp.commit_ts,
+                    );
+                    let new_supersedes_cur = crate::epoch::version_supersedes(
+                        stamp.epoch,
+                        stamp.commit_ts,
+                        cur_stamp.epoch,
+                        cur_stamp.commit_ts,
+                    );
+                    if cur_supersedes_new && !new_supersedes_cur {
+                        true
+                    } else if cur_supersedes_new && new_supersedes_cur {
+                        rid < *cur_rid
+                    } else {
+                        false
+                    }
+                }
+            };
+            if is_earlier {
+                best = Some((stamp, rid, meta.semantic_identity.clone()));
+            }
+        }
+        best.map(|(_, _, id)| id)
     }
 
     /// Index non-Bitmap secondaries for `row` into caller-supplied maps without
@@ -6616,21 +6897,39 @@ impl Table {
         }
     }
 
-    fn row_id_exists_in_runs_skipping(&self, row_id: RowId, skip_run: Option<u128>) -> bool {
-        let maybe_in_run = self.run_refs.iter().any(|rr| {
+    /// Tombstone-aware probe checking whether `row_id` exists (as a live row OR
+    /// tombstone) in any sorted run other than `skip_run`, reading ONLY system
+    /// version metadata (zero user column I/O) and propagating run read errors.
+    fn row_id_exists_in_runs_result(&self, row_id: RowId, skip_run: Option<u128>) -> Result<bool> {
+        for rr in &self.run_refs {
             if Some(rr.run_id) == skip_run {
-                return false;
+                continue;
             }
-            match self.run_row_id_ranges.get(&rr.run_id).copied() {
-                Some((min_rid, max_rid)) => row_id.0 >= min_rid && row_id.0 <= max_rid,
-                None => true,
+            if let Some((min_rid, max_rid)) = self.run_row_id_ranges.get(&rr.run_id).copied() {
+                if row_id.0 < min_rid || row_id.0 > max_rid {
+                    continue;
+                }
             }
-        });
-        if !maybe_in_run {
-            return false;
+            crate::catalog::inject_hook("reuse.run_probe")?;
+            let mut reader = self.open_reader(rr.run_id)?;
+            if reader
+                .find_version_page_at(row_id, Snapshot::unbounded())?
+                .is_some()
+            {
+                return Ok(true);
+            }
         }
-        self.inspect_row_at_skipping_run(row_id, Snapshot::unbounded(), skip_run)
-            .is_some()
+        Ok(false)
+    }
+
+    /// Tombstone-aware, fail-closed probe checking whether `row_id` exists
+    /// (as a live row OR tombstone) in any sorted run other than `skip_run`.
+    /// Any run open/read error fails closed (`true`) so transient I/O errors
+    /// can never leave `reused_nonclustered_row_ids == false` and let a later
+    /// checkpoint certify contaminated secondary indexes.
+    fn row_id_exists_in_runs_skipping(&self, row_id: RowId, skip_run: Option<u128>) -> bool {
+        self.row_id_exists_in_runs_result(row_id, skip_run)
+            .unwrap_or(true)
     }
 
     /// Record displaced committed bitmap keys so current-snapshot reads can
@@ -7082,10 +7381,10 @@ impl Table {
                         if !losers.contains(&r.row_id) {
                             if !self.schema.clustered
                                 && (!seen_in_recovery.insert(r.row_id)
+                                    || self.memtable.contains_row_id(r.row_id)
+                                    || self.mutable_run.contains_row_id(r.row_id)
                                     || self.ann.values().any(|a| a.contains_row(r.row_id))
-                                    || self
-                                        .inspect_row_at_result(r.row_id, Snapshot::unbounded())?
-                                        .is_some())
+                                    || self.row_id_exists_in_runs_result(r.row_id, None)?)
                             {
                                 self.reused_nonclustered_row_ids = true;
                             }
@@ -7159,8 +7458,10 @@ impl Table {
         self.global_idx_epoch
     }
 
-    /// True when the loaded `_idx/global.idx` came from a legacy format (e.g.
-    /// v7) and should be rewritten in current format v8 on the next checkpoint.
+    /// True when the loaded `_idx/global.idx` came from an older format or
+    /// lacks current-engine safety flags (bitmap current-only, persisted BM25,
+    /// or clean non-clustered secondary indexes) and should be rewritten on
+    /// the next checkpoint.
     pub(crate) fn checkpoint_format_needs_upgrade(&self) -> bool {
         self.checkpoint_format_needs_upgrade
     }
@@ -8383,46 +8684,64 @@ impl Table {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Score a caller-supplied subset of visible row ids from storage (used by
+    /// Z-score fusion completion in `engine/hybrid.rs` on historical/clustered
+    /// snapshots).
     fn score_visible_ann_subset(
         &self,
         index: &AnnIndex,
         query: &[f32],
         column_id: u16,
         row_ids: &[RowId],
-        k: usize,
         context: Option<&crate::query::AiExecutionContext>,
         read_ctx: &mut SearchReadContext<'_>,
     ) -> Result<Vec<(RowId, crate::index::AnnDistance)>> {
-        if k == 0 || row_ids.is_empty() {
+        if row_ids.is_empty() {
             return Ok(Vec::new());
         }
-        // P1-04 / P1-05: charge vector scoring work for the exact gather size
-        // BEFORE gathering embeddings from storage so an insufficient work
-        // budget rejects before allocation/IO.
         Self::charge_ann_vector_work(index, row_ids.len(), context)?;
-        let gathered = read_ctx.gather_column_for_rids_with_context(row_ids, column_id, context)?;
+        let gathered_raw =
+            read_ctx.gather_column_for_rids_with_context(row_ids, column_id, context)?;
         crate::trace::QueryTrace::record(|trace| {
             trace.ann_visible_vectors_gathered = trace
                 .ann_visible_vectors_gathered
-                .saturating_add(gathered.len());
+                .saturating_add(gathered_raw.len());
         });
-        self.score_visible_ann_gathered(
-            index, query, column_id, gathered, k, context, read_ctx, true,
-        )
+        let mut eligible_vecs = Vec::with_capacity(gathered_raw.len());
+        for (row_id, value) in gathered_raw {
+            if let Some(meta) = value.generated_embedding_metadata() {
+                if !crate::embedding_jobs::embedding_status_is_ann_eligible(meta.status) {
+                    continue;
+                }
+                if index
+                    .semantic_identity()
+                    .is_some_and(|bound| bound != &meta.semantic_identity)
+                {
+                    continue;
+                }
+            }
+            if value.as_embedding().is_none() {
+                continue;
+            }
+            if !self.ann_partial_predicate_allows(column_id, row_id, read_ctx, context)? {
+                continue;
+            }
+            eligible_vecs.push((row_id, value));
+        }
+        self.score_visible_ann_gathered(index, query, eligible_vecs, row_ids.len(), context)
     }
 
-    #[allow(clippy::too_many_arguments)]
+    /// Score a pre-filtered, pre-charged batch of eligible visible embeddings
+    /// gathered from storage (callers already charged vector work via
+    /// [`Self::charge_ann_vector_work`] and validated partial predicates and
+    /// generated-embedding eligibility).
     fn score_visible_ann_gathered(
         &self,
         index: &AnnIndex,
         query: &[f32],
-        column_id: u16,
         gathered: Vec<(RowId, Value)>,
         k: usize,
         context: Option<&crate::query::AiExecutionContext>,
-        read_ctx: &mut SearchReadContext<'_>,
-        vector_work_precharged: bool,
     ) -> Result<Vec<(RowId, crate::index::AnnDistance)>> {
         if k == 0 || gathered.is_empty() {
             return Ok(Vec::new());
@@ -8441,39 +8760,13 @@ impl Table {
             None
         };
         let mut scored = Vec::with_capacity(gathered.len());
-        let needs_visible = self.ann_subset_needs_visible_vectors(read_ctx.snapshot)?;
         for (row_id, value) in gathered {
             if let Some(context) = context {
                 context.checkpoint()?;
             }
-            if !needs_visible && !index.contains_row(row_id) {
-                continue;
-            }
-            if !self.ann_partial_predicate_allows(column_id, row_id, read_ctx, context)? {
-                continue;
-            }
-            if let Some(meta) = value.generated_embedding_metadata() {
-                if !crate::embedding_jobs::embedding_status_is_ann_eligible(meta.status) {
-                    continue;
-                }
-                if index
-                    .semantic_identity()
-                    .is_some_and(|bound| bound != &meta.semantic_identity)
-                {
-                    continue;
-                }
-            }
             let Some(vector) = value.as_embedding() else {
                 continue;
             };
-            if !vector_work_precharged {
-                if let Some(context) = context {
-                    let units =
-                        crate::query::work_units(index.dim(), crate::query::FLOAT_WORK_QUANTUM)
-                            .saturating_mul(if binary { 2 } else { 1 });
-                    context.consume(units)?;
-                }
-            }
             let distance = if let Some(query_bits) = query_bits.as_ref() {
                 let bits = index.quantize(vector)?;
                 let distance = query_bits
@@ -12179,9 +12472,9 @@ impl Table {
                 column_id,
                 query,
                 k,
-            } => {
+            } => 'ann: {
                 let Some(index) = self.ann.get(column_id) else {
-                    return Ok(Vec::new());
+                    break 'ann Vec::new();
                 };
                 let is_historical = self.table_snapshot_is_historical(snapshot, context)?;
                 let needs_visible = self.schema.clustered
@@ -12205,15 +12498,26 @@ impl Table {
                     // non-clustered RowId, or pending mutations), backend ANN
                     // distances do NOT bound snapshot-visible distances. Route
                     // BOTH filtered and unfiltered queries through the exact
-                    // bounded-chunk visible-vector scoring path so overwritten
-                    // vectors with reversed ranks can never be dropped.
+                    // bounded-chunk visible-vector scoring path (streaming
+                    // unfiltered runs page-by-page without full-table
+                    // materialization!) so overwritten vectors with reversed
+                    // ranks can never be dropped.
                     true
                 } else if let Some(approx_bound) = filter_bound {
                     let cap_base = index.len();
                     let cap = ann_candidate_cap(cap_base, context);
                     crate::trace::QueryTrace::record(|trace| trace.candidate_cap = cap);
-                    if cap == 0 || (*k).min(approx_bound) == 0 {
-                        return Ok(Vec::new());
+                    if cap == 0 {
+                        if *k > 0 && approx_bound > 0 && cap_base > 0 {
+                            crate::trace::QueryTrace::record(|trace| {
+                                trace.candidate_cap_hit = true;
+                                trace.ann_candidate_cap_hit = true;
+                            });
+                        }
+                        break 'ann Vec::new();
+                    }
+                    if (*k).min(approx_bound) == 0 {
+                        break 'ann Vec::new();
                     }
                     if let Some(context) = context {
                         context.consume(approx_bound.max(1))?;
@@ -12234,7 +12538,7 @@ impl Table {
                         (None, None) => 0,
                     };
                     if (*k).min(exact_bound) == 0 {
-                        return Ok(Vec::new());
+                        break 'ann Vec::new();
                     }
                     ann_filtered_exact_path(exact_bound, index.len(), *k, cap)
                 } else {
@@ -12243,54 +12547,92 @@ impl Table {
 
                 if use_exact_subset {
                     const HIST_ANN_BATCH: usize = 256;
-                    if needs_visible {
-                        if let Some(approx_bound) = filter_bound {
-                            if let Some(context) = context {
-                                context.consume(approx_bound.max(1))?;
+                    let unfiltered_stream = hard_filter.is_none() && allowed.is_none();
+                    let (cap, score_k, filtered_candidates) = if unfiltered_stream {
+                        // Stream unfiltered `needs_visible` ANN directly from
+                        // runs + overlay in bounded 256-row batches: compute
+                        // `cap` and pre-charge work BEFORE scanning any run
+                        // page, never materializing an O(N) table-wide set.
+                        let est = self.historical_scan_work_estimate();
+                        let cap_base = index.len().max(est);
+                        let cap = ann_candidate_cap(cap_base, context);
+                        crate::trace::QueryTrace::record(|trace| trace.candidate_cap = cap);
+                        if cap == 0 {
+                            if *k > 0 && cap_base > 0 {
+                                crate::trace::QueryTrace::record(|trace| {
+                                    trace.candidate_cap_hit = true;
+                                    trace.ann_candidate_cap_hit = true;
+                                });
+                            }
+                            break 'ann Vec::new();
+                        }
+                        if *k == 0 {
+                            break 'ann Vec::new();
+                        }
+                        if let Some(context) = context {
+                            context.checkpoint()?;
+                            context.consume(est.min(cap.saturating_add(1)))?;
+                        }
+                        (cap, (*k).min(cap), None)
+                    } else {
+                        if needs_visible {
+                            if let Some(approx_bound) = filter_bound {
+                                if let Some(context) = context {
+                                    context.consume(approx_bound.max(1))?;
+                                }
                             }
                         }
-                    }
-                    let candidates: Vec<RowId> = match (hard_filter, allowed) {
-                        (Some(filter), Some(allowed)) => {
-                            if filter.len() <= allowed.len() {
-                                filter
-                                    .to_sorted_vec()
-                                    .into_iter()
-                                    .map(RowId)
-                                    .filter(|row_id| allowed.contains(row_id))
-                                    .collect()
-                            } else {
-                                let mut ids: Vec<RowId> = allowed
-                                    .iter()
-                                    .copied()
-                                    .filter(|row_id| filter.contains(row_id.0))
-                                    .collect();
+                        let candidates: Vec<RowId> = match (hard_filter, allowed) {
+                            (Some(filter), Some(allowed)) => {
+                                if filter.len() <= allowed.len() {
+                                    filter
+                                        .to_sorted_vec()
+                                        .into_iter()
+                                        .map(RowId)
+                                        .filter(|row_id| allowed.contains(row_id))
+                                        .collect()
+                                } else {
+                                    let mut ids: Vec<RowId> = allowed
+                                        .iter()
+                                        .copied()
+                                        .filter(|row_id| filter.contains(row_id.0))
+                                        .collect();
+                                    ids.sort_unstable();
+                                    ids
+                                }
+                            }
+                            (Some(filter), None) => {
+                                filter.to_sorted_vec().into_iter().map(RowId).collect()
+                            }
+                            (None, Some(allowed)) => {
+                                let mut ids: Vec<RowId> = allowed.iter().copied().collect();
                                 ids.sort_unstable();
                                 ids
                             }
+                            (None, None) => unreachable!(),
+                        };
+                        let cap_base = if needs_visible {
+                            index.len().max(candidates.len())
+                        } else {
+                            index.len()
+                        };
+                        let cap = ann_candidate_cap(cap_base, context);
+                        crate::trace::QueryTrace::record(|trace| trace.candidate_cap = cap);
+                        let effective_k = (*k).min(candidates.len());
+                        if cap == 0 {
+                            if effective_k > 0 && cap_base > 0 {
+                                crate::trace::QueryTrace::record(|trace| {
+                                    trace.candidate_cap_hit = true;
+                                    trace.ann_candidate_cap_hit = true;
+                                });
+                            }
+                            break 'ann Vec::new();
                         }
-                        (Some(filter), None) => {
-                            filter.to_sorted_vec().into_iter().map(RowId).collect()
+                        if effective_k == 0 {
+                            break 'ann Vec::new();
                         }
-                        (None, Some(allowed)) => {
-                            let mut ids: Vec<RowId> = allowed.iter().copied().collect();
-                            ids.sort_unstable();
-                            ids
-                        }
-                        (None, None) => self.snapshot_visible_row_ids(snapshot, context)?,
+                        (cap, effective_k.min(cap), Some(candidates))
                     };
-                    let cap_base = if needs_visible {
-                        index.len().max(candidates.len())
-                    } else {
-                        index.len()
-                    };
-                    let cap = ann_candidate_cap(cap_base, context);
-                    crate::trace::QueryTrace::record(|trace| trace.candidate_cap = cap);
-                    let effective_k = (*k).min(candidates.len());
-                    if cap == 0 || effective_k == 0 {
-                        return Ok(Vec::new());
-                    }
-                    let score_k = effective_k.min(cap);
                     let use_visible_gather = needs_visible
                         || matches!(
                             index.quantization(),
@@ -12305,19 +12647,17 @@ impl Table {
                         std::collections::HashSet::new();
                     let mut scored_seen: usize = 0;
                     let mut cap_limited = false;
+                    let mut candidates_seen_total: usize = 0;
                     let mut visibility_rejected_total: usize = 0;
                     let mut authorization_rejected_total: usize = 0;
 
-                    // P1-04 / P1-05: process candidates in bounded 256-row
-                    // chunks so historical/PQ/unfiltered-visible scans never
-                    // retain tens of thousands of full overlay `Row`s, gather
-                    // each embedding at most once, and ALWAYS charge vector
-                    // work for the EXACT sub-batch slice length BEFORE storage
-                    // gathering.
-                    for chunk in candidates.chunks(HIST_ANN_BATCH) {
+                    let mut process_chunk = |chunk: &[RowId],
+                                             read_ctx: &mut SearchReadContext<'_>|
+                     -> Result<bool> {
                         if let Some(context) = context {
                             context.checkpoint()?;
                         }
+                        candidates_seen_total = candidates_seen_total.saturating_add(chunk.len());
                         let visible = self.eligible_candidate_ids_with_ctx(
                             chunk, *column_id, context, read_ctx,
                         )?;
@@ -12328,7 +12668,7 @@ impl Table {
                             if visible.contains(&row_id) {
                                 visible_vec.push(row_id);
                             } else {
-                                read_ctx.evict_overlay(row_id);
+                                read_ctx.evict_candidate(row_id);
                             }
                         }
                         let (eligible, auth_rejected) =
@@ -12359,11 +12699,11 @@ impl Table {
                             if eligible.contains(&row_id) {
                                 chunk_eligible.push(row_id);
                             } else {
-                                read_ctx.evict_overlay(row_id);
+                                read_ctx.evict_candidate(row_id);
                             }
                         }
                         if chunk_eligible.is_empty() {
-                            continue;
+                            return Ok(false);
                         }
                         let chunk_scored = if use_visible_gather {
                             let mut pos = 0usize;
@@ -12390,6 +12730,9 @@ impl Table {
                                 let mut eligible_vecs: Vec<(RowId, Value)> =
                                     Vec::with_capacity(gathered_raw.len());
                                 for (row_id, value) in gathered_raw {
+                                    if !needs_visible && !index.contains_row(row_id) {
+                                        continue;
+                                    }
                                     if let Some(meta) = value.generated_embedding_metadata() {
                                         if !crate::embedding_jobs::embedding_status_is_ann_eligible(
                                             meta.status,
@@ -12423,12 +12766,9 @@ impl Table {
                                     sub_scored.extend(self.score_visible_ann_gathered(
                                         index,
                                         query,
-                                        *column_id,
                                         eligible_vecs,
                                         non_null_len,
                                         context,
-                                        read_ctx,
-                                        true,
                                     )?);
                                 }
                             }
@@ -12440,14 +12780,14 @@ impl Table {
                                 if index.contains_row(row_id) {
                                     indexed_chunk.push(row_id);
                                 } else {
-                                    read_ctx.evict_overlay(row_id);
+                                    read_ctx.evict_candidate(row_id);
                                 }
                             }
                             let remaining_cap = cap.saturating_sub(scored_seen);
                             if scored_seen.saturating_add(indexed_chunk.len()) > cap {
                                 cap_limited = true;
                                 for &dropped in &indexed_chunk[remaining_cap..] {
-                                    read_ctx.evict_overlay(dropped);
+                                    read_ctx.evict_candidate(dropped);
                                 }
                                 indexed_chunk.truncate(remaining_cap);
                             }
@@ -12469,17 +12809,33 @@ impl Table {
                             top_scored.iter().map(|&(rid, _)| rid).collect();
                         for &prev_rid in &retained_winners {
                             if !new_winners.contains(&prev_rid) {
-                                read_ctx.evict_overlay(prev_rid);
+                                read_ctx.evict_candidate(prev_rid);
                             }
                         }
                         for &row_id in &chunk_eligible {
                             if !new_winners.contains(&row_id) {
-                                read_ctx.evict_overlay(row_id);
+                                read_ctx.evict_candidate(row_id);
                             }
                         }
                         retained_winners = new_winners;
-                        if cap_limited {
-                            break;
+                        Ok(cap_limited)
+                    };
+
+                    if let Some(candidates) = filtered_candidates {
+                        for chunk in candidates.chunks(HIST_ANN_BATCH) {
+                            if process_chunk(chunk, read_ctx)? {
+                                break;
+                            }
+                        }
+                    } else {
+                        let default_control = crate::ExecutionControl::new(None);
+                        let control = context.map_or(&default_control, |ctx| ctx.control());
+                        let mut stream = StreamingVisibleRowIds::new(self, snapshot, control)?;
+                        let mut batch = Vec::with_capacity(HIST_ANN_BATCH);
+                        while stream.next_batch(&mut batch, HIST_ANN_BATCH, control, context)? {
+                            if process_chunk(&batch, read_ctx)? {
+                                break;
+                            }
                         }
                     }
 
@@ -12496,9 +12852,10 @@ impl Table {
                         let authorization_rejected =
                             authorization_rejected_total.saturating_add(hard_filter_rejected);
                         trace.raw_candidates =
-                            trace.raw_candidates.saturating_add(candidates.len());
-                        trace.unique_candidates =
-                            trace.unique_candidates.saturating_add(candidates.len());
+                            trace.raw_candidates.saturating_add(candidates_seen_total);
+                        trace.unique_candidates = trace
+                            .unique_candidates
+                            .saturating_add(candidates_seen_total);
                         trace.authorization_rejected = trace
                             .authorization_rejected
                             .saturating_add(authorization_rejected);
@@ -12527,9 +12884,6 @@ impl Table {
                 } else {
                     let cap = ann_candidate_cap(index.len(), context);
                     crate::trace::QueryTrace::record(|trace| trace.candidate_cap = cap);
-                    if cap == 0 {
-                        return Ok(Vec::new());
-                    }
                     let exact_bound = match (hard_filter, allowed) {
                         (Some(filter), Some(allowed)) => Some(if allowed.len() <= filter.len() {
                             allowed
@@ -12547,8 +12901,17 @@ impl Table {
                         Some(bound) => (*k).min(bound),
                         None => *k,
                     };
+                    if cap == 0 {
+                        if effective_k > 0 && !index.is_empty() {
+                            crate::trace::QueryTrace::record(|trace| {
+                                trace.candidate_cap_hit = true;
+                                trace.ann_candidate_cap_hit = true;
+                            });
+                        }
+                        break 'ann Vec::new();
+                    }
                     if effective_k == 0 {
-                        return Ok(Vec::new());
+                        break 'ann Vec::new();
                     }
                     self.widen_filtered_ann(
                         index,

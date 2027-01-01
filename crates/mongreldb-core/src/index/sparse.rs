@@ -1097,6 +1097,11 @@ impl SparseIndex {
             postings: Arc::new(std::mem::take(&mut self.active)),
             approx_bytes,
         });
+        // O(1) fast exit when the newly sealed delta exceeds the foreground
+        // merge cap: never scan `self.frozen` on sustained oversized seals.
+        if approx_bytes > MAX_FOREGROUND_DELTA_MERGE_BYTES {
+            return;
+        }
         let delta_start = self
             .frozen
             .iter()

@@ -977,10 +977,13 @@ fn select_owned_delta_merge_range(sizes: &[usize], delta_start: usize) -> Option
     (end - start >= 2).then_some((start, end))
 }
 
-/// Checked aggregate text length guard enforcing `sais_bytes`'s strict
-/// `n < u32::MAX` invariant from document lengths without requiring allocation.
-fn checked_fm_combined_text_len_for_doc_lens(
+/// Checked aggregate text length guard enforcing a strict maximum combined
+/// length (`n <= max_combined_text_len`, where `FM_MAX_COMBINED_TEXT_LEN =
+/// u32::MAX - 1` matches `sais_bytes`'s `n < u32::MAX` invariant) without
+/// allocating the concatenated buffer.
+fn checked_fm_combined_text_len_for_doc_lens_with_limit(
     doc_lens: impl IntoIterator<Item = usize>,
+    max_combined_text_len: usize,
 ) -> crate::Result<usize> {
     let mut total: usize = 1; // terminator byte
     for doc_len in doc_lens {
@@ -990,13 +993,40 @@ fn checked_fm_combined_text_len_for_doc_lens(
         total = total.checked_add(doc_bytes).ok_or_else(|| {
             crate::MongrelError::Full("FM segment combined text length exceeds u32::MAX - 1".into())
         })?;
-        if total > FM_MAX_COMBINED_TEXT_LEN {
+        if total > max_combined_text_len {
             return Err(crate::MongrelError::Full(
                 "FM segment combined text length exceeds u32::MAX - 1".into(),
             ));
         }
     }
     Ok(total)
+}
+
+/// Checked aggregate text length guard enforcing `sais_bytes`'s strict
+/// `n < u32::MAX` invariant from document lengths without requiring allocation.
+fn checked_fm_combined_text_len_for_doc_lens(
+    doc_lens: impl IntoIterator<Item = usize>,
+) -> crate::Result<usize> {
+    checked_fm_combined_text_len_for_doc_lens_with_limit(doc_lens, FM_MAX_COMBINED_TEXT_LEN)
+}
+
+/// True when appending a document of length `next_doc_len` to an active
+/// segment holding `current_approx_text_bytes` would exceed `max_combined_len`.
+fn fm_active_would_overflow(
+    current_approx_text_bytes: usize,
+    next_doc_len: usize,
+    max_combined_len: usize,
+) -> bool {
+    let Some(doc_bytes) = next_doc_len.checked_add(1) else {
+        return true;
+    };
+    let Some(total) = 1usize
+        .checked_add(current_approx_text_bytes)
+        .and_then(|v| v.checked_add(doc_bytes))
+    else {
+        return true;
+    };
+    total > max_combined_len
 }
 
 /// Checked aggregate text length guard before constructing a combined
@@ -1069,8 +1099,8 @@ impl FrozenFmSegment {
 
     fn try_locate(&self, pattern: &[u8]) -> crate::Result<Vec<RowId>> {
         match self {
-            Self::Owned(seg) => Ok(seg.locate(pattern)),
-            Self::Persisted(p) => Ok(p.load()?.locate(pattern)),
+            Self::Owned(seg) => seg.try_locate(pattern),
+            Self::Persisted(p) => p.load()?.try_locate(pattern),
         }
     }
 
@@ -1083,8 +1113,8 @@ impl FrozenFmSegment {
 
     fn try_to_snapshot(&self) -> crate::Result<Option<FmSegmentSnapshot>> {
         match self {
-            Self::Owned(seg) => Ok(seg.to_snapshot()),
-            Self::Persisted(p) => Ok(p.decode_segment()?.to_snapshot()),
+            Self::Owned(seg) => seg.try_to_snapshot(),
+            Self::Persisted(p) => p.decode_segment()?.try_to_snapshot(),
         }
     }
 
@@ -1239,31 +1269,44 @@ impl FmSegment {
         }
     }
 
-    fn to_snapshot(&self) -> Option<FmSegmentSnapshot> {
+    fn try_to_snapshot(&self) -> crate::Result<Option<FmSegmentSnapshot>> {
         if self.doc_count() == 0 {
-            return None;
+            return Ok(None);
         }
         if let Some(docs) = &self.docs {
+            checked_fm_combined_text_len(docs)?;
             if !has_two_unused_bytes(docs) {
-                return Some(FmSegmentSnapshot::DocsOnly { docs: docs.clone() });
+                return Ok(Some(FmSegmentSnapshot::DocsOnly { docs: docs.clone() }));
             }
         }
-        self.ensure_built();
-        let built = self.built.lock().clone()?;
+        self.try_ensure_built()?;
+        let built = self.built.lock().clone();
+        let Some(built) = built else {
+            return Ok(None);
+        };
         if built.sentinels_unique {
-            Some(FmSegmentSnapshot::Built(built))
+            Ok(Some(FmSegmentSnapshot::Built(built)))
         } else {
-            Some(FmSegmentSnapshot::DocsOnly { docs: self.docs() })
+            Ok(Some(FmSegmentSnapshot::DocsOnly { docs: self.docs() }))
         }
+    }
+
+    /// Rebuild the derived structures now if inserts have dirtied the index,
+    /// failing closed with `MongrelError::Full` instead of panicking in
+    /// `sais_bytes` if the concatenated segment exceeds `FM_MAX_COMBINED_TEXT_LEN`.
+    fn try_ensure_built(&self) -> crate::Result<()> {
+        if self.built.lock().is_some() {
+            return Ok(());
+        }
+        let b = self.try_build_inner_with_limit(FM_MAX_COMBINED_TEXT_LEN)?;
+        *self.built.lock() = Some(b);
+        Ok(())
     }
 
     /// Rebuild the derived structures now if inserts have dirtied the index.
     fn ensure_built(&self) {
-        if self.built.lock().is_some() {
-            return;
-        }
-        let b = self.build_inner();
-        *self.built.lock() = Some(b);
+        self.try_ensure_built()
+            .unwrap_or_else(|e| panic!("FM segment build failed: {e}"));
     }
 
     /// Force a rebuild now (e.g. before serializing). No-op when already built.
@@ -1271,7 +1314,7 @@ impl FmSegment {
         self.ensure_built();
     }
 
-    fn build_inner(&self) -> Built {
+    fn try_build_inner_with_limit(&self, max_combined_text_len: usize) -> crate::Result<Built> {
         crate::trace::OpenProfile::record(|p| {
             p.fm_build_inner_calls = p.fm_build_inner_calls.saturating_add(1);
         });
@@ -1279,13 +1322,15 @@ impl FmSegment {
             .docs
             .as_deref()
             .expect("dirty FmSegment must retain source docs");
+        let total_bytes = checked_fm_combined_text_len_for_doc_lens_with_limit(
+            docs.iter().map(|(t, _)| t.len()),
+            max_combined_text_len,
+        )?;
         // Reserve two byte values not present in any document as separator and
         // terminator (terminator must be < separator and < all real symbols
         // whenever possible).
         let mut used = [false; 256];
-        let mut total_bytes = 1usize; // terminator
         for (t, _) in docs {
-            total_bytes += t.len() + 1; // doc + separator
             for &b in t {
                 used[b as usize] = true;
             }
@@ -1341,7 +1386,7 @@ impl FmSegment {
         let wave = WaveletTree::build(&bwt);
         let sa_sample: Vec<u32> = (0..n).step_by(SA_SAMPLE_RATE).map(|i| sa[i]).collect();
 
-        Built {
+        Ok(Built {
             doc_start,
             doc_rids,
             bwt,
@@ -1353,7 +1398,7 @@ impl FmSegment {
             term,
             sep,
             sentinels_unique,
-        }
+        })
     }
 
     /// Backward search on an already-locked `Built` structure; returns `(lo, hi)`.
@@ -1429,28 +1474,28 @@ impl FmSegment {
         out
     }
 
-    /// Row ids of documents containing `pattern` (deduplicated).
-    pub fn locate(&self, pattern: &[u8]) -> Vec<RowId> {
+    /// Fallible row ids of documents containing `pattern` (deduplicated).
+    pub fn try_locate(&self, pattern: &[u8]) -> crate::Result<Vec<RowId>> {
         if self.doc_count() == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         if pattern.is_empty() {
             if let Some(docs) = &self.docs {
-                return docs.iter().map(|(_, r)| *r).collect();
+                return Ok(docs.iter().map(|(_, r)| *r).collect());
             }
-            return self
+            return Ok(self
                 .built
                 .lock()
                 .as_ref()
                 .map(|b| b.doc_rids.clone())
-                .unwrap_or_default();
+                .unwrap_or_default());
         }
         if let Some(docs) = &self.docs {
             if self.built.lock().is_none() && !has_two_unused_bytes(docs) {
-                return Self::locate_in_docs(docs, pattern);
+                return Ok(Self::locate_in_docs(docs, pattern));
             }
         }
-        self.ensure_built();
+        self.try_ensure_built()?;
         let guard = self.built.lock();
         let b = guard.as_ref().expect("fm built");
         if !b.sentinels_unique {
@@ -1459,18 +1504,18 @@ impl FmSegment {
             // to avoid false separator/cross-document hits.
             drop(guard);
             let docs = self.docs.as_deref().unwrap_or(&[]);
-            return Self::locate_in_docs(docs, pattern);
+            return Ok(Self::locate_in_docs(docs, pattern));
         }
         // Neither unique sentinel byte appears in any document; reject early so
         // queries never match synthetic terminators or cross document boundaries.
         if pattern.iter().any(|&byte| byte == b.term || byte == b.sep) {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         let (lo, hi) = Self::backward_built(b, pattern);
         if lo >= hi {
-            return Vec::new();
+            return Ok(Vec::new());
         }
-        Self::locate_range_built(b, lo, hi)
+        Ok(Self::locate_range_built(b, lo, hi))
     }
 }
 
@@ -1504,6 +1549,17 @@ impl FmIndex {
     }
 
     pub fn insert(&mut self, text: Vec<u8>, row_id: RowId) {
+        if self.active.doc_count() > 0
+            && fm_active_would_overflow(
+                self.active.approx_text_bytes(),
+                text.len(),
+                FM_MAX_COMBINED_TEXT_LEN,
+            )
+        {
+            // Keep the active segment strictly below `FM_MAX_COMBINED_TEXT_LEN`
+            // (`u32::MAX - 1`) so `sais_bytes` never overflows on build.
+            self.seal();
+        }
         self.active.insert(text, row_id);
     }
 
@@ -1614,7 +1670,7 @@ impl FmIndex {
                     segments.push(seg);
                 }
             }
-            if let Some(seg) = self.active.to_snapshot() {
+            if let Some(seg) = self.active.try_to_snapshot()? {
                 segments.push(seg);
             }
             return Ok(segments);
@@ -1640,7 +1696,7 @@ impl FmIndex {
             }
             if !delta_docs.is_empty() {
                 checked_fm_combined_text_len(&delta_docs)?;
-                if let Some(seg) = FmSegment::from_docs(delta_docs).to_snapshot() {
+                if let Some(seg) = FmSegment::from_docs(delta_docs).try_to_snapshot()? {
                     segments.push(seg);
                 }
             }
@@ -1691,7 +1747,7 @@ impl FmIndex {
         let mut segments = Vec::new();
         if !all_docs.is_empty() {
             checked_fm_combined_text_len(&all_docs)?;
-            if let Some(seg) = FmSegment::from_docs(all_docs).to_snapshot() {
+            if let Some(seg) = FmSegment::from_docs(all_docs).try_to_snapshot()? {
                 segments.push(seg);
             }
         }
@@ -1765,7 +1821,7 @@ impl FmIndex {
         let mut out = Vec::new();
         // Iterate the active segment FIRST so the newest version of any row
         // id wins the dedup.
-        for row_id in self.active.locate(pattern) {
+        for row_id in self.active.try_locate(pattern)? {
             if seen.insert(row_id) {
                 out.push(row_id);
             }
@@ -1791,8 +1847,14 @@ impl FmIndex {
         if self.active.doc_count() == 0 {
             return;
         }
+        let sealed_bytes = self.active.approx_text_bytes();
         let active = std::mem::replace(&mut self.active, FmSegment::new());
         Arc::make_mut(&mut self.frozen).push(FrozenFmSegment::Owned(Arc::new(active)));
+        // O(1) fast exit when the newly sealed delta exceeds the foreground
+        // merge cap: never scan `self.frozen` on sustained oversized seals.
+        if sealed_bytes > MAX_FOREGROUND_DELTA_MERGE_BYTES {
+            return;
+        }
         let delta_start = self
             .frozen
             .iter()
@@ -2781,6 +2843,31 @@ mod tests {
         assert!(matches!(
             checked_fm_estimated_segments_len([huge_bytes]),
             Err(crate::MongrelError::Full(_))
+        ));
+
+        // Active segment `try_build_inner_with_limit` fails closed with
+        // `MongrelError::Full` instead of panicking in `sais_bytes`, and
+        // `fm_active_would_overflow` accurately detects exact `u32::MAX - 1`
+        // vs `u32::MAX` transitions for auto-sealing on `FmIndex::insert`.
+        let seg =
+            FmSegment::from_docs(vec![(vec![b'a'; 10], RowId(1)), (vec![b'b'; 10], RowId(2))]);
+        // Combined length = 1 + 11 + 11 = 23.
+        assert!(seg.try_build_inner_with_limit(23).is_ok());
+        assert!(matches!(
+            seg.try_build_inner_with_limit(22),
+            Err(crate::MongrelError::Full(_))
+        ));
+        assert!(!fm_active_would_overflow(11, 10, 23)); // 1 + 11 + 11 == 23 <= 23
+        assert!(fm_active_would_overflow(11, 11, 23)); // 1 + 11 + 12 == 24 > 23
+        assert!(!fm_active_would_overflow(
+            FM_MAX_COMBINED_TEXT_LEN - 12,
+            10,
+            FM_MAX_COMBINED_TEXT_LEN
+        ));
+        assert!(fm_active_would_overflow(
+            FM_MAX_COMBINED_TEXT_LEN - 12,
+            11,
+            FM_MAX_COMBINED_TEXT_LEN
         ));
     }
 

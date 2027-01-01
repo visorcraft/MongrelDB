@@ -17,7 +17,7 @@ use mongreldb_core::database::StagedTxnWrite;
 use mongreldb_core::memtable::Row;
 use mongreldb_core::query::{
     AiExecutionContext, Condition, Fusion, NamedRetriever, Query, Rerank, Retriever, SearchRequest,
-    VectorMetric,
+    SetMember, VectorMetric,
 };
 use mongreldb_core::rowid::RowId;
 use mongreldb_core::schema::{
@@ -468,9 +468,10 @@ fn interrupted_eight_base_fm_checkpoint_collapse_recovers_with_wal_parity() {
     drop(db);
 
     // Reopen cleanly, run full `Database::check()`, and verify zero errors
-    // (only the expected stale-checkpoint warning because `index.publish.before`
-    // aborted checkpointing while the run persisted) and 100% FM parity across
-    // all 8 + 12 + 5 = 25 rows.
+    // (only the expected stale-checkpoint warning because
+    // `global_idx.v8.after_fm_segments` aborted checkpoint finalization mid-
+    // serialization while the run persisted) and 100% FM parity across all
+    // 8 + 12 + 5 = 25 rows.
     let reopened = Database::open(dir.path()).unwrap();
     let issues = reopened.check();
     assert!(
@@ -993,19 +994,53 @@ fn cancellation_inside_streaming_fallback_rls_ddl_and_vanishing_hydration() {
     );
 }
 
-/// P1-01 regression: if a reuse-triggered `rebuild_indexes_from_runs()` fails
-/// midway inside `checkpoint_indexes()`, ALL live indexes (HOT, Bitmap, ANN,
-/// FM, Sparse) MUST remain completely intact instead of being wiped empty
-/// while `indexes_complete` stays `true`.
+/// P1-01 / P2-05 regression: if a reuse-triggered `rebuild_indexes_from_runs()`
+/// fails midway inside `checkpoint_indexes()` AFTER reading flushed `.sr` runs
+/// and building local replacement maps, ALL 7 live index families (HOT, Bitmap,
+/// ANN, FM, Sparse, MinHash, BM25) MUST remain completely intact instead of
+/// being wiped empty while `indexes_complete` stays `true`.
 #[test]
 fn failed_checkpoint_rebuild_preserves_live_indexes() {
     let _permit = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let dir = tempdir().unwrap();
-    let db = Database::create(dir.path()).unwrap();
-    db.create_table("docs", hybrid_schema(2)).unwrap();
-    let table_id = db.table("docs").unwrap().lock().table_id();
-
-    let make_row = |rid: u64, id: i64, cat: i64, vec2: Vec<f32>, tok: u32, body: &[u8]| Row {
+    let mut full_schema = hybrid_schema(2);
+    full_schema.columns.push(ColumnDef {
+        id: 7,
+        name: "tags".into(),
+        ty: TypeId::Bytes,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    full_schema.columns.push(ColumnDef {
+        id: 8,
+        name: "bm25_text".into(),
+        ty: TypeId::Bytes,
+        flags: ColumnFlags::empty(),
+        default_value: None,
+        embedding_source: None,
+    });
+    full_schema.indexes.push(IndexDef {
+        name: "mh_tags".into(),
+        column_id: 7,
+        kind: IndexKind::MinHash,
+        predicate: None,
+        options: IndexOptions::default(),
+    });
+    full_schema.indexes.push(IndexDef {
+        name: "bm25_col".into(),
+        column_id: 8,
+        kind: IndexKind::Bm25,
+        predicate: None,
+        options: IndexOptions::default(),
+    });
+    let make_row = |rid: u64,
+                    id: i64,
+                    cat: i64,
+                    vec2: Vec<f32>,
+                    tok: u32,
+                    body: &[u8],
+                    tags: &[&str],
+                    bm25: &[u8]| Row {
         row_id: RowId(rid),
         committed_epoch: Epoch(1),
         columns: HashMap::from([
@@ -1015,19 +1050,454 @@ fn failed_checkpoint_rebuild_preserves_live_indexes() {
             (4, encode_sparse_pairs(&[(tok, 2.0)])),
             (5, Value::Bytes(body.to_vec())),
             (6, Value::Bytes(b"u".to_vec())),
+            (7, Value::Bytes(serde_json::to_vec(tags).unwrap())),
+            (8, Value::Bytes(bm25.to_vec())),
+        ]),
+        deleted: false,
+        commit_ts: None,
+    };
+    for compact_first in [false, true] {
+        let dir = tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", full_schema.clone()).unwrap();
+        let table_id = db.table("docs").unwrap().lock().table_id();
+
+        let p1 = StagedTxnWrite::Put {
+            table_id,
+            rows: bincode::serialize(&vec![
+                make_row(
+                    1,
+                    1,
+                    10,
+                    vec![1.0, 0.0],
+                    1,
+                    b"alpha_v1_tok",
+                    &["tag_old", "shared"],
+                    b"old alpha document",
+                ),
+                make_row(
+                    2,
+                    2,
+                    20,
+                    vec![0.0, 1.0],
+                    2,
+                    b"beta_live_tok",
+                    &["tag_beta", "shared"],
+                    b"quantum telemetry beta",
+                ),
+            ])
+            .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            1,
+            &[p1],
+            mongreldb_types::hlc::HlcTimestamp {
+                physical_micros: 1_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        if compact_first {
+            // Flush run 1 so the second checkpoint triggers multi-run compaction rebuild.
+            db.checkpoint().unwrap();
+        }
+
+        // Overwrite RowId(1) in place so `reused_nonclustered_row_ids == true`.
+        let p2 = StagedTxnWrite::Put {
+            table_id,
+            rows: bincode::serialize(&vec![make_row(
+                1,
+                1,
+                30,
+                vec![0.8, 0.6],
+                3,
+                b"alpha_v2_live_tok",
+                &["tag_v2", "shared"],
+                b"hyperion alpha updated",
+            )])
+            .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            2,
+            &[p2],
+            mongreldb_types::hlc::HlcTimestamp {
+                physical_micros: 2_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+
+        // Inject failure mid-rebuild AFTER runs are read and local `next_*` maps
+        // are populated (right before BM25 build & atomic publication).
+        {
+            let _guard = ScopedGuard::new("index.rebuild.read", Action::Fail);
+            let cp_res = db.checkpoint();
+            if compact_first {
+                assert!(
+                    matches!(cp_res, Err(MongrelError::DurableCommit { .. })),
+                    "expected DurableCommit when compaction rebuild hits injected fault, got {cp_res:?}"
+                );
+            } else {
+                cp_res.unwrap();
+            }
+            assert_eq!(
+                mongreldb_fault::hits("index.rebuild.read"),
+                1,
+                "compact_first={compact_first}: rebuild_indexes_from_runs must fire index.rebuild.read once"
+            );
+        }
+
+        // Immediately verify ALL 7 live index families (PK/HOT, Bitmap, FM, ANN,
+        // Sparse, MinHash, BM25) survived the mid-rebuild failure completely intact!
+        let pk_rows = db
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::Pk(Value::Int64(2).encode_key())),
+                None,
+            )
+            .unwrap();
+        assert_eq!(pk_rows.len(), 1);
+        assert_eq!(pk_rows[0].columns[&1], Value::Int64(2));
+
+        let bm_rows = db
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::BitmapEq {
+                    column_id: 2,
+                    value: Value::Int64(30).encode_key(),
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(bm_rows.len(), 1);
+        assert_eq!(bm_rows[0].columns[&1], Value::Int64(1));
+
+        let fm_rows = db
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::FmContains {
+                    column_id: 5,
+                    pattern: b"beta_live_tok".to_vec(),
+                }),
+                None,
+            )
+            .unwrap();
+        assert_eq!(fm_rows.len(), 1);
+        assert_eq!(fm_rows[0].columns[&1], Value::Int64(2));
+
+        let ann_hits = db
+            .search_for_current_principal(
+                "docs",
+                &SearchRequest {
+                    must: Vec::new(),
+                    retrievers: vec![NamedRetriever {
+                        name: "ann".into(),
+                        weight: 1.0,
+                        retriever: Retriever::Ann {
+                            column_id: 3,
+                            query: vec![0.0, 1.0],
+                            k: 2,
+                        },
+                    }],
+                    fusion: Fusion::ReciprocalRank { constant: 60 },
+                    rerank: None,
+                    projection: Some(vec![1]),
+                    limit: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(ann_hits.len(), 2);
+        assert_eq!(ann_hits[0].cells[0].1, Value::Int64(2));
+
+        let sparse_hits = db
+            .search_for_current_principal(
+                "docs",
+                &SearchRequest {
+                    must: Vec::new(),
+                    retrievers: vec![NamedRetriever {
+                        name: "sparse".into(),
+                        weight: 1.0,
+                        retriever: Retriever::Sparse {
+                            column_id: 4,
+                            query: vec![(3, 1.0)],
+                            k: 2,
+                        },
+                    }],
+                    fusion: Fusion::ReciprocalRank { constant: 60 },
+                    rerank: None,
+                    projection: Some(vec![1]),
+                    limit: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(sparse_hits.len(), 1);
+        assert_eq!(sparse_hits[0].cells[0].1, Value::Int64(1));
+
+        let minhash_hits = db
+            .search_for_current_principal(
+                "docs",
+                &SearchRequest {
+                    must: Vec::new(),
+                    retrievers: vec![NamedRetriever {
+                        name: "minhash".into(),
+                        weight: 1.0,
+                        retriever: Retriever::MinHash {
+                            column_id: 7,
+                            members: vec![
+                                SetMember::String("tag_beta".into()),
+                                SetMember::String("shared".into()),
+                            ],
+                            k: 2,
+                        },
+                    }],
+                    fusion: Fusion::ReciprocalRank { constant: 60 },
+                    rerank: None,
+                    projection: Some(vec![1]),
+                    limit: 2,
+                },
+            )
+            .unwrap();
+        assert!(
+            !minhash_hits.is_empty(),
+            "MinHash index for RowId(2) must survive failed rebuild"
+        );
+        assert_eq!(minhash_hits[0].cells[0].1, Value::Int64(2));
+        let minhash_hits_r1 = db
+            .search_for_current_principal(
+                "docs",
+                &SearchRequest {
+                    must: Vec::new(),
+                    retrievers: vec![NamedRetriever {
+                        name: "minhash".into(),
+                        weight: 1.0,
+                        retriever: Retriever::MinHash {
+                            column_id: 7,
+                            members: vec![
+                                SetMember::String("tag_v2".into()),
+                                SetMember::String("shared".into()),
+                            ],
+                            k: 2,
+                        },
+                    }],
+                    fusion: Fusion::ReciprocalRank { constant: 60 },
+                    rerank: None,
+                    projection: Some(vec![1]),
+                    limit: 2,
+                },
+            )
+            .unwrap();
+        assert!(
+            !minhash_hits_r1.is_empty(),
+            "MinHash index for RowId(1) must survive failed rebuild"
+        );
+        assert_eq!(minhash_hits_r1[0].cells[0].1, Value::Int64(1));
+
+        let bm25_hits = db
+            .search_for_current_principal(
+                "docs",
+                &SearchRequest {
+                    must: Vec::new(),
+                    retrievers: vec![NamedRetriever {
+                        name: "bm25".into(),
+                        weight: 1.0,
+                        retriever: Retriever::Bm25 {
+                            column_id: 8,
+                            query: "quantum telemetry".into(),
+                            k: 2,
+                        },
+                    }],
+                    fusion: Fusion::ReciprocalRank { constant: 60 },
+                    rerank: None,
+                    projection: Some(vec![1]),
+                    limit: 2,
+                },
+            )
+            .unwrap();
+        assert_eq!(bm25_hits.len(), 1);
+        assert_eq!(bm25_hits[0].cells[0].1, Value::Int64(2));
+    }
+}
+
+/// P0-01 Site A regression: if a run read fails during `row_id_exists_in_runs_skipping`
+/// on a non-clustered RowId write inside an existing run's RowId range, reuse
+/// detection MUST fail closed (`reused_nonclustered_row_ids = true`) rather
+/// than swallowing the error and letting stale postings be certified clean.
+/// Tested on BOTH the standalone `Table::open` private-WAL path (infallible
+/// fail-closed `row_id_exists_in_runs_skipping`) AND shared-WAL `apply_staged_txn_writes`
+/// (propagated `Err` fail-closed `row_id_exists_in_runs_result`).
+#[test]
+fn run_probe_error_during_nonclustered_reuse_fails_closed() {
+    let _permit = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+
+    let make_row = |rid: u64, epoch: u64, id: i64, emb: Value, body: &[u8]| Row {
+        row_id: RowId(rid),
+        committed_epoch: Epoch(epoch),
+        columns: HashMap::from([
+            (1, Value::Int64(id)),
+            (2, Value::Int64(1)),
+            (3, emb),
+            (4, encode_sparse_pairs(&[(1, 1.0)])),
+            (5, Value::Bytes(body.to_vec())),
+            (6, Value::Bytes(b"u".to_vec())),
         ]),
         deleted: false,
         commit_ts: None,
     };
 
-    // Stage 2 initial rows then overwrite RowId(1) in place so
-    // `reused_nonclustered_row_ids == true`, forcing `checkpoint_indexes()` to
-    // call `rebuild_indexes_from_runs()`.
+    // Part 1: standalone `Table::open` private-WAL replay (`row_id_exists_in_runs_skipping`).
+    // Seed a flushed run with RowId(1) and RowId(100) — RowId(50) is ABSENT
+    // from the run (inside [1..=100]). Without a fault, writing RowId(50) keeps
+    // `reused_nonclustered_row_ids == false` (DenseHnsw reuse > 0). With a run
+    // probe fault at `reuse.run_probe`, `row_id_exists_in_runs_skipping` MUST
+    // fail closed (`true`), disabling DenseHnsw reuse!
+    let rerank_req = SearchRequest {
+        must: Vec::new(),
+        retrievers: vec![NamedRetriever {
+            name: "sparse".into(),
+            weight: 1.0,
+            retriever: Retriever::Sparse {
+                column_id: 4,
+                query: vec![(1, 1.0)],
+                k: 5,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: Some(Rerank::ExactVector {
+            embedding_column: 3,
+            query: vec![1.0, 0.0],
+            metric: VectorMetric::Cosine,
+            candidate_limit: 5,
+            weight: 1.0,
+        }),
+        projection: Some(vec![1]),
+        limit: 5,
+    };
+
+    for inject_fault in [false, true] {
+        let tdir = tempdir().unwrap();
+        let table = Table::create(tdir.path(), hybrid_schema(2), 1).unwrap();
+        let base_epoch = Epoch(table.current_epoch().0 + 1);
+        drop(table);
+
+        // Seed RowId(1) and RowId(100) via private WAL, reopen + force_flush
+        // so run 1 covers range [1..=100] with NO RowId(50).
+        let wal1_path = tdir.path().join("_wal").join("seg-000010.wal");
+        let mut wal1 = mongreldb_core::wal::Wal::create(&wal1_path, base_epoch).unwrap();
+        wal1.append_txn(
+            10,
+            mongreldb_core::wal::Op::Put {
+                table_id: 1,
+                rows: bincode::serialize(&vec![
+                    make_row(
+                        1,
+                        base_epoch.0,
+                        1,
+                        Value::Embedding(vec![1.0, 0.0]),
+                        b"r1_tok",
+                    ),
+                    make_row(
+                        100,
+                        base_epoch.0,
+                        100,
+                        Value::Embedding(vec![0.0, 1.0]),
+                        b"r100_tok",
+                    ),
+                ])
+                .unwrap(),
+            },
+        )
+        .unwrap();
+        wal1.append_txn(
+            10,
+            mongreldb_core::wal::Op::TxnCommit {
+                epoch: base_epoch.0,
+                added_runs: Vec::new(),
+            },
+        )
+        .unwrap();
+        wal1.sync().unwrap();
+        drop(wal1);
+
+        let mut seeded = Table::open(tdir.path()).unwrap();
+        seeded.force_flush().unwrap();
+        let next_epoch = Epoch(seeded.current_epoch().0 + 1);
+        drop(seeded);
+
+        // Append private-WAL Put for RowId(50) (inside [1..=100], absent from
+        // run 1, fresh PK=500, NULL embedding).
+        let wal2_path = tdir.path().join("_wal").join("seg-000099.wal");
+        let mut wal2 = mongreldb_core::wal::Wal::create(&wal2_path, next_epoch).unwrap();
+        wal2.append_txn(
+            99,
+            mongreldb_core::wal::Op::Put {
+                table_id: 1,
+                rows: bincode::serialize(&vec![make_row(
+                    50,
+                    next_epoch.0,
+                    500,
+                    Value::Null,
+                    b"new_r500_tok",
+                )])
+                .unwrap(),
+            },
+        )
+        .unwrap();
+        wal2.append_txn(
+            99,
+            mongreldb_core::wal::Op::TxnCommit {
+                epoch: next_epoch.0,
+                added_runs: Vec::new(),
+            },
+        )
+        .unwrap();
+        wal2.sync().unwrap();
+        drop(wal2);
+
+        let mut reopened = if inject_fault {
+            let _guard = ScopedGuard::new("reuse.run_probe", Action::Fail);
+            let tbl = Table::open(tdir.path()).unwrap();
+            assert!(
+                mongreldb_fault::hits("reuse.run_probe") >= 1,
+                "private-WAL replay inside run RowId range must invoke reuse.run_probe"
+            );
+            tbl
+        } else {
+            Table::open(tdir.path()).unwrap()
+        };
+        let snap = reopened.snapshot();
+        let (_hits, trace) =
+            QueryTrace::capture(|| reopened.search_at(&rerank_req, snap, None).unwrap());
+        if inject_fault {
+            assert_eq!(
+                trace.exact_vector_ann_reused, 0,
+                "fail-closed run probe error must disable DenseHnsw reuse"
+            );
+        } else {
+            assert!(
+                trace.exact_vector_ann_reused >= 2,
+                "control reopen without fault must prove RowId(50) is fresh and allow DenseHnsw reuse"
+            );
+        }
+    }
+
+    // Part 2: shared-WAL `apply_staged_txn_writes` (`row_id_exists_in_runs_result`)
+    // MUST propagate the run probe error instead of silently applying with
+    // `reused_nonclustered_row_ids == false`!
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.create_table("docs", hybrid_schema(2)).unwrap();
+    let table_id = db.table("docs").unwrap().lock().table_id();
     let p1 = StagedTxnWrite::Put {
         table_id,
         rows: bincode::serialize(&vec![
-            make_row(1, 1, 10, vec![1.0, 0.0], 1, b"alpha_v1_tok"),
-            make_row(2, 2, 20, vec![0.0, 1.0], 2, b"beta_live_tok"),
+            make_row(1, 1, 1, Value::Embedding(vec![1.0, 0.0]), b"r1_tok"),
+            make_row(100, 1, 100, Value::Embedding(vec![0.0, 1.0]), b"r100_tok"),
         ])
         .unwrap(),
     }
@@ -1043,127 +1513,30 @@ fn failed_checkpoint_rebuild_preserves_live_indexes() {
         },
     )
     .unwrap();
+    db.checkpoint().unwrap();
 
     let p2 = StagedTxnWrite::Put {
         table_id,
-        rows: bincode::serialize(&vec![make_row(
-            1,
-            1,
-            30,
-            vec![0.8, 0.6],
-            3,
-            b"alpha_v2_live_tok",
-        )])
-        .unwrap(),
+        rows: bincode::serialize(&vec![make_row(50, 2, 500, Value::Null, b"new_r500_tok")])
+            .unwrap(),
     }
     .encode()
     .unwrap();
-    db.apply_staged_txn_writes(
-        2,
-        &[p2],
-        mongreldb_types::hlc::HlcTimestamp {
-            physical_micros: 2_000_000,
-            logical: 0,
-            node_tiebreaker: 1,
-        },
-    )
-    .unwrap();
-
-    // Inject failure right inside `rebuild_indexes_from_runs_inner()` during
-    // `db.checkpoint()`.
     {
-        let _guard = ScopedGuard::new("index.rebuild.read", Action::Fail);
-        db.checkpoint().unwrap();
-        assert_eq!(
-            mongreldb_fault::hits("index.rebuild.read"),
-            1,
-            "checkpoint must invoke rebuild_indexes_from_runs on reused nonclustered RowId"
+        let _guard = ScopedGuard::new("reuse.run_probe", Action::Fail);
+        let err = db.apply_staged_txn_writes(
+            2,
+            &[p2],
+            mongreldb_types::hlc::HlcTimestamp {
+                physical_micros: 2_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
         );
+        assert!(
+            err.is_err(),
+            "shared-WAL recovery/apply run probe failure must fail closed with Err, got {err:?}"
+        );
+        assert!(mongreldb_fault::hits("reuse.run_probe") >= 1);
     }
-
-    // Immediately verify EVERY live index (PK/HOT, Bitmap, FM, ANN, Sparse)
-    // survived the failed rebuild completely intact!
-    let pk_rows = db
-        .query_for_current_principal(
-            "docs",
-            &Query::new().and(Condition::Pk(Value::Int64(2).encode_key())),
-            None,
-        )
-        .unwrap();
-    assert_eq!(pk_rows.len(), 1);
-    assert_eq!(pk_rows[0].columns[&1], Value::Int64(2));
-
-    let bm_rows = db
-        .query_for_current_principal(
-            "docs",
-            &Query::new().and(Condition::BitmapEq {
-                column_id: 2,
-                value: Value::Int64(30).encode_key(),
-            }),
-            None,
-        )
-        .unwrap();
-    assert_eq!(bm_rows.len(), 1);
-    assert_eq!(bm_rows[0].columns[&1], Value::Int64(1));
-
-    let fm_rows = db
-        .query_for_current_principal(
-            "docs",
-            &Query::new().and(Condition::FmContains {
-                column_id: 5,
-                pattern: b"beta_live_tok".to_vec(),
-            }),
-            None,
-        )
-        .unwrap();
-    assert_eq!(fm_rows.len(), 1);
-    assert_eq!(fm_rows[0].columns[&1], Value::Int64(2));
-
-    let ann_hits = db
-        .search_for_current_principal(
-            "docs",
-            &SearchRequest {
-                must: Vec::new(),
-                retrievers: vec![NamedRetriever {
-                    name: "ann".into(),
-                    weight: 1.0,
-                    retriever: Retriever::Ann {
-                        column_id: 3,
-                        query: vec![0.0, 1.0],
-                        k: 2,
-                    },
-                }],
-                fusion: Fusion::ReciprocalRank { constant: 60 },
-                rerank: None,
-                projection: Some(vec![1]),
-                limit: 2,
-            },
-        )
-        .unwrap();
-    assert_eq!(ann_hits.len(), 2);
-    assert_eq!(ann_hits[0].cells[0].1, Value::Int64(2));
-
-    let sparse_hits = db
-        .search_for_current_principal(
-            "docs",
-            &SearchRequest {
-                must: Vec::new(),
-                retrievers: vec![NamedRetriever {
-                    name: "sparse".into(),
-                    weight: 1.0,
-                    retriever: Retriever::Sparse {
-                        column_id: 4,
-                        query: vec![(3, 1.0)],
-                        k: 2,
-                    },
-                }],
-                fusion: Fusion::ReciprocalRank { constant: 60 },
-                rerank: None,
-                projection: Some(vec![1]),
-                limit: 2,
-            },
-        )
-        .unwrap();
-    assert_eq!(sparse_hits.len(), 1);
-    assert_eq!(sparse_hits[0].cells[0].1, Value::Int64(1));
 }

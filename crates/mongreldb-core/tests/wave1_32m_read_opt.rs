@@ -4589,3 +4589,754 @@ fn hybrid_ann_sparse_minhash_trace_accounting_and_historical_minhash_rls_separat
         "P2-03: hybrid historical trace must satisfy raw == unique + duplicate"
     );
 }
+
+/// P0-01 Site B regression: Alice inserts RowId(42) + flush + checkpoint,
+/// deletes RowId(42) + flush + checkpoint (leaving a flushed tombstone in runs
+/// and Alice's stale FM/Sparse postings inside a `V8_FLAG_CLEAN_SECONDARY_INDEXES`
+/// checkpoint), then Bob writes RowId(42) in WAL without checkpointing and the
+/// DB/Table reopens. Tombstone-aware reopen replay MUST detect reuse and block
+/// ALL cross-tenant FM/Sparse/DenseHnsw leakage!
+#[test]
+fn flushed_tombstone_then_wal_reinsert_reopen_detects_nonclustered_reuse() {
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.create_table(
+        "docs",
+        dense_hybrid_schema(2, false, AnnQuantization::Dense, None),
+    )
+    .unwrap();
+    let tid = db.table("docs").unwrap().lock().table_id();
+    let make_row = |rid: u64, id: i64, emb: Value, sparse: &[(u32, f32)], body: &[u8]| Row {
+        row_id: RowId(rid),
+        committed_epoch: Epoch(1),
+        columns: HashMap::from([
+            (1, Value::Int64(id)),
+            (2, Value::Int64(1)),
+            (3, Value::Null),
+            (4, emb),
+            (5, encode_sparse_pairs(sparse)),
+            (6, Value::Bytes(body.to_vec())),
+            (7, Value::Bytes(b"u".to_vec())),
+        ]),
+        deleted: false,
+        commit_ts: None,
+    };
+
+    // 1. Alice inserts RowId(42) + checkpoint (clean flag set, Alice FM/Sparse persisted).
+    let p1 = StagedTxnWrite::Put {
+        table_id: tid,
+        rows: bincode::serialize(&vec![make_row(
+            42,
+            100,
+            Value::Embedding(vec![1.0, 0.0]),
+            &[(1, 1.0), (77, 5.0)],
+            b"secret_alice_flushed_tombstone_tok",
+        )])
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+    db.apply_staged_txn_writes(
+        1,
+        &[p1],
+        mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 1_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        },
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+
+    // 2. Delete RowId(42) + flush + checkpoint (flushed tombstone in run 2,
+    //    `reused_nonclustered_row_ids` still false so checkpoint carries
+    //    `V8_FLAG_CLEAN_SECONDARY_INDEXES` while retaining Alice's FM/Sparse).
+    let del = StagedTxnWrite::Delete {
+        table_id: tid,
+        row_ids: vec![42],
+    }
+    .encode()
+    .unwrap();
+    db.apply_staged_txn_writes(
+        2,
+        &[del],
+        mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 2_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        },
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+
+    // 3. Bob commits RowId(42) with NULL embedding + public text in WAL and
+    //    closes WITHOUT checkpointing!
+    let p3 = StagedTxnWrite::Put {
+        table_id: tid,
+        rows: bincode::serialize(&vec![make_row(
+            42,
+            200,
+            Value::Null,
+            &[(1, 1.0)],
+            b"public_bob_after_tombstone_tok",
+        )])
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+    db.apply_staged_txn_writes(
+        3,
+        &[p3],
+        mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 3_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        },
+    )
+    .unwrap();
+    drop(db);
+
+    // 4. Reopen (WAL replay over flushed tombstone + clean checkpoint):
+    //    MUST detect RowId(42) reuse from the flushed tombstone and prevent
+    //    stale Alice FM/Sparse/DenseHnsw leakage!
+    let reopened = Database::open(dir.path()).unwrap();
+    let rerank_req = SearchRequest {
+        must: Vec::new(),
+        retrievers: vec![NamedRetriever {
+            name: "sparse".into(),
+            weight: 1.0,
+            retriever: Retriever::Sparse {
+                column_id: 5,
+                query: vec![(1, 1.0)],
+                k: 5,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: Some(Rerank::ExactVector {
+            embedding_column: 4,
+            query: vec![1.0, 0.0],
+            metric: VectorMetric::Cosine,
+            candidate_limit: 5,
+            weight: 1.0,
+        }),
+        projection: Some(vec![1]),
+        limit: 5,
+    };
+    let (hits, trace) = QueryTrace::capture(|| {
+        reopened
+            .search_for_current_principal("docs", &rerank_req)
+            .unwrap()
+    });
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].cells[0].1, Value::Int64(200));
+    assert_eq!(trace.exact_vector_ann_reused, 0);
+    assert_eq!(hits[0].exact_rerank_score, None);
+
+    let fm_leak = reopened
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(Condition::FmContains {
+                column_id: 6,
+                pattern: b"secret_alice_flushed_tombstone_tok".to_vec(),
+            }),
+            None,
+        )
+        .unwrap();
+    assert!(
+        fm_leak.is_empty(),
+        "P0-01 Site B: flushed tombstone + WAL reinsert must NOT leak Alice's stale FM posting"
+    );
+    let sp_leak = reopened
+        .search_for_current_principal(
+            "docs",
+            &SearchRequest {
+                must: Vec::new(),
+                retrievers: vec![NamedRetriever {
+                    name: "sparse".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Sparse {
+                        column_id: 5,
+                        query: vec![(77, 1.0)],
+                        k: 5,
+                    },
+                }],
+                fusion: Fusion::ReciprocalRank { constant: 60 },
+                rerank: None,
+                projection: Some(vec![1]),
+                limit: 5,
+            },
+        )
+        .unwrap();
+    assert!(
+        sp_leak.is_empty(),
+        "P0-01 Site B: flushed tombstone + WAL reinsert must NOT leak Alice's stale Sparse posting"
+    );
+
+    // Part B: standalone `Table::open` private-WAL replay (`Table::open_in:4788`)!
+    // Alice inserts RowId(1) + flush+checkpoint, deletes RowId(1) + flush+checkpoint
+    // (flushed tombstone + clean checkpoint flag), then Bob appends a committed
+    // private WAL Put reusing RowId(1) and `Table::open` replays it!
+    let tdir = tempdir().unwrap();
+    let schema = dense_hybrid_schema(2, false, AnnQuantization::Dense, None);
+    let mut table = Table::create(tdir.path(), schema, 1).unwrap();
+    let alice_rid = table
+        .put(vec![
+            (1, Value::Int64(100)),
+            (2, Value::Int64(1)),
+            (3, Value::Null),
+            (4, Value::Embedding(vec![1.0, 0.0])),
+            (5, encode_sparse_pairs(&[(1, 1.0), (88, 5.0)])),
+            (
+                6,
+                Value::Bytes(b"secret_alice_private_wal_tombstone_tok".to_vec()),
+            ),
+            (7, Value::Bytes(b"u".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    table.force_flush().unwrap();
+    table.delete(alice_rid).unwrap();
+    table.commit().unwrap();
+    table.force_flush().unwrap();
+    let next_epoch = Epoch(table.current_epoch().0 + 1);
+    drop(table);
+
+    let bob_row = Row {
+        row_id: alice_rid,
+        committed_epoch: next_epoch,
+        columns: HashMap::from([
+            (1, Value::Int64(200)),
+            (2, Value::Int64(1)),
+            (3, Value::Null),
+            (4, Value::Null),
+            (5, encode_sparse_pairs(&[(1, 1.0)])),
+            (
+                6,
+                Value::Bytes(b"public_bob_private_wal_reinsert_tok".to_vec()),
+            ),
+            (7, Value::Bytes(b"u".to_vec())),
+        ]),
+        deleted: false,
+        commit_ts: None,
+    };
+    let wal_path = tdir.path().join("_wal").join("seg-000099.wal");
+    let mut wal = mongreldb_core::wal::Wal::create(&wal_path, next_epoch).unwrap();
+    wal.append_txn(
+        99,
+        mongreldb_core::wal::Op::Put {
+            table_id: 1,
+            rows: bincode::serialize(&vec![bob_row]).unwrap(),
+        },
+    )
+    .unwrap();
+    wal.append_txn(
+        99,
+        mongreldb_core::wal::Op::TxnCommit {
+            epoch: next_epoch.0,
+            added_runs: Vec::new(),
+        },
+    )
+    .unwrap();
+    wal.sync().unwrap();
+    drop(wal);
+
+    let mut reopened_table = Table::open(tdir.path()).unwrap();
+    let snap = reopened_table.snapshot();
+    let (tbl_hits, tbl_trace) =
+        QueryTrace::capture(|| reopened_table.search_at(&rerank_req, snap, None).unwrap());
+    assert_eq!(tbl_hits.len(), 1);
+    assert_eq!(tbl_hits[0].cells[0].1, Value::Int64(200));
+    assert_eq!(tbl_trace.exact_vector_ann_reused, 0);
+    assert_eq!(tbl_hits[0].exact_rerank_score, None);
+
+    let tbl_fm_leak = reopened_table
+        .query(&Query::new().and(Condition::FmContains {
+            column_id: 6,
+            pattern: b"secret_alice_private_wal_tombstone_tok".to_vec(),
+        }))
+        .unwrap();
+    assert!(
+        tbl_fm_leak.is_empty(),
+        "P0-01 Site B (Table::open private WAL): must NOT leak Alice's stale FM posting"
+    );
+    let tbl_sp_leak = reopened_table
+        .search_at(
+            &SearchRequest {
+                must: Vec::new(),
+                retrievers: vec![NamedRetriever {
+                    name: "sparse".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Sparse {
+                        column_id: 5,
+                        query: vec![(88, 1.0)],
+                        k: 5,
+                    },
+                }],
+                fusion: Fusion::ReciprocalRank { constant: 60 },
+                rerank: None,
+                projection: Some(vec![1]),
+                limit: 5,
+            },
+            snap,
+            None,
+        )
+        .unwrap();
+    assert!(
+        tbl_sp_leak.is_empty(),
+        "P0-01 Site B (Table::open private WAL): must NOT leak Alice's stale Sparse posting"
+    );
+}
+
+/// P1-02 / Issue #2 regression: unfiltered `needs_visible` ANN (clustered table
+/// flushed into `.sr` runs) MUST stream candidates in bounded chunks without
+/// full-table materialization, stop immediately when `candidate_cap` is hit,
+/// pre-charge work budget before run page reads, and observe cancellation.
+#[test]
+fn unfiltered_needs_visible_ann_streams_bounded_respects_cap_and_cancellation() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(
+        dir.path(),
+        dense_hybrid_schema(128, true, AnnQuantization::Dense, None),
+        1,
+    )
+    .unwrap();
+    const N: i64 = 2000;
+    let mut batch = Vec::with_capacity(N as usize);
+    for i in 1..=N {
+        let mut v = vec![0.0f32; 128];
+        let angle = (i as f32) * 0.0005;
+        v[0] = angle.cos();
+        v[1] = angle.sin();
+        batch.push(vec![
+            (1, Value::Int64(i)),
+            (2, Value::Int64(1)),
+            (3, Value::Null),
+            (4, Value::Embedding(v)),
+            (5, Value::Null),
+            (6, Value::Bytes(b"clustered_stream".to_vec())),
+            (7, Value::Bytes(b"u".to_vec())),
+        ]);
+    }
+    table.put_batch(batch).unwrap();
+    table.commit().unwrap();
+    table.force_flush().unwrap();
+
+    let mut q = vec![0.0f32; 128];
+    q[0] = 1.0;
+    let req = SearchRequest {
+        must: Vec::new(),
+        retrievers: vec![NamedRetriever {
+            name: "ann".into(),
+            weight: 1.0,
+            retriever: Retriever::Ann {
+                column_id: 4,
+                query: q,
+                k: 5,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: None,
+        projection: Some(vec![1]),
+        limit: 5,
+    };
+    let snap = table.snapshot();
+
+    // 1. Small candidate_cap = 10 on a 2,000-row clustered table MUST stop on
+    //    the very first streamed batch, gathering ONLY 11 vectors (10 + 1
+    //    cap-limit proof) instead of scanning/gathering all 2,000 rows!
+    let cap_ctx =
+        AiExecutionContext::with_limits(std::time::Duration::from_secs(30), usize::MAX, 10);
+    let (hits, trace) = QueryTrace::capture(|| {
+        table
+            .search_at_with_candidate_authorization_and_context(&req, snap, None, Some(&cap_ctx))
+            .unwrap()
+    });
+    assert_eq!(hits.len(), 5);
+    assert!(trace.ann_candidate_cap_hit);
+    assert_eq!(trace.candidate_cap, 10);
+    assert_eq!(
+        trace.ann_visible_vectors_gathered, 11,
+        "streaming unfiltered needs_visible ANN must gather only cap+1 = 11 vectors, got {}",
+        trace.ann_visible_vectors_gathered
+    );
+    assert!(
+        trace.raw_candidates <= 256,
+        "streaming unfiltered needs_visible ANN must stop after chunk 0 (<= 256), got {}",
+        trace.raw_candidates
+    );
+    assert!(trace.peak_overlay_candidates_retained <= 256 + 10);
+
+    // 2. Tight work budget MUST fail BEFORE reading run pages or gathering vectors.
+    let tight_ctx = AiExecutionContext::with_limits(std::time::Duration::from_secs(30), 5, 100);
+    let (err, err_trace) = QueryTrace::capture(|| {
+        table.search_at_with_candidate_authorization_and_context(&req, snap, None, Some(&tight_ctx))
+    });
+    assert!(
+        matches!(err, Err(MongrelError::WorkBudgetExceeded)),
+        "expected WorkBudgetExceeded pre-scan, got {err:?}"
+    );
+    assert_eq!(err_trace.ann_visible_vectors_gathered, 0);
+
+    // 3. Pre-cancelled ExecutionControl MUST fail with Cancelled before gathering.
+    let cancel_ctx =
+        AiExecutionContext::with_limits(std::time::Duration::from_secs(30), usize::MAX, 100);
+    cancel_ctx.cancel();
+    let (cancel_res, cancel_trace) = QueryTrace::capture(|| {
+        table.search_at_with_candidate_authorization_and_context(
+            &req,
+            snap,
+            None,
+            Some(&cancel_ctx),
+        )
+    });
+    assert!(
+        matches!(cancel_res, Err(MongrelError::Cancelled)),
+        "expected Cancelled, got {cancel_res:?}"
+    );
+    assert_eq!(cancel_trace.ann_visible_vectors_gathered, 0);
+}
+
+/// P1-06 / Issue #3 regression:
+/// (a) Cold reopen with NO `_idx/global.idx` checkpoint (unbound `self.ann`)
+///     MUST deterministically bind to the earliest committed `Ready` generated
+///     embedding (`id_v1` at `RowId(10)` committed at t=1) rather than a lower
+///     `RowId(1)` (`id_stale` committed later at t=2).
+/// (b) Online ANN DDL (`create_index` + `replace_index`) MUST enforce
+///     `embedding_status_is_ann_eligible` and `bind_or_check_semantic_identity`,
+///     excluding `Pending`, `Failed`, and mismatched-identity rows.
+#[test]
+fn generated_embedding_cold_reopen_without_checkpoint_and_online_ann_ddl_preserve_identity() {
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    let id_v1 = EmbeddingProviderRef {
+        provider_id: "local-onnx".into(),
+        provider_version: "1.0".into(),
+        model_id: "bge-small".into(),
+        model_version: "v1".into(),
+        model_artifact_sha256: [0x11; 32],
+        tokenizer_sha256: [0x22; 32],
+        preprocessing_sha256: [0x33; 32],
+        dimension: 2,
+        normalization: EmbeddingNormalization::None,
+    };
+    let id_stale = EmbeddingProviderRef {
+        provider_version: "0-stale".into(),
+        model_artifact_sha256: [0x99; 32],
+        ..id_v1.clone()
+    };
+    // Create table WITHOUT an ANN index initially so we can exercise online
+    // `create_index` + `replace_index` first, then cold reopen without checkpoint!
+    let schema = Schema {
+        schema_id: 62,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: pk_flags(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "body".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 3,
+                name: "emb".into(),
+                ty: TypeId::Embedding { dim: 2 },
+                flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                default_value: None,
+                embedding_source: Some(EmbeddingSource::GeneratedColumnSpec {
+                    spec: GeneratedEmbeddingSpec {
+                        provider_id: id_v1.provider_id.clone(),
+                        model_id: id_v1.model_id.clone(),
+                        model_version: id_v1.model_version.clone(),
+                        source_columns: vec![2],
+                        input_template: "{body}".into(),
+                        dimension: 2,
+                        normalization: EmbeddingNormalization::None,
+                        failure_policy: EmbeddingFailurePolicy::AbortWrite,
+                    },
+                }),
+            },
+        ],
+        indexes: Vec::new(),
+        colocation: Vec::new(),
+        constraints: Default::default(),
+        clustered: false,
+    };
+    db.create_table("gen_ddl", schema).unwrap();
+    let table_id = db.table("gen_ddl").unwrap().lock().table_id();
+
+    let gen_val =
+        |vec2: Vec<f32>, status: EmbeddingGenerationStatus, identity: &EmbeddingProviderRef| {
+            Value::GeneratedEmbedding(Box::new(GeneratedEmbeddingValue {
+                vector: vec2,
+                metadata: GeneratedEmbeddingMetadata {
+                    provider_id: identity.provider_id.clone(),
+                    model_id: identity.model_id.clone(),
+                    model_version: identity.model_version.clone(),
+                    preprocessing_version: "v1".into(),
+                    source_fingerprint: [0x55; 32],
+                    status,
+                    last_error_category: None,
+                    attempt_count: 1,
+                    semantic_identity: identity.clone(),
+                    provider_registry_generation: 1,
+                },
+            }))
+        };
+    let make_row = |rid: u64, id: i64, emb: Value| Row {
+        row_id: RowId(rid),
+        committed_epoch: Epoch(1),
+        columns: HashMap::from([
+            (1, Value::Int64(id)),
+            (2, Value::Bytes(format!("doc_{id}").into_bytes())),
+            (3, emb),
+        ]),
+        deleted: false,
+        commit_ts: None,
+    };
+
+    // Commit RowId(10) with `id_v1` FIRST (earliest timestamp = 1_000_000).
+    let p1 = StagedTxnWrite::Put {
+        table_id,
+        rows: bincode::serialize(&vec![make_row(
+            10,
+            10,
+            gen_val(vec![1.0, 0.0], EmbeddingGenerationStatus::Ready, &id_v1),
+        )])
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+    db.apply_staged_txn_writes(
+        1,
+        &[p1],
+        mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 1_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        },
+    )
+    .unwrap();
+
+    // Commit LATER (timestamp = 2_000_000): lower RowId(1) with `id_stale`,
+    // RowId(2) Pending, RowId(3) Failed, and RowId(20) Ready `id_v1`.
+    let p2 = StagedTxnWrite::Put {
+        table_id,
+        rows: bincode::serialize(&vec![
+            make_row(
+                1,
+                1,
+                gen_val(vec![1.0, 0.0], EmbeddingGenerationStatus::Ready, &id_stale),
+            ),
+            make_row(
+                2,
+                2,
+                gen_val(vec![1.0, 0.0], EmbeddingGenerationStatus::Pending, &id_v1),
+            ),
+            make_row(
+                3,
+                3,
+                gen_val(vec![1.0, 0.0], EmbeddingGenerationStatus::Failed, &id_v1),
+            ),
+            make_row(
+                20,
+                20,
+                gen_val(vec![0.8, 0.6], EmbeddingGenerationStatus::Ready, &id_v1),
+            ),
+        ])
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+    db.apply_staged_txn_writes(
+        2,
+        &[p2],
+        mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 2_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        },
+    )
+    .unwrap();
+
+    // (b) Online `create_index` MUST bind `id_v1` and exclude Pending (2),
+    //     Failed (3), and mismatched `id_stale` (1)!
+    let ann_def = IndexDef {
+        name: "ann_emb".into(),
+        column_id: 3,
+        kind: IndexKind::Ann,
+        predicate: None,
+        options: IndexOptions {
+            ann: Some(AnnOptions {
+                quantization: AnnQuantization::Dense,
+                ..AnnOptions::default()
+            }),
+            ..IndexOptions::default()
+        },
+    };
+    db.create_index("gen_ddl", ann_def.clone()).unwrap();
+    {
+        let tbl = db.table("gen_ddl").unwrap();
+        let guard = tbl.lock();
+        let ann = guard.ann_index(3).expect("online ANN index created");
+        assert_eq!(ann.semantic_identity(), Some(&id_v1));
+        assert!(ann.contains_row(RowId(10)));
+        assert!(ann.contains_row(RowId(20)));
+        assert!(!ann.contains_row(RowId(1)));
+        assert!(!ann.contains_row(RowId(2)));
+        assert!(!ann.contains_row(RowId(3)));
+    }
+
+    // Online `replace_index` MUST preserve `id_v1` and identical membership!
+    let ann_def2 = IndexDef {
+        name: "ann_emb_v2".into(),
+        ..ann_def
+    };
+    db.replace_index("gen_ddl", "ann_emb", ann_def2).unwrap();
+    {
+        let tbl = db.table("gen_ddl").unwrap();
+        let guard = tbl.lock();
+        let ann = guard.ann_index(3).expect("replaced ANN index");
+        assert_eq!(ann.semantic_identity(), Some(&id_v1));
+        assert!(ann.contains_row(RowId(10)));
+        assert!(ann.contains_row(RowId(20)));
+        assert!(!ann.contains_row(RowId(1)));
+        assert!(!ann.contains_row(RowId(2)));
+        assert!(!ann.contains_row(RowId(3)));
+    }
+
+    // (a) Checkpoint to flush runs, then DELETE `_idx/global.idx` completely to
+    //     force a cold reopen rebuild from runs with unbound `self.ann`!
+    db.checkpoint().unwrap();
+    drop(db);
+    let idx_path = dir
+        .path()
+        .join("tables")
+        .join(table_id.to_string())
+        .join("_idx")
+        .join("global.idx");
+    assert!(
+        idx_path.exists(),
+        "expected global.idx checkpoint at {}",
+        idx_path.display()
+    );
+    std::fs::remove_file(&idx_path).unwrap();
+
+    let cold = Database::open(dir.path()).unwrap();
+    let tbl = cold.table("gen_ddl").unwrap();
+    let guard = tbl.lock();
+    let ann = guard.ann_index(3).expect("cold-rebuilt ANN index");
+    assert_eq!(
+        ann.semantic_identity(),
+        Some(&id_v1),
+        "P1-06: cold reopen without checkpoint must bind earliest committed Ready identity `id_v1`"
+    );
+    assert!(ann.contains_row(RowId(10)));
+    assert!(ann.contains_row(RowId(20)));
+    assert!(!ann.contains_row(RowId(1)));
+    assert!(!ann.contains_row(RowId(2)));
+    assert!(!ann.contains_row(RowId(3)));
+}
+
+/// Issue #6 regression: `candidate_cap == 0` early returns on ordinary
+/// widening, filtered exact, and unfiltered `needs_visible` ANN MUST record
+/// `candidate_cap == 0`, `candidate_cap_hit == true`, `ann_candidate_cap_hit == true`,
+/// and `underfill_reason == Some("candidate_cap")` (NOT `"eligible_candidates_exhausted"`).
+#[test]
+fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
+    let dir = tempdir().unwrap();
+    let mut table = Table::create(
+        dir.path(),
+        dense_hybrid_schema(2, false, AnnQuantization::Dense, None),
+        1,
+    )
+    .unwrap();
+    for i in 1..=10i64 {
+        table
+            .put(vec![
+                (1, Value::Int64(i)),
+                (2, Value::Int64(1)),
+                (3, Value::Null),
+                (4, Value::Embedding(vec![1.0, (i as f32) * 0.05])),
+                (5, Value::Null),
+                (6, Value::Bytes(b"cap0".to_vec())),
+                (7, Value::Bytes(b"u".to_vec())),
+            ])
+            .unwrap();
+    }
+    table.commit().unwrap();
+    let hist_snap = table.snapshot();
+    table
+        .put(vec![
+            (1, Value::Int64(11)),
+            (2, Value::Int64(2)),
+            (3, Value::Null),
+            (4, Value::Embedding(vec![0.0, 1.0])),
+            (5, Value::Null),
+            (6, Value::Bytes(b"extra".to_vec())),
+            (7, Value::Bytes(b"u".to_vec())),
+        ])
+        .unwrap();
+    table.commit().unwrap();
+    let cur_snap = table.snapshot();
+
+    let unfiltered_req = SearchRequest {
+        must: Vec::new(),
+        retrievers: vec![NamedRetriever {
+            name: "ann".into(),
+            weight: 1.0,
+            retriever: Retriever::Ann {
+                column_id: 4,
+                query: vec![1.0, 0.0],
+                k: 5,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: None,
+        projection: Some(vec![1]),
+        limit: 5,
+    };
+    let mut filtered_req = unfiltered_req.clone();
+    filtered_req.must = vec![Condition::BitmapEq {
+        column_id: 2,
+        value: Value::Int64(1).encode_key(),
+    }];
+
+    let cap0 = AiExecutionContext::with_limits(std::time::Duration::from_secs(30), usize::MAX, 0);
+    for (label, req, snap) in [
+        ("ordinary_unfiltered", &unfiltered_req, cur_snap),
+        ("ordinary_filtered", &filtered_req, cur_snap),
+        ("historical_unfiltered", &unfiltered_req, hist_snap),
+        ("historical_filtered", &filtered_req, hist_snap),
+    ] {
+        let (hits, trace) = QueryTrace::capture(|| {
+            table
+                .search_at_with_candidate_authorization_and_context(req, snap, None, Some(&cap0))
+                .unwrap()
+        });
+        assert!(hits.is_empty(), "{label} with cap=0 must return 0 hits");
+        assert_eq!(trace.candidate_cap, 0, "{label}");
+        assert!(
+            trace.candidate_cap_hit,
+            "{label} must set candidate_cap_hit"
+        );
+        assert!(
+            trace.ann_candidate_cap_hit,
+            "{label} must set ann_candidate_cap_hit"
+        );
+        assert_eq!(
+            trace.underfill_reason,
+            Some("candidate_cap"),
+            "{label} must report underfill_reason = candidate_cap, got {:?}",
+            trace.underfill_reason
+        );
+    }
+}
