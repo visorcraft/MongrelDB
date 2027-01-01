@@ -14,13 +14,14 @@ use mongreldb_core::query::{
     VectorMetric,
 };
 use mongreldb_core::schema::{
-    AnnOptions, AnnQuantization, ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema,
-    TypeId,
+    AlterColumn, AnnOptions, AnnQuantization, ColumnDef, ColumnFlags, IndexDef, IndexKind,
+    IndexOptions, Schema, TypeId,
 };
 use mongreldb_core::security::{PolicyCommand, RowPolicy, SecurityCatalog, SecurityExpr};
 use mongreldb_core::trace::QueryTrace;
 use mongreldb_core::{
-    CheckpointOptions, Database, MongrelError, OpenOptions, Permission, RunCompression, Value,
+    CheckpointOptions, Database, ExecutionControl, MongrelError, OpenOptions, Permission,
+    RunCompression, Value,
 };
 use mongreldb_fault::{Action, ScopedGuard};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -1013,6 +1014,260 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
             ),
             "detached handle must fail closed with NotFound on put"
         );
+        // Wave 2 v7 P0-02: retained-handle schema & TTL mutators must also fail
+        // closed with NotFound after drop without poisoning the database.
+        assert!(
+            matches!(g.set_ttl("id", 1_000), Err(MongrelError::NotFound(_))),
+            "detached handle must fail closed with NotFound on set_ttl"
+        );
+        assert!(
+            matches!(g.clear_ttl(), Err(MongrelError::NotFound(_))),
+            "detached handle must fail closed with NotFound on clear_ttl"
+        );
+        assert!(
+            matches!(
+                g.add_column("extra_col", TypeId::Int64, ColumnFlags::empty(), None),
+                Err(MongrelError::NotFound(_))
+            ),
+            "detached handle must fail closed with NotFound on add_column"
+        );
+        assert!(
+            matches!(
+                g.alter_column("tag", AlterColumn::set_flags(ColumnFlags::empty())),
+                Err(MongrelError::NotFound(_))
+            ),
+            "detached handle must fail closed with NotFound on alter_column"
+        );
+        assert!(
+            matches!(
+                g.add_learned_range_index("tag"),
+                Err(MongrelError::NotFound(_))
+            ),
+            "detached handle must fail closed with NotFound on add_learned_range_index"
+        );
+    }
+
+    // 11b. Wave 2 v7 P2-01: deterministic mid-publish compaction detachment.
+    //      Drop the table AND run `db.gc()` inside `compact_controlled`'s
+    //      `before_publish` callback: `TableDirPin` must keep `tables/<id>/`
+    //      alive until `compact_controlled` returns `Err(NotFound)`, the
+    //      database must stay unpoisoned, and `db.gc()` must reclaim the
+    //      directory immediately afterward.
+    {
+        let mid_dir = tempdir().unwrap();
+        let mid_db = Database::create(mid_dir.path()).unwrap();
+        mid_db
+            .create_table("mid_compact", wave2_hybrid_schema(4))
+            .unwrap();
+        mid_db
+            .bulk_load(
+                "mid_compact",
+                vec![make_row(
+                    1,
+                    1,
+                    None,
+                    unit_vec(4, 0),
+                    &[(1, 1.0)],
+                    b"run1".to_vec(),
+                    b"u",
+                )],
+            )
+            .unwrap();
+        let mid_handle = mid_db.table("mid_compact").unwrap();
+        mid_handle.lock().force_flush().unwrap();
+        mid_db
+            .bulk_load(
+                "mid_compact",
+                vec![make_row(
+                    2,
+                    2,
+                    None,
+                    unit_vec(4, 1),
+                    &[(1, 1.0)],
+                    b"run2".to_vec(),
+                    b"u",
+                )],
+            )
+            .unwrap();
+        mid_handle.lock().force_flush().unwrap();
+        let mid_tid = mid_handle.read().table_id();
+        let mid_tdir = mid_dir.path().join("tables").join(mid_tid.to_string());
+        assert!(mid_tdir.exists());
+        let mid_sr_count = std::fs::read_dir(mid_tdir.join("_runs"))
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("sr"))
+            .count();
+        assert!(
+            mid_sr_count >= 2,
+            "mid-publish compaction test requires >= 2 runs, found {mid_sr_count}"
+        );
+        {
+            let mut g = mid_handle.lock();
+            let res = g.compact_controlled(&ExecutionControl::new(None), || {
+                mid_db.drop_table("mid_compact").unwrap();
+                let _ = mid_db.gc().unwrap();
+                assert!(
+                    mid_tdir.exists(),
+                    "TableDirPin must keep table directory alive while compact_controlled is in flight"
+                );
+                true
+            });
+            assert!(
+                matches!(res, Err(MongrelError::NotFound(_))),
+                "mid-publish detached compact_controlled must return NotFound, got {res:?}"
+            );
+        }
+        let _ = mid_db.gc().unwrap();
+        assert!(
+            !mid_tdir.exists(),
+            "dropped table dir must be reclaimed by gc() once compact_controlled drops its TableDirPin"
+        );
+        // Database must NOT be poisoned.
+        mid_db
+            .create_table("after_mid_compact_ok", wave2_hybrid_schema(4))
+            .unwrap();
+        mid_db
+            .transaction(|txn| {
+                txn.put(
+                    "after_mid_compact_ok",
+                    make_row(
+                        10,
+                        1,
+                        None,
+                        unit_vec(4, 0),
+                        &[(1, 1.0)],
+                        b"healthy".to_vec(),
+                        b"u",
+                    ),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    // 11c. Wave 2 v7 P0-01 + P2-01: 3-thread deterministic watchdog test racing
+    //      `apply_replicated_catalog_command(DropTable)` against mounted
+    //      `handle.lock().commit()` AND `Database::transaction` filling an
+    //      `AUTO_INCREMENT` column (previously could form a 3-thread lock cycle).
+    {
+        let cycle_dir = tempdir().unwrap();
+        let cycle_db = Arc::new(Database::create(cycle_dir.path()).unwrap());
+        let auto_inc_schema = Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty()
+                        .with(ColumnFlags::PRIMARY_KEY)
+                        .with(ColumnFlags::AUTO_INCREMENT),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "val".into(),
+                    ty: TypeId::Int64,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: vec![],
+            clustered: false,
+            colocation: vec![],
+            constraints: Default::default(),
+        };
+        cycle_db.create_table("auto_tbl", auto_inc_schema).unwrap();
+        cycle_db
+            .create_table("rep_victim", wave2_hybrid_schema(4))
+            .unwrap();
+        let victim_handle = cycle_db.table("rep_victim").unwrap();
+        let start_barrier = Arc::new(Barrier::new(3));
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+
+        let t_mounted = {
+            let h = victim_handle.clone();
+            let b = Arc::clone(&start_barrier);
+            let tx = done_tx.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                for i in 1..=64i64 {
+                    let mut g = h.lock();
+                    match g.put(make_row(
+                        i,
+                        1,
+                        None,
+                        unit_vec(4, i as usize),
+                        &[(1, 1.0)],
+                        b"mounted".to_vec(),
+                        b"u",
+                    )) {
+                        Err(MongrelError::NotFound(_)) => break,
+                        Err(other) => panic!("unexpected mounted put error: {other:?}"),
+                        Ok(_) => {}
+                    }
+                    match g.commit() {
+                        Err(MongrelError::NotFound(_)) => break,
+                        Err(other) => panic!("unexpected mounted commit error: {other:?}"),
+                        Ok(_) => {}
+                    }
+                }
+                let _ = tx.send("mounted");
+            })
+        };
+        let t_auto_inc = {
+            let db_ref = Arc::clone(&cycle_db);
+            let b = Arc::clone(&start_barrier);
+            let tx = done_tx.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                for i in 1..=64i64 {
+                    db_ref
+                        .transaction(|txn| {
+                            txn.put("auto_tbl", vec![(2, Value::Int64(i))])?;
+                            Ok(())
+                        })
+                        .unwrap();
+                }
+                let _ = tx.send("auto_inc");
+            })
+        };
+        let t_rep_drop = {
+            let db_ref = Arc::clone(&cycle_db);
+            let b = Arc::clone(&start_barrier);
+            let tx = done_tx;
+            std::thread::spawn(move || {
+                b.wait();
+                let cat_snap = db_ref.catalog_snapshot();
+                let drop_rec = mongreldb_core::catalog_cmds::CatalogCommandRecord::next(
+                    &cat_snap,
+                    mongreldb_core::catalog_cmds::CatalogCommand::DropTable {
+                        name: "rep_victim".into(),
+                        at_epoch: db_ref.visible_epoch().0.saturating_add(1),
+                    },
+                );
+                db_ref.apply_replicated_catalog_command(&drop_rec).unwrap();
+                let _ = tx.send("rep_drop");
+            })
+        };
+
+        for _ in 0..3 {
+            done_rx
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .expect("3-thread replicated-drop / mounted-commit / auto_inc txn deadlocked");
+        }
+        t_mounted.join().unwrap();
+        t_auto_inc.join().unwrap();
+        t_rep_drop.join().unwrap();
+
+        assert!(matches!(
+            victim_handle.read_generation_with_context(None),
+            Err(MongrelError::NotFound(_))
+        ));
+        assert_eq!(cycle_db.table("auto_tbl").unwrap().read().count(), 64);
     }
 
     // 12. Wave 2 v5 P1-01 / P2-03: replicated `DropTable` carrying

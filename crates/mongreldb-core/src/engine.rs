@@ -9708,9 +9708,13 @@ impl Table {
                     Ok(())
                 })();
                 if let Err(err) = publish_res {
-                    if !matches!(err, MongrelError::NotFound(_)) {
-                        self.poison_after_maintenance_publish_failure();
+                    if matches!(err, MongrelError::NotFound(_)) || self.is_detached_mounted() {
+                        return Err(MongrelError::NotFound(format!(
+                            "table {} was dropped or replaced",
+                            self.table_id
+                        )));
                     }
+                    self.poison_after_maintenance_publish_failure();
                     return Err(err);
                 }
                 if !defer_index_checkpoint {
@@ -18158,12 +18162,14 @@ impl Table {
     /// databases should use [`crate::Database::set_table_ttl`] so the DDL is
     /// WAL-replicated.
     pub fn set_ttl(&mut self, column_name: &str, duration_nanos: u64) -> Result<()> {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
         self.ensure_writable()?;
         let policy = self.prepare_ttl_policy(column_name, duration_nanos)?;
         self.apply_ttl_policy_at(Some(policy), self.current_epoch())
     }
 
     pub fn clear_ttl(&mut self) -> Result<()> {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
         self.ensure_writable()?;
         self.apply_ttl_policy_at(None, self.current_epoch())
     }
@@ -18221,11 +18227,28 @@ impl Table {
                 return Err(MongrelError::Schema("invalid TTL policy".into()));
             }
         }
+        if self.is_detached_mounted() {
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                self.table_id
+            )));
+        }
+        let previous_ttl = self.ttl;
         self.ttl = policy;
         self.agg_cache = Arc::new(HashMap::new());
         self.clear_result_cache();
         let _ = std::fs::remove_dir_all(self.dir.join("_shadow"));
-        self.persist_manifest(epoch)
+        if let Err(err) = self.persist_manifest(epoch) {
+            if self.is_detached_mounted() {
+                self.ttl = previous_ttl;
+                return Err(MongrelError::NotFound(format!(
+                    "table {} was dropped or replaced",
+                    self.table_id
+                )));
+            }
+            return Err(err);
+        }
+        Ok(())
     }
 
     pub(crate) fn row_expired_at(&self, row: &Row, now_nanos: i64) -> bool {
@@ -20945,6 +20968,7 @@ impl Table {
     }
 
     pub fn alter_column(&mut self, column_name: &str, change: AlterColumn) -> Result<ColumnDef> {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
         self.ensure_writable()?;
         let previous_schema = self.schema.clone();
         let (column, schema) = self.prepare_alter_column(column_name, &change)?;
@@ -20996,6 +21020,7 @@ impl Table {
         default_value: Option<crate::schema::DefaultExpr>,
         requested_id: Option<u16>,
     ) -> Result<u16> {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
         self.ensure_writable()?;
         let previous_schema = self.schema.clone();
         let (column, schema) =
@@ -21064,6 +21089,7 @@ impl Table {
     /// Requires exactly one sorted run (call after `flush`). The index is
     /// rebuilt automatically on subsequent flushes.
     pub fn add_learned_range_index(&mut self, column_name: &str) -> Result<()> {
+        let _table_dir_pin = self.pin_active_mounted_table()?;
         self.ensure_writable()?;
         let cid = self
             .schema
@@ -21128,6 +21154,13 @@ impl Table {
     }
 
     fn checkpoint_standalone_schema_change(&mut self, previous_schema: Schema) -> Result<()> {
+        if self.is_detached_mounted() {
+            self.apply_altered_schema_prepared(previous_schema);
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                self.table_id
+            )));
+        }
         let mut schema_published = false;
         let schema_result = match self._root_guard.as_deref() {
             Some(root) => write_schema_durable_with_after(root, &self.schema, || {
@@ -21139,13 +21172,31 @@ impl Table {
         };
         if schema_result.is_err() && !schema_published {
             self.apply_altered_schema_prepared(previous_schema);
+            if self.is_detached_mounted() {
+                return Err(MongrelError::NotFound(format!(
+                    "table {} was dropped or replaced",
+                    self.table_id
+                )));
+            }
             return schema_result;
+        }
+        if self.is_detached_mounted() {
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                self.table_id
+            )));
         }
 
         let manifest_result = self.persist_manifest(self.current_epoch());
         match (schema_result, manifest_result) {
             (_, Ok(())) => Ok(()),
             (Ok(()), Err(error)) => {
+                if self.is_detached_mounted() {
+                    return Err(MongrelError::NotFound(format!(
+                        "table {} was dropped or replaced",
+                        self.table_id
+                    )));
+                }
                 self.poison_after_maintenance_publish_failure();
                 Err(MongrelError::DurableCommit {
                     epoch: self.current_epoch().0,
@@ -21155,6 +21206,12 @@ impl Table {
                 })
             }
             (Err(schema_error), Err(manifest_error)) => {
+                if self.is_detached_mounted() {
+                    return Err(MongrelError::NotFound(format!(
+                        "table {} was dropped or replaced",
+                        self.table_id
+                    )));
+                }
                 self.poison_after_maintenance_publish_failure();
                 Err(MongrelError::CommitOutcomeUnknown {
                     epoch: self.current_epoch().0,

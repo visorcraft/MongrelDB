@@ -403,6 +403,15 @@ impl Table {
             }
             return Err(MongrelError::Cancelled);
         }
+        if self.is_detached_mounted() {
+            if let Some((stage_name, _, _)) = staged_run {
+                let _ = self.remove_run_entry(Path::new(&stage_name));
+            }
+            return Err(MongrelError::NotFound(format!(
+                "table {} was dropped or replaced",
+                self.table_id()
+            )));
+        }
 
         // Publish the staged file before changing any live topology. A failed
         // rename or directory sync can leave only an unreferenced run file;
@@ -459,8 +468,11 @@ impl Table {
             }
             self.persist_manifest(maintenance_epoch)
         })() {
-            if matches!(error, MongrelError::NotFound(_)) {
-                return Err(error);
+            if matches!(error, MongrelError::NotFound(_)) || self.is_detached_mounted() {
+                return Err(MongrelError::NotFound(format!(
+                    "table {} was dropped or replaced",
+                    self.table_id()
+                )));
             }
             self.poison_after_maintenance_publish_failure();
             return Err(MongrelError::CommitOutcomeUnknown {

@@ -5114,8 +5114,7 @@ impl Database {
         column_id: u16,
         identity: &crate::embedding::EmbeddingProviderRef,
     ) -> Result<()> {
-        let tables = self.tables.read();
-        let Some(handle) = tables.get(&table_id) else {
+        let Some(handle) = self.tables.read().get(&table_id).cloned() else {
             return Ok(());
         };
         let table = handle.lock();
@@ -5680,10 +5679,10 @@ impl Database {
         // S1C-004: pin the pre-apply visible epoch for the duration of apply so
         // concurrent GC cannot reclaim versions a catch-up reader still needs.
         let replication_pins: Vec<crate::retention::PinGuard> = {
-            let tables = self.tables.read();
+            let handles: Vec<_> = self.tables.read().values().cloned().collect();
             let floor = Epoch(self.epoch.visible().0);
-            tables
-                .values()
+            handles
+                .into_iter()
                 .map(|handle| {
                     let t = handle.lock();
                     Arc::clone(t.pin_registry())
@@ -5737,7 +5736,7 @@ impl Database {
     /// at prepare — never after a decision commits, where a rejection would
     /// wedge the replicated apply stream.
     pub fn validate_staged_txn_writes(&self, staged: &[Vec<u8>]) -> Result<()> {
-        let tables = self.tables.read();
+        let tables = self.tables.read().clone();
         for payload in staged {
             match StagedTxnWrite::decode(payload)? {
                 StagedTxnWrite::Put { table_id, rows } => {
@@ -5920,6 +5919,10 @@ impl Database {
         record: &crate::catalog_cmds::CatalogCommandRecord,
     ) -> Result<crate::catalog_cmds::CatalogDelta> {
         let _operation = self.admit_operation()?;
+        // Wave 2 v7 P0-01: acquire the exclusive schema barrier BEFORE
+        // `ddl_lock` (matching `drop_table_with_state`) so replicated catalog
+        // commands serialize cleanly against DML transactions.
+        let _schema_barrier = self.acquire_schema_barrier_exclusive()?;
         let _g = self.ddl_lock.lock();
         let mut next_catalog = self.catalog.read().clone();
         let delta = next_catalog.apply_command(record)?;
@@ -5938,15 +5941,16 @@ impl Database {
             _ => None,
         };
         if let crate::catalog_cmds::CatalogDelta::TableDropped { table_id, .. } = &delta {
-            // Wave 2 v6 P0-A: hold `commit_lock` across replicated drop detach
-            // + `shared_wal` barrier + epoch advance so no in-flight mounted
-            // `commit_shared` / `wal_append_data` / `mark_flushed` can race
-            // past detachment.
-            let _commit = self.commit_lock.lock();
+            // Wave 2 v7 P0-01: remove from `self.tables` and detach BEFORE
+            // taking `commit_lock` so we never nest `commit_lock -> tables.write()`.
+            // Holding `commit_lock` + the `shared_wal` barrier afterwards still
+            // fences every in-flight mounted `commit_shared` / `wal_append_data` /
+            // `mark_flushed` before advancing the epoch watermark.
             let dropped = self.tables.write().remove(table_id);
             if let Some(dropped) = dropped {
                 dropped.detach();
             }
+            let _commit = self.commit_lock.lock();
             drop(self.shared_wal.lock());
             if let Some(referenced) = referenced_epoch {
                 self.epoch.advance_recovered(Epoch(referenced));
@@ -12076,7 +12080,10 @@ impl Database {
             }
         }
 
-        let tables = self.tables.read();
+        // Wave 2 v7 P0-01: snapshot handles and drop `self.tables.read()`
+        // before acquiring any `handle.lock()` so `self.tables` never sits
+        // above `table.lock()` in the lock hierarchy.
+        let tables = self.tables.read().clone();
         for (table_index, (table_id, indexes)) in puts_by_table.into_iter().enumerate() {
             commit_prepare_checkpoint(control, table_index)?;
             if let Some(handle) = tables.get(&table_id) {
@@ -14386,7 +14393,7 @@ impl Database {
                     Staged::Truncate | Staged::Update { .. } => {}
                 }
             }
-            let tables = self.tables.read();
+            let tables = self.tables.read().clone();
             for (table_index, (&table_id, &bytes)) in table_bytes.iter().enumerate() {
                 commit_prepare_checkpoint(control, table_index)?;
                 if bytes
@@ -14512,7 +14519,7 @@ impl Database {
                     indexes_by_table.entry(*table_id).or_default().push(index);
                 }
             }
-            let tables = self.tables.read();
+            let tables = self.tables.read().clone();
             for (table_index, (table_id, indexes)) in indexes_by_table.into_iter().enumerate() {
                 commit_prepare_checkpoint(control, table_index)?;
                 let handle = tables.get(&table_id).ok_or_else(|| {
@@ -14561,13 +14568,19 @@ impl Database {
                     matches!(staged, Staged::Put(_)).then_some(*table_id)
                 })
                 .collect();
-            let tables = self.tables.read();
             let mut handles = HashMap::with_capacity(table_ids.len());
-            for (table_index, table_id) in table_ids.into_iter().enumerate() {
+            {
+                let tables = self.tables.read();
+                for (table_index, table_id) in table_ids.into_iter().enumerate() {
+                    commit_prepare_checkpoint(control, table_index)?;
+                    let handle = tables.get(&table_id).ok_or_else(|| {
+                        MongrelError::NotFound(format!("table {table_id} not mounted"))
+                    })?;
+                    handles.insert(table_id, handle.clone());
+                }
+            }
+            for (table_index, (&table_id, handle)) in handles.iter().enumerate() {
                 commit_prepare_checkpoint(control, table_index)?;
-                let handle = tables.get(&table_id).ok_or_else(|| {
-                    MongrelError::NotFound(format!("table {table_id} not mounted"))
-                })?;
                 if put_table_ids.contains(&table_id) {
                     match control {
                         Some(control) => {
@@ -14576,7 +14589,6 @@ impl Database {
                         None => handle.lock().prepare_durable_publish()?,
                     }
                 }
-                handles.insert(table_id, handle.clone());
             }
             handles
         };
