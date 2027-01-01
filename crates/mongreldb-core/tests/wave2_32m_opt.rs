@@ -1046,6 +1046,28 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
             "detached handle must fail closed with NotFound on add_learned_range_index"
         );
     }
+    // Wave 2 v8 P2-02: prove none of the 5 retained-handle post-drop schema/TTL
+    // calls poisoned `race_db`.
+    race_db
+        .create_table("after_post_drop_mutators_ok", wave2_hybrid_schema(4))
+        .unwrap();
+    race_db
+        .transaction(|txn| {
+            txn.put(
+                "after_post_drop_mutators_ok",
+                make_row(
+                    2,
+                    1,
+                    None,
+                    unit_vec(4, 1),
+                    &[(1, 1.0)],
+                    b"still_healthy".to_vec(),
+                    b"u",
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
 
     // 11b. Wave 2 v7 P2-01: deterministic mid-publish compaction detachment.
     //      Drop the table AND run `db.gc()` inside `compact_controlled`'s
@@ -1146,10 +1168,11 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
             .unwrap();
     }
 
-    // 11c. Wave 2 v7 P0-01 + P2-01: 3-thread deterministic watchdog test racing
-    //      `apply_replicated_catalog_command(DropTable)` against mounted
+    // 11c. Wave 2 v7/v8 P0-01 + P2-01: 3-thread deterministic watchdog test
+    //      racing `apply_replicated_catalog_command(DropTable)` against mounted
     //      `handle.lock().commit()` AND `Database::transaction` filling an
-    //      `AUTO_INCREMENT` column (previously could form a 3-thread lock cycle).
+    //      `AUTO_INCREMENT` column on the SAME table (directly exercising the
+    //      v6 `W -> D -> T -> W` lock-order cycle).
     {
         let cycle_dir = tempdir().unwrap();
         let cycle_db = Arc::new(Database::create(cycle_dir.path()).unwrap());
@@ -1180,11 +1203,10 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
             colocation: vec![],
             constraints: Default::default(),
         };
-        cycle_db.create_table("auto_tbl", auto_inc_schema).unwrap();
         cycle_db
-            .create_table("rep_victim", wave2_hybrid_schema(4))
+            .create_table("auto_victim", auto_inc_schema)
             .unwrap();
-        let victim_handle = cycle_db.table("rep_victim").unwrap();
+        let victim_handle = cycle_db.table("auto_victim").unwrap();
         let start_barrier = Arc::new(Barrier::new(3));
         let (done_tx, done_rx) = std::sync::mpsc::channel();
 
@@ -1196,15 +1218,7 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
                 b.wait();
                 for i in 1..=64i64 {
                     let mut g = h.lock();
-                    match g.put(make_row(
-                        i,
-                        1,
-                        None,
-                        unit_vec(4, i as usize),
-                        &[(1, 1.0)],
-                        b"mounted".to_vec(),
-                        b"u",
-                    )) {
+                    match g.put(vec![(2, Value::Int64(i))]) {
                         Err(MongrelError::NotFound(_)) => break,
                         Err(other) => panic!("unexpected mounted put error: {other:?}"),
                         Ok(_) => {}
@@ -1225,12 +1239,14 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
             std::thread::spawn(move || {
                 b.wait();
                 for i in 1..=64i64 {
-                    db_ref
-                        .transaction(|txn| {
-                            txn.put("auto_tbl", vec![(2, Value::Int64(i))])?;
-                            Ok(())
-                        })
-                        .unwrap();
+                    match db_ref.transaction(|txn| {
+                        txn.put("auto_victim", vec![(2, Value::Int64(1000 + i))])?;
+                        Ok(())
+                    }) {
+                        Ok(_) | Err(MongrelError::Conflict(_)) => {}
+                        Err(MongrelError::NotFound(_)) => break,
+                        Err(other) => panic!("unexpected auto_inc txn error: {other:?}"),
+                    }
                 }
                 let _ = tx.send("auto_inc");
             })
@@ -1245,7 +1261,7 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
                 let drop_rec = mongreldb_core::catalog_cmds::CatalogCommandRecord::next(
                     &cat_snap,
                     mongreldb_core::catalog_cmds::CatalogCommand::DropTable {
-                        name: "rep_victim".into(),
+                        name: "auto_victim".into(),
                         at_epoch: db_ref.visible_epoch().0.saturating_add(1),
                     },
                 );
@@ -1267,7 +1283,26 @@ fn p1_2_shared_read_generation_cache_concurrency_invalidation_and_gc_pins() {
             victim_handle.read_generation_with_context(None),
             Err(MongrelError::NotFound(_))
         ));
-        assert_eq!(cycle_db.table("auto_tbl").unwrap().read().count(), 64);
+        cycle_db
+            .create_table("after_cycle_ok", wave2_hybrid_schema(4))
+            .unwrap();
+        cycle_db
+            .transaction(|txn| {
+                txn.put(
+                    "after_cycle_ok",
+                    make_row(
+                        1,
+                        1,
+                        None,
+                        unit_vec(4, 0),
+                        &[(1, 1.0)],
+                        b"healthy".to_vec(),
+                        b"u",
+                    ),
+                )?;
+                Ok(())
+            })
+            .unwrap();
     }
 
     // 12. Wave 2 v5 P1-01 / P2-03: replicated `DropTable` carrying

@@ -21181,6 +21181,7 @@ impl Table {
             return schema_result;
         }
         if self.is_detached_mounted() {
+            self.apply_altered_schema_prepared(previous_schema);
             return Err(MongrelError::NotFound(format!(
                 "table {} was dropped or replaced",
                 self.table_id
@@ -21192,6 +21193,7 @@ impl Table {
             (_, Ok(())) => Ok(()),
             (Ok(()), Err(error)) => {
                 if self.is_detached_mounted() {
+                    self.apply_altered_schema_prepared(previous_schema);
                     return Err(MongrelError::NotFound(format!(
                         "table {} was dropped or replaced",
                         self.table_id
@@ -21207,6 +21209,7 @@ impl Table {
             }
             (Err(schema_error), Err(manifest_error)) => {
                 if self.is_detached_mounted() {
+                    self.apply_altered_schema_prepared(previous_schema);
                     return Err(MongrelError::NotFound(format!(
                         "table {} was dropped or replaced",
                         self.table_id
