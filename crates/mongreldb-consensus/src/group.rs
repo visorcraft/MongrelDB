@@ -51,8 +51,12 @@ use crate::identity::{
 };
 use crate::network::{RaftTransport, TransportNetworkFactory};
 use crate::read::{ReadConsistency, ReadConsistencyError, ReadWatermark};
-use crate::state_machine::{ApplySink, CommitTsObserver, MongrelStateMachine, SharedStateMachine};
-use crate::storage::{LeaderDiskDrop, MongrelLogStore, SharedLog, StorageConfig};
+use crate::state_machine::{
+    ApplySink, CommitTsObserver, LocalRestoreError, MongrelStateMachine, SharedStateMachine,
+};
+use crate::storage::{
+    CheckedEntries, LeaderDiskDrop, MongrelLogStore, SharedLog, StorageConfig, StoreError,
+};
 use mongreldb_log::commit_log::{ExecutionControl, LogPosition};
 use mongreldb_log::envelope::CommandEnvelope;
 use mongreldb_types::hlc::{HlcClock, HlcTimestamp, WallClockSource};
@@ -262,6 +266,80 @@ pub struct GroupMetrics {
     pub millis_since_quorum_ack: Option<u64>,
 }
 
+/// Mutually exclusive lifecycle states preventing out-of-band local snapshot
+/// restoration from diverging from OpenRaft's active membership/log state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupLifecycle {
+    /// Fresh handle with no durable Raft state and no local restore yet.
+    Uninitialized,
+    /// Opened with existing durable Raft state or entered `bootstrap()`;
+    /// out-of-band local snapshot installation is permanently forbidden.
+    Active,
+    /// Restored out-of-band via [`ConsensusGroup::install_snapshot`];
+    /// transport is detached and `bootstrap()` / live Raft operations are
+    /// forbidden until the node is closed and reopened from disk.
+    LocallyRestored,
+    /// Group has entered graceful shutdown; transport is detached and must
+    /// never be reattached by any concurrent restoration error path.
+    Closed,
+}
+
+/// Replayable structured shutdown outcome preserving the exact error category
+/// and storage I/O details across concurrent and repeated `shutdown()` calls.
+#[derive(Clone)]
+enum CachedShutdownError {
+    Raft(String),
+    StoreIo {
+        path: PathBuf,
+        verb: &'static str,
+        kind: std::io::ErrorKind,
+        message: String,
+    },
+    StoreCorrupt {
+        path: PathBuf,
+        reason: String,
+    },
+}
+
+impl CachedShutdownError {
+    fn from_consensus_error(err: &ConsensusError) -> Self {
+        match err {
+            ConsensusError::Store(StoreError::Io { path, verb, source }) => Self::StoreIo {
+                path: path.clone(),
+                verb,
+                kind: source.kind(),
+                message: source.to_string(),
+            },
+            ConsensusError::Store(StoreError::Corrupt { path, reason }) => Self::StoreCorrupt {
+                path: path.clone(),
+                reason: reason.clone(),
+            },
+            ConsensusError::Raft(msg) => Self::Raft(msg.clone()),
+            other => Self::Raft(other.to_string()),
+        }
+    }
+
+    fn to_consensus_error(&self) -> ConsensusError {
+        match self {
+            Self::Raft(msg) => ConsensusError::Raft(msg.clone()),
+            Self::StoreIo {
+                path,
+                verb,
+                kind,
+                message,
+            } => ConsensusError::Store(StoreError::Io {
+                path: path.clone(),
+                verb,
+                source: std::io::Error::new(*kind, message.clone()),
+            }),
+            Self::StoreCorrupt { path, reason } => ConsensusError::Store(StoreError::Corrupt {
+                path: path.clone(),
+                reason: reason.clone(),
+            }),
+        }
+    }
+}
+
 /// One member of a replicated consensus group.
 pub struct ConsensusGroup<T: RaftTransport> {
     config: GroupConfig,
@@ -272,6 +350,30 @@ pub struct ConsensusGroup<T: RaftTransport> {
     /// The group commit-timestamp clock; shared with the state machine so
     /// every applied commit timestamp advances it (spec section 8.2).
     hlc: Arc<HlcClock>,
+    /// Wall-clock source shared with [`Self::hlc`] (used for fail-closed skew
+    /// validation of caller-supplied minimum commit timestamps).
+    wall: WallClockSource,
+    /// Serializes `(leader check, HLC commit-ts stamp, Raft FIFO enqueue)`
+    /// across concurrent `propose*` / `propose_leader_durable*` callers while
+    /// releasing the lock before awaiting quorum commit / fsync / apply.
+    ///
+    /// Stores the last successfully enqueued commit timestamp so even if
+    /// `HlcClock::now()` saturates at `logical == u32::MAX` before OpenRaft
+    /// appends the prior entry to `SharedLog`, the next proposal still rolls
+    /// forward strictly above the last enqueued timestamp.
+    ///
+    /// This preserves strict HLC monotonicity along committed Raft log order
+    /// without serializing across replication RTT: concurrent proposals still
+    /// pipeline in flight and batch inside openraft's `BatchRaftMsgReceiver`.
+    propose_sequencer: tokio::sync::Mutex<Option<HlcTimestamp>>,
+    /// Serializes local out-of-band snapshot installation against `bootstrap`
+    /// and tracks mutually exclusive lifecycle transitions so neither ordering
+    /// can diverge OpenRaft's internal state from the state machine.
+    lifecycle: std::sync::Mutex<GroupLifecycle>,
+    /// Serializes concurrent/repeated `shutdown()` calls and caches the final
+    /// structured outcome so later callers await completion and observe the
+    /// exact error category and I/O details instead of receiving a false `Ok(())`.
+    shutdown_gate: tokio::sync::Mutex<Option<Result<(), CachedShutdownError>>>,
     closed: AtomicBool,
 }
 
@@ -304,6 +406,7 @@ impl<T: RaftTransport> ConsensusGroup<T> {
         // fail-closed; the apply stream itself never fails on observation.
         let commit_ts_observer: CommitTsObserver = {
             let hlc = hlc.clone();
+            let wall = wall.clone();
             Arc::new(move |commit_ts: HlcTimestamp| {
                 if commit_ts.physical_micros > wall() {
                     let _ = hlc.observe(commit_ts);
@@ -319,6 +422,21 @@ impl<T: RaftTransport> ConsensusGroup<T> {
             Some(commit_ts_observer),
         )?;
         let sm = state_machine.shared();
+        // Durably repair any legacy pre-patch AppliedRecord checkpoint or
+        // CURRENT snapshot whose `last_applied_commit_ts` lagged behind an
+        // already-applied retained log entry (e.g. a trailing duplicate retry)
+        // before Raft starts serving reads, snapshots, or log purges.
+        sm.repair_applied_commit_ts_floor(&shared_log)?;
+        let initial_lifecycle = if log_store.has_hard_state()?
+            || shared_log.last_log_id()?.is_some()
+            || shared_log.last_purged_log_id()?.is_some()
+            || sm.has_membership()?
+            || sm.applied_position() != LogPosition::ZERO
+        {
+            GroupLifecycle::Active
+        } else {
+            GroupLifecycle::Uninitialized
+        };
         let raft_config = config.openraft_config()?;
         let factory = TransportNetworkFactory::new(transport.clone(), config.node_id);
         let raft = MongrelRaft::new(
@@ -333,6 +451,10 @@ impl<T: RaftTransport> ConsensusGroup<T> {
         transport.attach(config.node_id, raft.clone());
         Ok(ConsensusGroup {
             hlc,
+            wall,
+            propose_sequencer: tokio::sync::Mutex::new(None),
+            lifecycle: std::sync::Mutex::new(initial_lifecycle),
+            shutdown_gate: tokio::sync::Mutex::new(None),
             config,
             raft,
             transport,
@@ -349,6 +471,26 @@ impl<T: RaftTransport> ConsensusGroup<T> {
         &self,
         members: BTreeMap<RaftNodeId, BasicNode>,
     ) -> Result<(), ConsensusError> {
+        self.ensure_open()?;
+        {
+            let mut lifecycle = self.lifecycle.lock().map_err(|_| {
+                ConsensusError::Raft("consensus group lifecycle lock poisoned".to_owned())
+            })?;
+            match *lifecycle {
+                GroupLifecycle::Closed => return Err(ConsensusError::Closed),
+                GroupLifecycle::LocallyRestored => {
+                    return Err(ConsensusError::InvalidRequest(
+                        "cannot bootstrap a group after local snapshot installation; \
+                         close and reopen the node from disk first"
+                            .to_owned(),
+                    ));
+                }
+                GroupLifecycle::Uninitialized => {
+                    *lifecycle = GroupLifecycle::Active;
+                }
+                GroupLifecycle::Active => {}
+            }
+        }
         self.raft
             .initialize(members)
             .await
@@ -406,7 +548,18 @@ impl<T: RaftTransport> ConsensusGroup<T> {
         if self.closed.load(Ordering::Acquire) {
             return Err(ConsensusError::Closed);
         }
-        Ok(())
+        let lifecycle = self.lifecycle.lock().map_err(|_| {
+            ConsensusError::Raft("consensus group lifecycle lock poisoned".to_owned())
+        })?;
+        match *lifecycle {
+            GroupLifecycle::Closed => Err(ConsensusError::Closed),
+            GroupLifecycle::LocallyRestored => Err(ConsensusError::InvalidRequest(
+                "consensus group was restored locally from a snapshot; \
+                 close and reopen the node from disk before resuming raft operations"
+                    .to_owned(),
+            )),
+            GroupLifecycle::Uninitialized | GroupLifecycle::Active => Ok(()),
+        }
     }
 
     fn check_control(&self, control: &ExecutionControl) -> Result<(), ConsensusError> {
@@ -419,58 +572,172 @@ impl<T: RaftTransport> ConsensusGroup<T> {
         })
     }
 
-    /// Stamps the commit timestamp for a new proposal (spec section 8.2):
-    /// `next_after(max(local now, commit floor))`, so the leader never stamps
-    /// at or below a commit timestamp it already knows — across failovers,
-    /// backward clock steps, and restarts. The skew guard (`HlcClock::now`)
-    /// still gates allocation; the floor only ever raises the result.
-    fn stamp_commit_ts(&self) -> Result<HlcTimestamp, ConsensusError> {
-        let floor = self.commit_ts_floor()?;
-        let now = self
-            .hlc
-            .now()
-            .map_err(|e| ConsensusError::Clock(e.to_string()))?;
-        Ok(match floor {
-            Some(floor) if floor >= now => self.hlc.next_after(floor),
-            _ => now,
+    /// Returns the committed leader id if this node is currently the leader,
+    /// or [`ConsensusError::NotLeader`] / [`ConsensusError::Closed`] /
+    /// [`ConsensusError::Raft`] otherwise.
+    ///
+    /// Fast path reads the metrics watch without a channel round-trip; only
+    /// when metrics do not currently show this node as leader does it fall
+    /// back to querying `RaftCore` directly (handling both brand-new elections
+    /// before `flush_metrics` publishes and accurate non-leader hints).
+    async fn current_committed_leader(
+        &self,
+        control: &ExecutionControl,
+    ) -> Result<openraft::type_config::alias::CommittedLeaderIdOf<MongrelRaftConfig>, ConsensusError>
+    {
+        {
+            let metrics_rx = self.raft.metrics();
+            let metrics = metrics_rx.borrow_watched();
+            if let Err(fatal) = &metrics.running_state {
+                return Err(map_fatal(fatal.clone()));
+            }
+        }
+        if let Ok(leader) = self.raft.as_leader() {
+            return Ok(leader.to_committed_leader_id());
+        }
+        let local_id = self.config.node_id;
+        let state_result = await_with_control(
+            control,
+            self.raft.with_raft_state(move |st| {
+                let vote = st.vote_ref();
+                if vote.is_committed() {
+                    let leader_id = *vote.leader_id();
+                    if leader_id.node_id == local_id {
+                        return Ok(leader_id);
+                    }
+                    return Err(Some(leader_id.node_id));
+                }
+                Err(None)
+            }),
+        )
+        .await?
+        .map_err(map_fatal)?;
+        state_result.map_err(|leader| ConsensusError::NotLeader {
+            leader: leader.or_else(|| self.other_leader()),
         })
     }
 
-    /// The highest commit timestamp a new stamp must exceed: the persisted
-    /// last-applied commit timestamp (the durable floor, surviving restarts),
-    /// raised by any command timestamp in the local log above the applied
-    /// index. The tail covers entries a previous leader replicated (and
-    /// possibly quorum-committed) that this node applies *before* its own
-    /// proposals: without it, a freshly elected leader whose apply lags
-    /// could stamp below such an entry and regress the applied watermark in
-    /// log order (review M1). Keeping every stamp above the whole local log
-    /// is also the inductive step that keeps log-order commit timestamps
-    /// monotonic cluster-wide.
-    fn commit_ts_floor(&self) -> Result<Option<HlcTimestamp>, ConsensusError> {
-        let record = self.sm.applied_record()?;
-        let mut floor = record.last_applied_commit_ts;
-        let applied_index = record
-            .last_applied
-            .as_ref()
-            .map_or(0, |log_id| log_id.index);
-        let last_log_index = self
-            .raft
-            .metrics()
-            .borrow_watched()
-            .last_log_index
-            .unwrap_or(0);
-        if last_log_index > applied_index {
-            let span = usize::try_from(last_log_index - applied_index).unwrap_or(usize::MAX);
-            let tail = self
-                .shared_log
-                .read_entries(applied_index + 1, last_log_index + 1, span)?;
-            for entry in &tail {
-                if let openraft::EntryPayload::Normal(command) = &entry.payload {
-                    if let Some(commit_ts) = command.commit_ts() {
-                        floor = Some(floor.map_or(commit_ts, |known| known.max(commit_ts)));
+    /// Maps a dropped client-write responder back to `RaftCore`'s terminal
+    /// state (mirroring `openraft::RaftInner::recv_msg`), distinguishing
+    /// storage/protocol fatal errors from graceful shutdown and unexplained
+    /// responder loss while respecting both `control`'s deadline and
+    /// cooperative cancellation.
+    async fn responder_dropped_error(&self, control: &ExecutionControl) -> ConsensusError {
+        if let Err(err) = self.check_control(control) {
+            return err;
+        }
+        let mut rx = self.raft.metrics();
+        if let Err(fatal) = rx.borrow_watched().running_state.clone() {
+            return map_fatal(fatal);
+        }
+        let observe = async {
+            loop {
+                if let Err(fatal) = rx.borrow_watched().running_state.clone() {
+                    return map_fatal(fatal);
+                }
+                if rx.changed().await.is_err() {
+                    return if self.closed.load(Ordering::Acquire) {
+                        ConsensusError::Closed
+                    } else {
+                        ConsensusError::Raft(
+                            "raft core stopped unexpectedly without reporting a fatal error"
+                                .to_owned(),
+                        )
+                    };
+                }
+            }
+        };
+        tokio::select! {
+            biased;
+            fired = wait_control(control) => fired,
+            diag = tokio::time::timeout(Duration::from_millis(500), observe) => match diag {
+                Ok(err) => err,
+                Err(_) => {
+                    if self.closed.load(Ordering::Acquire) {
+                        ConsensusError::Closed
+                    } else {
+                        ConsensusError::Raft(
+                            "raft write responder dropped while raft core was still running"
+                                .to_owned(),
+                        )
                     }
                 }
             }
+        }
+    }
+
+    /// Stamps the commit timestamp for a new proposal (spec section 8.2):
+    /// atomically allocates strictly above
+    /// `max(local now, trusted commit floor, last_enqueued, min_commit_ts)`
+    /// via [`HlcClock::allocate_after_checked`], validating BOTH caller
+    /// headroom and the actual final candidate timestamp against
+    /// `hlc_max_skew` and `u64::MAX` saturation **before** mutating `self.hlc`.
+    ///
+    /// A rejected allocation never mutates `self.hlc` or poisons
+    /// `max_observed_skew`: once physical time advances back within
+    /// `hlc_max_skew`, subsequent allocations recover cleanly.
+    ///
+    /// Callers must hold [`Self::propose_sequencer`] across both stamping and
+    /// enqueuing into openraft's FIFO `tx_api` channel so Raft log order
+    /// strictly matches commit-timestamp order.
+    fn stamp_commit_ts(
+        &self,
+        min_commit_ts: Option<HlcTimestamp>,
+        last_enqueued: Option<HlcTimestamp>,
+    ) -> Result<HlcTimestamp, ConsensusError> {
+        let mut floor = merge_max_ts(self.commit_ts_floor()?, last_enqueued);
+        if let Some(min_ts) = min_commit_ts {
+            let wall = (self.wall)();
+            let (cand_phys, cand_logical) = next_hlc_components(min_ts).ok_or_else(|| {
+                ConsensusError::Clock(format!("minimum commit timestamp {min_ts} saturates HLC"))
+            })?;
+            // Require at least 1 tick of logical headroom at the skew boundary
+            // so a caller cannot jump straight to `(wall + max_skew, u32::MAX)`
+            // in one call.
+            let headroom_phys = if cand_logical == u32::MAX {
+                cand_phys.checked_add(1).ok_or_else(|| {
+                    ConsensusError::Clock(format!(
+                        "minimum commit timestamp {min_ts} leaves no HLC rollover headroom"
+                    ))
+                })?
+            } else {
+                cand_phys
+            };
+            if headroom_phys > wall {
+                let skew = Duration::from_micros(headroom_phys - wall);
+                if skew > self.config.hlc_max_skew {
+                    return Err(ConsensusError::Clock(format!(
+                        "minimum commit timestamp {min_ts} exceeds configured max skew {:?} (skew {skew:?})",
+                        self.config.hlc_max_skew
+                    )));
+                }
+            }
+            floor = merge_max_ts(floor, Some(min_ts));
+        }
+        self.hlc
+            .allocate_after_checked(floor)
+            .map_err(|e| ConsensusError::Clock(e.to_string()))
+    }
+
+    /// The highest commit timestamp a new stamp must exceed: the persisted
+    /// last-applied commit timestamp (the durable floor, surviving restarts)
+    /// combined with the O(1) maximum commit timestamp tracked across all
+    /// retained and purged entries in `SharedLog`.
+    ///
+    /// Reading `SharedLog::max_commit_ts_info()` covers both unapplied entries
+    /// replicated from a previous leader and any already-applied retained
+    /// entries (recovering legacy checkpoints written before duplicate retries
+    /// updated `last_applied_commit_ts`). Neither call performs disk I/O or
+    /// blocks on `fsync` / `ApplySink::apply`.
+    fn commit_ts_floor(&self) -> Result<Option<HlcTimestamp>, ConsensusError> {
+        let (applied_index_before, applied_ts_before) = self.sm.applied_watermark()?;
+        let (last_purged_index, log_max) = self.shared_log.max_commit_ts_info()?;
+        let mut floor = merge_max_ts(applied_ts_before, log_max);
+        // If a snapshot install or purge advanced past our first watermark
+        // read, fold in the updated applied watermark (persisted before purge).
+        if last_purged_index.is_some_and(|purged| purged > applied_index_before) {
+            let (_, applied_ts_after) = self.sm.applied_watermark()?;
+            floor = merge_max_ts(floor, applied_ts_after);
         }
         Ok(floor)
     }
@@ -478,30 +745,93 @@ impl<T: RaftTransport> ConsensusGroup<T> {
     /// Proposes one command and waits until it is committed and applied
     /// (quorum durability; spec section 11.3). The leader stamps the commit
     /// timestamp from the group HLC clock before replication so every replica
-    /// applies the identical value; the stamp is never below the commit
-    /// floor (see [`Self::commit_ts_floor`]), keeping commit timestamps
-    /// monotonic across leader failover (spec section 8.2).
+    /// applies the identical value; stamping and FIFO enqueue into openraft
+    /// are serialized atomically under [`Self::propose_sequencer`] while
+    /// releasing the lock before awaiting quorum replication, preserving both
+    /// strict log-order HLC monotonicity and pipelined WAN concurrency
+    /// (spec section 8.2).
+    ///
+    /// Note on cancellation: `control` is checked immediately before enqueuing
+    /// so an already-expired deadline or already-fired cancellation never
+    /// submits a new command. Once enqueued into openraft, cancellation or
+    /// deadline expiration ends local waiting with an ambiguous outcome (the
+    /// command may still commit in the background).
     pub async fn propose(
         &self,
         kind: CommandKind,
         envelope: CommandEnvelope,
         control: &ExecutionControl,
     ) -> Result<GroupCommitReceipt, ConsensusError> {
+        self.propose_inner(kind, envelope, None, control).await
+    }
+
+    /// Like [`Self::propose`], additionally guaranteeing the stamped commit
+    /// timestamp is strictly greater than `min_commit_ts` (e.g. a transaction's
+    /// highest participant read timestamp; spec section 8.2).
+    pub async fn propose_with_min_ts(
+        &self,
+        kind: CommandKind,
+        envelope: CommandEnvelope,
+        min_commit_ts: HlcTimestamp,
+        control: &ExecutionControl,
+    ) -> Result<GroupCommitReceipt, ConsensusError> {
+        self.propose_inner(kind, envelope, Some(min_commit_ts), control)
+            .await
+    }
+
+    async fn propose_inner(
+        &self,
+        kind: CommandKind,
+        envelope: CommandEnvelope,
+        min_commit_ts: Option<HlcTimestamp>,
+        control: &ExecutionControl,
+    ) -> Result<GroupCommitReceipt, ConsensusError> {
         self.ensure_open()?;
         self.check_control(control)?;
         envelope.verify()?;
-        let commit_ts = self.stamp_commit_ts()?;
         let command_id = envelope.command_id;
-        let command = ReplicatedCommand::new(kind, envelope, commit_ts);
 
-        let write = self.raft.client_write(command);
-        let response = match remaining(control) {
-            Some(deadline) => tokio::time::timeout(deadline, write)
-                .await
-                .map_err(|_| ConsensusError::DeadlineExceeded)?,
-            None => write.await,
-        }
-        .map_err(|err| map_client_write_error(err, self.other_leader()))?;
+        let (commit_ts, complete_rx) = {
+            let mut last_enqueued =
+                await_with_control(control, self.propose_sequencer.lock()).await?;
+            self.ensure_open()?;
+            self.check_control(control)?;
+            let expected_leader = self.current_committed_leader(control).await?;
+            let commit_ts = self.stamp_commit_ts(min_commit_ts, *last_enqueued)?;
+            // Recheck control right before submission so expiration or
+            // cancellation during preparation never enqueues a new write.
+            self.check_control(control)?;
+            let command = ReplicatedCommand::new(kind, envelope, commit_ts);
+            let (responder, complete_rx) = openraft::impls::ProgressResponder::<
+                MongrelRaftConfig,
+                openraft::raft::ClientWriteResult<MongrelRaftConfig>,
+            >::complete_only();
+            await_with_control(
+                control,
+                self.raft
+                    .write(command)
+                    .with_leader(expected_leader)
+                    .responder(responder),
+            )
+            .await?
+            .map_err(map_fatal)?;
+            *last_enqueued = merge_max_ts(*last_enqueued, Some(commit_ts));
+            let _ = mongreldb_fault::inject("raft.propose.enqueued");
+            (commit_ts, complete_rx)
+        };
+
+        let write_result = await_with_control(control, complete_rx).await?;
+        let response = match write_result {
+            Ok(Ok(response)) => response,
+            Ok(Err(write_error)) => {
+                return Err(map_client_write_api_error(
+                    write_error,
+                    self.config.node_id,
+                    self.other_leader(),
+                ));
+            }
+            Err(_) => return Err(self.responder_dropped_error(control).await),
+        };
 
         Ok(GroupCommitReceipt {
             position: log_position_of(&response.log_id),
@@ -526,7 +856,7 @@ impl<T: RaftTransport> ConsensusGroup<T> {
                 .map_err(|_| ConsensusError::DeadlineExceeded)?,
             None => write.await,
         }
-        .map_err(|err| map_client_write_error(err, self.other_leader()))?;
+        .map_err(|err| map_client_write_error(err, self.config.node_id, self.other_leader()))?;
         Ok(GroupCommitReceipt {
             position: log_position_of(&response.log_id),
             commit_ts: HlcTimestamp::ZERO,
@@ -536,7 +866,8 @@ impl<T: RaftTransport> ConsensusGroup<T> {
     }
 
     /// Leader-local-durable propose (spec section 11.3, S2C): registers an
-    /// fsync completion waiter keyed by the command id, submits the command
+    /// fsync completion waiter bound to this exact proposal (`command_id`,
+    /// `expected_leader`, and leader-stamped `commit_ts`), submits the command
     /// fire-and-forget, and races the post-fsync signal against quorum
     /// commit/apply and the caller's [`ExecutionControl`].
     ///
@@ -544,53 +875,92 @@ impl<T: RaftTransport> ConsensusGroup<T> {
     /// [`LeaderDiskReceipt`] for the honesty contract. Leadership is
     /// enforced by the raft write path itself: a non-leader's fire-and-
     /// forget write is answered with [`ConsensusError::NotLeader`] by the
-    /// raft core, and waiters are keyed only to commands proposed in the
-    /// current term (conflicting old-term entries are truncated, failing
-    /// their waiters with [`LeaderDiskDrop::Truncated`]).
+    /// raft core, and waiters bind strictly to entries matching the expected
+    /// leader term and commit timestamp (conflicting old-term entries are
+    /// truncated, failing their waiters with [`LeaderDiskDrop::Truncated`]).
     pub async fn propose_leader_durable(
         &self,
         kind: CommandKind,
         envelope: CommandEnvelope,
         control: &ExecutionControl,
     ) -> Result<LeaderDiskReceipt, ConsensusError> {
+        self.propose_leader_durable_inner(kind, envelope, None, control)
+            .await
+    }
+
+    /// Like [`Self::propose_leader_durable`], additionally guaranteeing the
+    /// stamped commit timestamp is strictly greater than `min_commit_ts`
+    /// (spec section 8.2).
+    pub async fn propose_leader_durable_with_min_ts(
+        &self,
+        kind: CommandKind,
+        envelope: CommandEnvelope,
+        min_commit_ts: HlcTimestamp,
+        control: &ExecutionControl,
+    ) -> Result<LeaderDiskReceipt, ConsensusError> {
+        self.propose_leader_durable_inner(kind, envelope, Some(min_commit_ts), control)
+            .await
+    }
+
+    async fn propose_leader_durable_inner(
+        &self,
+        kind: CommandKind,
+        envelope: CommandEnvelope,
+        min_commit_ts: Option<HlcTimestamp>,
+        control: &ExecutionControl,
+    ) -> Result<LeaderDiskReceipt, ConsensusError> {
         self.ensure_open()?;
         self.check_control(control)?;
-        // Review N10: refuse non-leaders before registering a LeaderDisk
-        // waiter. A follower that accepted the same command id via
-        // replication could otherwise surface a LeaderDisk receipt whose
-        // durability is honest (local fsync) but not "leader-local".
-        {
-            let metrics = self.raft.metrics().borrow_watched().clone();
-            if metrics.current_leader != Some(self.config.node_id) {
-                return Err(ConsensusError::NotLeader {
-                    leader: metrics.current_leader,
-                });
-            }
-        }
         envelope.verify()?;
-        let commit_ts = self.stamp_commit_ts()?;
         let command_id = envelope.command_id;
-        let command = ReplicatedCommand::new(kind, envelope, commit_ts);
 
-        // Register before proposing so the append cannot bind ahead of the
-        // registration; the signal itself fires strictly post-fsync.
-        let mut fsync_rx = self.shared_log.register_leader_disk_waiter(command_id)?;
-        let (responder, mut ff_rx) = openraft::impls::ProgressResponder::<
-            MongrelRaftConfig,
-            openraft::raft::ClientWriteResult<MongrelRaftConfig>,
-        >::complete_only();
-        if let Err(fatal) = self.raft.client_write_ff(command, Some(responder)).await {
-            self.shared_log.deregister_leader_disk_waiter(command_id);
-            return Err(map_fatal(fatal));
-        }
+        let (commit_ts, mut waiter_guard, mut fsync_rx, mut ff_rx) = {
+            let mut last_enqueued =
+                await_with_control(control, self.propose_sequencer.lock()).await?;
+            self.ensure_open()?;
+            self.check_control(control)?;
+            // Review N10: refuse non-leaders before registering a LeaderDisk
+            // waiter. A follower that accepted the same command id via
+            // replication could otherwise surface a LeaderDisk receipt whose
+            // durability is honest (local fsync) but not "leader-local".
+            let expected_leader = self.current_committed_leader(control).await?;
+            let commit_ts = self.stamp_commit_ts(min_commit_ts, *last_enqueued)?;
+            // Recheck control immediately before waiter registration and
+            // enqueue so already-expired / cancelled callers never submit.
+            self.check_control(control)?;
+            let command = ReplicatedCommand::new(kind, envelope, commit_ts);
+
+            // Register before proposing so the append cannot bind ahead of the
+            // registration; the guard deregisters only this generation on any
+            // early return, timeout, or external task drop.
+            let (waiter_guard, fsync_rx) = self
+                .shared_log
+                .register_leader_disk_waiter_for_proposal(command_id, expected_leader, commit_ts)?;
+            let (responder, ff_rx) = openraft::impls::ProgressResponder::<
+                MongrelRaftConfig,
+                openraft::raft::ClientWriteResult<MongrelRaftConfig>,
+            >::complete_only();
+            await_with_control(
+                control,
+                self.raft
+                    .write(command)
+                    .with_leader(expected_leader)
+                    .responder(responder),
+            )
+            .await?
+            .map_err(map_fatal)?;
+            *last_enqueued = merge_max_ts(*last_enqueued, Some(commit_ts));
+            let _ = mongreldb_fault::inject("raft.propose.enqueued");
+            (commit_ts, waiter_guard, fsync_rx, ff_rx)
+        };
 
         tokio::select! {
             biased;
             // Quorum commit + apply landing first upgrades the receipt to
-            // quorum strength (never weaker than asked). Dropping the fsync
-            // receiver leaves the (unbound-or-bound) waiter to be reaped.
+            // quorum strength (never weaker than asked). Dropping the guard
+            // deregisters only this generation without disturbing newer retries.
             ff = &mut ff_rx => {
-                self.shared_log.deregister_leader_disk_waiter(command_id);
+                drop(waiter_guard);
                 match ff {
                     Ok(Ok(response)) => Ok(LeaderDiskReceipt {
                         position: log_position_of(&response.log_id),
@@ -598,17 +968,20 @@ impl<T: RaftTransport> ConsensusGroup<T> {
                         command_id,
                         quorum_committed: true,
                     }),
-                    Ok(Err(write_error)) => {
-                        Err(map_client_write_api_error(write_error, self.other_leader()))
-                    }
+                    Ok(Err(write_error)) => Err(map_client_write_api_error(
+                        write_error,
+                        self.config.node_id,
+                        self.other_leader(),
+                    )),
                     // The raft core stopped without answering.
-                    Err(_) => Err(ConsensusError::Closed),
+                    Err(_) => Err(self.responder_dropped_error(control).await),
                 }
             }
             // The entry is durable on the leader's disk. The fire-and-forget
             // receiver is dropped: the entry still commits (or is truncated
             // on leader loss) normally — only the waiting ends here.
             signal = &mut fsync_rx => {
+                waiter_guard.disarm();
                 match signal {
                     Ok(Ok(log_id)) => Ok(LeaderDiskReceipt {
                         position: log_position_of(&log_id),
@@ -617,7 +990,7 @@ impl<T: RaftTransport> ConsensusGroup<T> {
                         quorum_committed: false,
                     }),
                     Ok(Err(LeaderDiskDrop::Truncated)) => Err(ConsensusError::NotLeader {
-                        leader: self.raft.metrics().borrow_watched().current_leader,
+                        leader: self.other_leader(),
                     }),
                     Ok(Err(LeaderDiskDrop::Closed)) => Err(ConsensusError::Closed),
                     Err(_) => Err(ConsensusError::Raft(
@@ -626,7 +999,7 @@ impl<T: RaftTransport> ConsensusGroup<T> {
                 }
             }
             fired = wait_control(control) => {
-                self.shared_log.deregister_leader_disk_waiter(command_id);
+                drop(waiter_guard);
                 Err(fired)
             }
         }
@@ -646,7 +1019,9 @@ impl<T: RaftTransport> ConsensusGroup<T> {
             .raft
             .get_read_log_id(openraft::ReadPolicy::ReadIndex)
             .await
-            .map_err(|err| map_check_is_leader_error(err, self.other_leader()))?;
+            .map_err(|err| {
+                map_check_is_leader_error(err, self.config.node_id, self.other_leader())
+            })?;
         let read_log_id = *read_log_id.log_id();
         let applied_index = applied.as_ref().map_or(0, |log_id| log_id.index);
         if read_log_id.index > applied_index {
@@ -782,41 +1157,80 @@ impl<T: RaftTransport> ConsensusGroup<T> {
     /// exposes an uncommitted entry). Command-less entries (blank,
     /// membership) are skipped.
     ///
-    /// Review **N5**: if `after` falls at or behind the snapshot purge point
-    /// the gap is reported as [`ConsensusError::LogPurgedGap`] instead of a
-    /// silent hole-skip.
+    /// Review **N5**: if the first unread index (`after.index + 1`, or the
+    /// oldest retained index established at call start for `LogPosition::ZERO`)
+    /// is covered by a log purge before or during pagination, the gap is
+    /// reported as [`ConsensusError::LogPurgedGap`] instead of a silent
+    /// hole-skip. Equality (`after.index == last_purged.index`) is intact and
+    /// resumes cleanly at `after.index + 1`.
     pub fn read_committed(
         &self,
         after: LogPosition,
         limit: usize,
     ) -> Result<Vec<mongreldb_log::commit_log::CommittedEntry>, ConsensusError> {
-        if let Some(purged) = self.shared_log.last_purged_log_id()? {
-            if after.index > 0 && after.index <= purged.index {
-                return Err(ConsensusError::LogPurgedGap {
-                    after_index: after.index,
-                    purged_index: purged.index,
-                });
+        // Establish the first unread index atomically against the current purge
+        // point before reading `applied_watermark`, then enforce `min_unpurged
+        // = cursor` on every batch so neither an initial concurrent purge from
+        // `ZERO` nor a mid-pagination purge can silently skip unread entries.
+        let mut cursor = if after.index > 0 {
+            let first_unread = after.index.saturating_add(1);
+            if let Some(purged) = self.shared_log.last_purged_log_id()? {
+                if purged.index >= first_unread {
+                    return Err(ConsensusError::LogPurgedGap {
+                        after_index: after.index,
+                        purged_index: purged.index,
+                    });
+                }
             }
-        }
-        let record = self.sm.applied_record()?;
-        let bound = record
-            .last_applied
-            .as_ref()
-            .map_or(0, |log_id| log_id.index);
-        if bound <= after.index {
+            first_unread
+        } else {
+            self.shared_log
+                .last_purged_log_id()?
+                .map_or(1, |purged| purged.index.saturating_add(1))
+        };
+        let (bound, _) = self.sm.applied_watermark()?;
+        if bound < cursor || limit == 0 {
             return Ok(Vec::new());
         }
-        let entries = self
-            .shared_log
-            .read_entries(after.index + 1, bound + 1, limit)?;
+        // Scan raw log batches until `limit` deliverable commands are
+        // collected or `bound` is reached so skipped Blank/Membership/Noop
+        // entries never cause a premature empty page.
         let mut committed = Vec::new();
-        for entry in entries {
-            if let openraft::EntryPayload::Normal(command) = entry.payload {
-                committed.push(mongreldb_log::commit_log::CommittedEntry {
-                    position: log_position_of(&entry.log_id),
-                    commit_ts: command.commit_ts().unwrap_or(HlcTimestamp::ZERO),
-                    envelope: command.envelope().expect("normal payload").clone(),
-                });
+        while cursor <= bound && committed.len() < limit {
+            let batch_size = (limit - committed.len()).max(16);
+            let entries = match self.shared_log.read_entries_checked(
+                cursor,
+                cursor,
+                bound.saturating_add(1),
+                batch_size,
+            )? {
+                CheckedEntries::Entries(entries) => entries,
+                CheckedEntries::PurgedGap { purged_index } => {
+                    return Err(ConsensusError::LogPurgedGap {
+                        after_index: cursor.saturating_sub(1),
+                        purged_index,
+                    });
+                }
+            };
+            if entries.is_empty() {
+                break;
+            }
+            for entry in entries {
+                cursor = entry.log_id.index.saturating_add(1);
+                if let openraft::EntryPayload::Normal(command) = entry.payload {
+                    // Skip command-less normal entries (such as `ReplicatedCommand::Noop`).
+                    let Some(envelope) = command.envelope() else {
+                        continue;
+                    };
+                    committed.push(mongreldb_log::commit_log::CommittedEntry {
+                        position: log_position_of(&entry.log_id),
+                        commit_ts: command.commit_ts().unwrap_or(HlcTimestamp::ZERO),
+                        envelope: envelope.clone(),
+                    });
+                    if committed.len() >= limit {
+                        break;
+                    }
+                }
             }
         }
         Ok(committed)
@@ -847,19 +1261,20 @@ impl<T: RaftTransport> ConsensusGroup<T> {
         timeout: Duration,
     ) -> Result<ConsensusSnapshot, ConsensusError> {
         self.ensure_open()?;
-        let applied = self.sm.applied_record()?;
-        let Some(last_applied) = applied.last_applied else {
+        let (applied_index, _) = self.sm.applied_watermark()?;
+        if applied_index == 0 {
             // Nothing applied: build directly (raft has nothing to compact).
-            let (meta, framed) = self.sm.build_snapshot_now()?;
+            let snap = self.sm.build_snapshot_now()?;
             return Ok(ConsensusSnapshot {
-                position: meta
+                position: snap
+                    .meta
                     .last_log_id
                     .as_ref()
                     .map_or(LogPosition::ZERO, log_position_of),
-                commit_ts: HlcTimestamp::ZERO,
-                data: framed,
+                commit_ts: snap.commit_ts.unwrap_or(HlcTimestamp::ZERO),
+                data: snap.framed,
             });
-        };
+        }
         self.raft
             .trigger()
             .snapshot()
@@ -867,20 +1282,21 @@ impl<T: RaftTransport> ConsensusGroup<T> {
             .map_err(|e| ConsensusError::Raft(e.to_string()))?;
         let deadline = Instant::now() + timeout;
         loop {
-            if let Some((meta, framed)) = self.sm.current_snapshot()? {
-                let covers = meta
+            if let Some(snap) = self.sm.current_snapshot()? {
+                let covers = snap
+                    .meta
                     .last_log_id
                     .as_ref()
-                    .is_some_and(|log_id| log_id.index >= last_applied.index);
+                    .is_some_and(|log_id| log_id.index >= applied_index);
                 if covers {
-                    let record = self.sm.applied_record()?;
                     return Ok(ConsensusSnapshot {
-                        position: meta
+                        position: snap
+                            .meta
                             .last_log_id
                             .as_ref()
                             .map_or(LogPosition::ZERO, log_position_of),
-                        commit_ts: record.last_applied_commit_ts.unwrap_or(HlcTimestamp::ZERO),
-                        data: framed,
+                        commit_ts: snap.commit_ts.unwrap_or(HlcTimestamp::ZERO),
+                        data: snap.framed,
                     });
                 }
             }
@@ -893,19 +1309,113 @@ impl<T: RaftTransport> ConsensusGroup<T> {
 
     /// Replaces local applied state with a snapshot produced by
     /// [`ConsensusGroup::snapshot`] (never installed over live state without
-    /// staging; spec section 11.5). The snapshot's restored position must
-    /// equal `snapshot.position`.
+    /// staging; spec section 11.5). The snapshot's embedded position and
+    /// commit timestamp are validated against `snapshot` **before** mutating
+    /// live state, installation is serialized against concurrent apply, and
+    /// out-of-band installation into an already-initialized active raft group
+    /// is refused so openraft's log/commit state cannot diverge from the state
+    /// machine.
     pub fn install_snapshot(&self, snapshot: &ConsensusSnapshot) -> Result<(), ConsensusError> {
         self.ensure_open()?;
-        let record = self.sm.install_local_snapshot(&snapshot.data)?;
-        if record.position() != snapshot.position {
-            return Err(ConsensusError::InvalidRequest(format!(
-                "snapshot position {:?} does not match its checkpoint {:?}",
-                snapshot.position,
-                record.position()
-            )));
+        let mut lifecycle = self.lifecycle.lock().map_err(|_| {
+            ConsensusError::Raft("consensus group lifecycle lock poisoned".to_owned())
+        })?;
+        match *lifecycle {
+            GroupLifecycle::Closed => return Err(ConsensusError::Closed),
+            GroupLifecycle::Active => {
+                return Err(ConsensusError::InvalidRequest(
+                    "cannot install local snapshot into an active initialized raft group; \
+                     use raft replication or restore into an uninitialized node"
+                        .to_owned(),
+                ));
+            }
+            GroupLifecycle::LocallyRestored => {
+                return Err(ConsensusError::InvalidRequest(
+                    "local snapshot already installed on this handle; \
+                     close and reopen the node from disk first"
+                        .to_owned(),
+                ));
+            }
+            GroupLifecycle::Uninitialized => {}
         }
-        Ok(())
+        if self.closed.load(Ordering::Acquire) {
+            *lifecycle = GroupLifecycle::Closed;
+            return Err(ConsensusError::Closed);
+        }
+        let check_live_initialized = || -> Result<bool, ConsensusError> {
+            let metrics_initialized = {
+                let metrics_rx = self.raft.metrics();
+                let metrics = metrics_rx.borrow_watched();
+                metrics.current_term > 0
+                    || metrics.membership_config.log_id().is_some()
+                    || metrics.last_log_index.is_some()
+            };
+            Ok(metrics_initialized
+                || self.shared_log.last_log_id()?.is_some()
+                || self.shared_log.last_purged_log_id()?.is_some()
+                || self.sm.has_membership()?
+                || self.sm.applied_position() != LogPosition::ZERO)
+        };
+        if check_live_initialized()? {
+            *lifecycle = GroupLifecycle::Active;
+            return Err(ConsensusError::InvalidRequest(
+                "cannot install local snapshot into an active initialized raft group; \
+                 use raft replication or restore into an uninitialized node"
+                    .to_owned(),
+            ));
+        }
+        // Validate snapshot framing, position, and commit_ts BEFORE detaching
+        // transport or sealing storage so malformed snapshots leave a fresh
+        // node cleanly uninitialized.
+        SharedStateMachine::validate_local_snapshot(
+            &snapshot.data,
+            snapshot.position,
+            snapshot.commit_ts,
+        )?;
+        // Detach transport and atomically acquire exclusive restoration
+        // ownership across BOTH `SharedStateMachine` (`apply_gate` +
+        // `locally_restored`) AND `SharedLog` (`seal_if_empty`), excluding
+        // already-dispatched pre-detach Raft RPCs. Once sealed, any subsequent
+        // failure keeps transport detached and `LocallyRestored` fail-closed.
+        self.transport.detach(self.config.node_id);
+        match self.sm.install_local_snapshot_exclusively(
+            &snapshot.data,
+            snapshot.position,
+            snapshot.commit_ts,
+            &self.shared_log,
+        ) {
+            Ok(_) => {
+                *lifecycle = GroupLifecycle::LocallyRestored;
+                Ok(())
+            }
+            Err(LocalRestoreError::InvalidSnapshot(err)) => {
+                if self.closed.load(Ordering::Acquire) {
+                    *lifecycle = GroupLifecycle::Closed;
+                    return Err(ConsensusError::Closed);
+                }
+                self.transport
+                    .attach(self.config.node_id, self.raft.clone());
+                Err(err.into())
+            }
+            Err(LocalRestoreError::AlreadyActive) => {
+                if self.closed.load(Ordering::Acquire) {
+                    *lifecycle = GroupLifecycle::Closed;
+                    return Err(ConsensusError::Closed);
+                }
+                self.transport
+                    .attach(self.config.node_id, self.raft.clone());
+                *lifecycle = GroupLifecycle::Active;
+                Err(ConsensusError::InvalidRequest(
+                    "cannot install local snapshot into an active initialized raft group; \
+                     use raft replication or restore into an uninitialized node"
+                        .to_owned(),
+                ))
+            }
+            Err(LocalRestoreError::FailedAfterSeal(err)) => {
+                *lifecycle = GroupLifecycle::LocallyRestored;
+                Err(err.into())
+            }
+        }
     }
 
     /// Adds a node as a learner and blocks until it is line-rate (spec
@@ -996,7 +1506,11 @@ impl<T: RaftTransport> ConsensusGroup<T> {
                 tokio::time::sleep(Duration::from_millis(20)).await;
                 Ok(None)
             }
-            Err(other) => Err(map_client_write_error(other, self.other_leader())),
+            Err(other) => Err(map_client_write_error(
+                other,
+                self.config.node_id,
+                self.other_leader(),
+            )),
         }
     }
 
@@ -1156,16 +1670,48 @@ impl<T: RaftTransport> ConsensusGroup<T> {
     }
 
     /// Graceful shutdown: fsyncs and stops storage, then stops the raft task.
+    ///
+    /// Concurrent or repeated callers await the single serialized shutdown
+    /// completion and observe its exact recorded outcome (including any fsync
+    /// failure) rather than returning early with a false `Ok(())`.
     pub async fn shutdown(&self) -> Result<(), ConsensusError> {
-        if self.closed.swap(true, Ordering::AcqRel) {
-            return Ok(());
+        self.closed.store(true, Ordering::Release);
+        let mut outcome = self.shutdown_gate.lock().await;
+        if let Some(finished) = outcome.as_ref() {
+            return match finished {
+                Ok(()) => Ok(()),
+                Err(cached) => Err(cached.to_consensus_error()),
+            };
         }
-        self.transport.detach(self.config.node_id);
-        self.shared_log.close();
-        self.raft
-            .shutdown()
+        // Serialize transition to Closed + transport detach + storage seal
+        // against any concurrent local snapshot restoration so no restoration
+        // error path can ever reattach a shutting-down Raft handle.
+        let close_result = {
+            let mut lifecycle = self.lifecycle.lock().map_err(|_| {
+                ConsensusError::Raft("consensus group lifecycle lock poisoned".to_owned())
+            })?;
+            *lifecycle = GroupLifecycle::Closed;
+            self.transport.detach(self.config.node_id);
+            drop(lifecycle);
+            self.shared_log.close()
+        };
+        let raft_result = self
+            .raft
+            .try_shutdown()
             .await
-            .map_err(|e| ConsensusError::Raft(e.to_string()))
+            .map_err(|e| ConsensusError::Raft(e.to_string()));
+        let final_result = match (raft_result, close_result) {
+            (Ok(()), Ok(())) => Ok(()),
+            (Err(err), _) => Err(err),
+            (Ok(()), Err(err)) => Err(ConsensusError::from(err)),
+        };
+        *outcome = Some(
+            final_result
+                .as_ref()
+                .map(|_| ())
+                .map_err(CachedShutdownError::from_consensus_error),
+        );
+        final_result
     }
 
     /// Process-free crash simulation for durability tests: detaches and stops
@@ -1194,8 +1740,12 @@ const BARRIER_POLL_INTERVAL: Duration = Duration::from_millis(5);
 const MEMBERSHIP_COMMIT_WAIT: Duration = Duration::from_secs(30);
 
 /// Resolves when `control` fires (cancellation or deadline); pends forever
-/// when neither is configured. Used to bound the LeaderDisk fsync race.
+/// when neither is configured. Used to bound the LeaderDisk fsync race and
+/// cooperative-cancellation waits.
 async fn wait_control(control: &ExecutionControl) -> ConsensusError {
+    if control.deadline.is_none() && control.cancellation.is_none() {
+        return std::future::pending().await;
+    }
     loop {
         if let Err(err) = control.check() {
             return match err {
@@ -1210,6 +1760,74 @@ async fn wait_control(control: &ExecutionControl) -> ConsensusError {
     }
 }
 
+/// Merges two optional timestamps by taking the maximum.
+fn merge_max_ts(a: Option<HlcTimestamp>, b: Option<HlcTimestamp>) -> Option<HlcTimestamp> {
+    match (a, b) {
+        (Some(x), Some(y)) => Some(x.max(y)),
+        (x, y) => x.or(y),
+    }
+}
+
+/// Returns the smallest `(physical_micros, logical)` pair strictly greater
+/// than `ts` regardless of node tiebreaker, or `None` if `ts` saturates `u64`.
+fn next_hlc_components(ts: HlcTimestamp) -> Option<(u64, u32)> {
+    if ts.logical < u32::MAX {
+        Some((ts.physical_micros, ts.logical + 1))
+    } else {
+        ts.physical_micros.checked_add(1).map(|p| (p, 0))
+    }
+}
+
+fn map_control_err(err: mongreldb_log::commit_log::LogError) -> ConsensusError {
+    match err {
+        mongreldb_log::commit_log::LogError::Cancelled => ConsensusError::Cancelled,
+        mongreldb_log::commit_log::LogError::DeadlineExceeded => ConsensusError::DeadlineExceeded,
+        other => ConsensusError::Raft(other.to_string()),
+    }
+}
+
+/// Awaits `future` while respecting `control`'s deadline and cooperative
+/// cancellation without polling when neither (or only a deadline) is set.
+/// Checks `control` before **every** poll of `future` (including wakeups
+/// following channel backpressure) so an expired deadline or fired
+/// cancellation never initiates or completes a pending enqueue.
+async fn await_with_control<F, T>(
+    control: &ExecutionControl,
+    future: F,
+) -> Result<T, ConsensusError>
+where
+    F: std::future::IntoFuture<Output = T>,
+{
+    if let Err(err) = control.check() {
+        return Err(map_control_err(err));
+    }
+    let future = future.into_future();
+    tokio::pin!(future);
+    let checked = std::future::poll_fn(|cx| {
+        if let Err(err) = control.check() {
+            return std::task::Poll::Ready(Err(map_control_err(err)));
+        }
+        std::future::Future::poll(future.as_mut(), cx).map(Ok)
+    });
+    if control.cancellation.is_some() {
+        tokio::select! {
+            biased;
+            fired = wait_control(control) => Err(fired),
+            output = checked => output,
+        }
+    } else if let Some(deadline) = remaining(control) {
+        if deadline.is_zero() {
+            return Err(ConsensusError::DeadlineExceeded);
+        }
+        match tokio::time::timeout(deadline, checked).await {
+            Ok(result) => result,
+            Err(_) => Err(ConsensusError::DeadlineExceeded),
+        }
+    } else {
+        checked.await
+    }
+}
+
 /// Maps a fatal raft-core failure (returned by `client_write_ff`).
 fn map_fatal(err: Fatal<MongrelRaftConfig>) -> ConsensusError {
     match err {
@@ -1220,15 +1838,21 @@ fn map_fatal(err: Fatal<MongrelRaftConfig>) -> ConsensusError {
 
 /// Maps the raft core's client-write answer (the `ForwardToLeader` reply a
 /// non-leader sends through the responder, spec section 11.7).
-/// `known_other_leader` fills a hint openraft left empty.
+/// `known_other_leader` fills a hint openraft left empty; self-hints (such as
+/// a stale-term conditional rejection after leadership bounced back to this
+/// node) are filtered consistently with [`ConsensusGroup::other_leader`].
 fn map_client_write_api_error(
     err: ClientWriteError<MongrelRaftConfig>,
+    local_node_id: RaftNodeId,
     known_other_leader: Option<RaftNodeId>,
 ) -> ConsensusError {
     match err {
         ClientWriteError::ForwardToLeader(forward)
         | ClientWriteError::LogEntryDiscarded(forward) => ConsensusError::NotLeader {
-            leader: forward.leader_id.or(known_other_leader),
+            leader: forward
+                .leader_id
+                .filter(|id| *id != local_node_id)
+                .or(known_other_leader),
         },
         ClientWriteError::PreconditionFailed(error) => {
             ConsensusError::InvalidRequest(error.to_string())
@@ -1244,10 +1868,13 @@ fn map_client_write_api_error(
 
 fn map_client_write_error(
     err: RaftError<MongrelRaftConfig, ClientWriteError<MongrelRaftConfig>>,
+    local_node_id: RaftNodeId,
     known_other_leader: Option<RaftNodeId>,
 ) -> ConsensusError {
     match err {
-        RaftError::APIError(api) => map_client_write_api_error(api, known_other_leader),
+        RaftError::APIError(api) => {
+            map_client_write_api_error(api, local_node_id, known_other_leader)
+        }
         RaftError::Fatal(Fatal::Stopped) => ConsensusError::Closed,
         other => ConsensusError::Raft(other.to_string()),
     }
@@ -1255,12 +1882,16 @@ fn map_client_write_error(
 
 fn map_check_is_leader_error(
     err: RaftError<MongrelRaftConfig, LinearizableReadError<MongrelRaftConfig>>,
+    local_node_id: RaftNodeId,
     known_other_leader: Option<RaftNodeId>,
 ) -> ConsensusError {
     match err {
         RaftError::APIError(LinearizableReadError::ForwardToLeader(forward)) => {
             ConsensusError::NotLeader {
-                leader: forward.leader_id.or(known_other_leader),
+                leader: forward
+                    .leader_id
+                    .filter(|id| *id != local_node_id)
+                    .or(known_other_leader),
             }
         }
         RaftError::APIError(LinearizableReadError::QuorumNotEnough(_)) => {

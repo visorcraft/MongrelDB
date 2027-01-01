@@ -1249,6 +1249,18 @@ impl ApplySink for TxnStatusApplySink {
         self.command_id = checkpoint.command_id;
         self.persist()
     }
+
+    fn advance_duplicate_watermark(
+        &mut self,
+        position: LogPosition,
+        _commit_ts: Option<HlcTimestamp>,
+    ) -> Result<(), StateMachineError> {
+        if position > self.position {
+            self.position = position;
+            self.persist()?;
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Debug for TxnStatusApplySink {
@@ -1917,6 +1929,24 @@ impl ApplySink for IntentApplySink {
         self.position = checkpoint.position;
         self.command_id = checkpoint.command_id;
         self.persist()
+    }
+
+    fn advance_duplicate_watermark(
+        &mut self,
+        position: LogPosition,
+        commit_ts: Option<HlcTimestamp>,
+    ) -> Result<(), StateMachineError> {
+        if let Some(engine) = &self.engine {
+            engine
+                .lock()
+                .map_err(|_| StateMachineError::Sink("engine sink lock poisoned".into()))?
+                .advance_duplicate_watermark(position, commit_ts)?;
+        }
+        if position > self.position {
+            self.position = position;
+            self.persist()?;
+        }
+        Ok(())
     }
 }
 

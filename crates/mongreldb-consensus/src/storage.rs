@@ -61,6 +61,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mongreldb_types::hlc::HlcTimestamp;
 use openraft::storage::{IOFlushed, LogState, RaftLogReader, RaftLogStorage};
 use openraft::type_config::TypeConfigExt;
 use openraft::{EntryPayload, ErrorSubject, ErrorVerb};
@@ -68,6 +69,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::oneshot;
 
 use crate::identity::{MongrelRaftConfig, RaftLogEntry, RaftLogId, RaftStorageError, RaftVote};
+use openraft::type_config::alias::CommittedLeaderIdOf;
 
 /// Current durable format version written by this module.
 const FORMAT_VERSION: u32 = 1;
@@ -258,6 +260,75 @@ pub(crate) fn fsync_dir(dir: &Path) -> Result<(), StoreError> {
     mongreldb_types::durability::sync_directory(dir).map_err(StoreError::io(dir, "dir fsync"))
 }
 
+/// Resolves the directory path that holds `path`'s entry, mapping an empty
+/// parent (single-component relative path such as `"node"`) to `"."`.
+pub(crate) fn parent_dir_or_dot(path: &Path) -> Option<&Path> {
+    path.parent().map(|parent| {
+        if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        }
+    })
+}
+
+/// Computes `(missing_dirs_leaf_to_root, existing_anchor_dir)` for
+/// [`create_dir_all_durable`], resolving empty parents on fresh relative paths
+/// (such as `"node/raft/log"`) to `"."`.
+fn collect_missing_and_anchor(path: &Path) -> Result<(Vec<PathBuf>, PathBuf), StoreError> {
+    let mut missing = Vec::new();
+    let mut cursor = path;
+    let anchor = loop {
+        if cursor
+            .try_exists()
+            .map_err(StoreError::io(cursor, "stat"))?
+        {
+            break cursor.to_path_buf();
+        }
+        missing.push(cursor.to_path_buf());
+        match parent_dir_or_dot(cursor) {
+            Some(parent) if parent != cursor => cursor = parent,
+            _ => break PathBuf::from("."),
+        }
+    };
+    Ok((missing, anchor))
+}
+
+/// Creates `path` and any missing ancestor directories, then invokes `sync_dir`
+/// on `path` and every ancestor up to `"."` (for relative paths) or the
+/// filesystem root (for absolute paths) so fresh creations, partial retries,
+/// and full retries after a prior `fsync_dir` failure are all power-loss
+/// durable regardless of directory depth.
+fn create_dir_all_durable_with(
+    path: &Path,
+    sync_dir: &mut impl FnMut(&Path) -> Result<(), StoreError>,
+) -> Result<(), StoreError> {
+    let (missing, _existing_anchor) = collect_missing_and_anchor(path)?;
+    for dir in missing.iter().rev() {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(StoreError::io(dir, "create dir")(err)),
+        }
+    }
+    // Walk and synchronize the complete ancestor chain from `path` up to `"."`
+    // or filesystem root so arbitrary depths and retries after interrupted
+    // creation/fsync never leave newly created ancestors unsynced.
+    let mut cursor: Option<&Path> = Some(path);
+    while let Some(dir) = cursor {
+        sync_dir(dir)?;
+        cursor = parent_dir_or_dot(dir).filter(|next| *next != dir);
+    }
+    Ok(())
+}
+
+/// Creates `path` and any missing ancestor directories, then fsyncs every
+/// directory along the path chain up to `"."` or filesystem root so the entire
+/// hierarchy is power-loss durable across fresh creation and retries.
+pub(crate) fn create_dir_all_durable(path: &Path) -> Result<(), StoreError> {
+    create_dir_all_durable_with(path, &mut fsync_dir)
+}
+
 // ---------------------------------------------------------------------------
 // Hard state (vote + committed)
 // ---------------------------------------------------------------------------
@@ -319,13 +390,77 @@ struct FrameLoc {
     offset: u64,
 }
 
+/// In-memory index metadata for one retained raft log entry.
+#[derive(Debug, Clone, Copy)]
+struct IndexedEntry {
+    log_id: RaftLogId,
+    loc: FrameLoc,
+    commit_ts: Option<HlcTimestamp>,
+}
+
+/// Leaf metadata snapshot for O(1) non-blocking commit-timestamp floor reads.
+/// Kept behind its own tiny mutex so proposal stamping NEVER waits behind
+/// segment rollover, truncation, purge, or fsync disk I/O.
+#[derive(Debug, Clone, Copy, Default)]
+struct CommitTsFloorMeta {
+    last_purged_index: Option<u64>,
+    max_purged_commit_ts: Option<HlcTimestamp>,
+    max_retained_commit_ts: Option<HlcTimestamp>,
+}
+
+/// Dedicated leaf registry for LeaderDisk waiters; kept behind its own tiny
+/// mutex so proposal sequencing NEVER blocks on segment rollover, truncation,
+/// purge, or fsync disk I/O held under `LogInner`.
+#[derive(Default)]
+struct LeaderDiskRegistry {
+    closed: bool,
+    next_waiter_generation: u64,
+    waiters: HashMap<[u8; 16], LeaderDiskWaiter>,
+}
+
+/// Structured cached outcome of [`SharedLog::close`] so repeated or recovered
+/// close calls preserve the original `StoreError::Io` path, verb, and
+/// `io::ErrorKind`.
+#[derive(Clone)]
+struct CachedCloseError {
+    path: PathBuf,
+    verb: &'static str,
+    kind: io::ErrorKind,
+    message: String,
+}
+
 struct LogInner {
     /// `raft/log/` directory.
     dir: PathBuf,
     segments: Vec<SegmentMeta>,
-    /// index -> (log id, frame location); entries `<= last_purged` absent.
-    index: BTreeMap<u64, (RaftLogId, FrameLoc)>,
+    /// index -> entry metadata; entries `<= last_purged` absent.
+    index: BTreeMap<u64, IndexedEntry>,
     last_purged: Option<RaftLogId>,
+    /// Whether durable Raft hard state (`vote` or `committed`) exists on disk;
+    /// updated under `fsync_lock -> inner` so [`SharedLog::seal_if_empty`]
+    /// atomically excludes concurrent pre-detach `save_vote` / `save_committed`
+    /// RPCs.
+    has_hard_state: bool,
+    /// Highest commit timestamp observed among entries currently retained in
+    /// `index` (mirrored to `commit_ts_meta` for non-blocking O(1) reads).
+    max_retained_commit_ts: Option<HlcTimestamp>,
+    /// Highest commit timestamp observed among entries purged during this open
+    /// generation (mirrored to `commit_ts_meta`).
+    max_purged_commit_ts: Option<HlcTimestamp>,
+    /// Highest log index known fsynced to disk in this open generation;
+    /// initialized conservatively to `None` on reopen so even an index-0
+    /// initial membership frame in the recovered active segment is fsynced
+    /// before any subsequent hard-state write.
+    flushed_watermark: Option<u64>,
+    /// Set to `true` atomically under `inner` when [`SharedLog::close`] or
+    /// [`SharedLog::seal_if_empty`] seals the log; rejects all subsequent
+    /// appends, hard-state writes, truncations, purges, deferred callbacks,
+    /// and waiter registrations.
+    closed: bool,
+    /// Recorded outcome of the first [`SharedLog::close`] call (or
+    /// `Some(Ok(()))` when sealed empty for local restore) so repeated calls
+    /// preserve the exact structured error category and `io::ErrorKind`.
+    close_outcome: Option<Result<(), CachedCloseError>>,
     /// Append handle for the last segment.
     active: Option<File>,
     /// Byte length of the active segment.
@@ -334,8 +469,6 @@ struct LogInner {
     active_entry_count: u64,
     /// Flush callbacks waiting for the next Deferred fsync.
     pending: Vec<IOFlushed<MongrelRaftConfig>>,
-    /// LeaderDisk waiters (command id → post-fsync signal), S2C.
-    leader_disk: HashMap<[u8; 16], LeaderDiskWaiter>,
     flusher_spawned: bool,
     stop: Arc<AtomicBool>,
     config: StorageConfig,
@@ -350,7 +483,7 @@ impl LogInner {
         self.index
             .values()
             .next_back()
-            .map(|(log_id, _)| *log_id)
+            .map(|entry| entry.log_id)
             .or(self.last_purged)
     }
 
@@ -364,8 +497,20 @@ impl LogInner {
         self.active_entry_count = self
             .index
             .values()
-            .filter(|(_, loc)| loc.segment == ordinal)
+            .filter(|entry| entry.loc.segment == ordinal)
             .count() as u64;
+    }
+
+    /// Recomputes [`Self::max_retained_commit_ts`] after truncation, purge, or
+    /// a defensive conflicting overwrite.
+    fn recompute_max_retained_commit_ts(&mut self) {
+        let mut max_ts: Option<HlcTimestamp> = None;
+        for entry in self.index.values() {
+            if let Some(ts) = entry.commit_ts {
+                max_ts = Some(max_ts.map_or(ts, |known| known.max(ts)));
+            }
+        }
+        self.max_retained_commit_ts = max_ts;
     }
 }
 
@@ -422,19 +567,57 @@ pub enum LeaderDiskDrop {
 
 /// One in-flight LeaderDisk waiter (command id → post-fsync signal).
 struct LeaderDiskWaiter {
-    /// The appended entry's log id; `None` until the leader appends the
-    /// entry carrying this command id (same-term proposals only).
+    /// Unique registration generation (prevents ABA deregistration of a newer
+    /// waiter sharing the same command id).
+    generation: u64,
+    /// Expected committed leader id (`None` only in low-level unit tests).
+    expected_leader: Option<CommittedLeaderIdOf<MongrelRaftConfig>>,
+    /// Expected leader-stamped commit timestamp (`None` only in low-level unit
+    /// tests). Pairing `(command_id, expected_leader, expected_commit_ts)`
+    /// prevents a Quorum proposal or replicated follower entry with the same
+    /// command id from binding a different LeaderDisk proposal's waiter.
+    expected_commit_ts: Option<HlcTimestamp>,
+    /// The appended entry's log id; `None` until the exact matching entry is
+    /// appended.
     log_id: Option<RaftLogId>,
     /// Signaled strictly after the segment fsync covering `log_id`.
     signal: oneshot::Sender<Result<RaftLogId, LeaderDiskDrop>>,
 }
 
-/// Removes from `inner` every waiter whose bound entry index is at or below
+/// Generation-scoped RAII guard that removes a LeaderDisk waiter registration
+/// on drop if and only if the same generation is still registered. Ensures
+/// external task abortion / future drop cleans up immediately without ever
+/// disturbing a newer waiter sharing the same command id.
+pub(crate) struct LeaderDiskWaiterGuard {
+    shared: SharedLog,
+    command_id: [u8; 16],
+    generation: u64,
+    active: bool,
+}
+
+impl LeaderDiskWaiterGuard {
+    /// Disarms automatic cleanup after the waiter has already been consumed by
+    /// durability completion.
+    pub(crate) fn disarm(&mut self) {
+        self.active = false;
+    }
+}
+
+impl Drop for LeaderDiskWaiterGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.shared
+                .deregister_leader_disk_waiter_gen(self.command_id, self.generation);
+        }
+    }
+}
+
+/// Removes from `registry` every waiter whose bound entry index is at or below
 /// `watermark` (the highest appended index when an fsync began). Must only
 /// be called after that fsync completed successfully.
-fn covered_signals(inner: &mut LogInner, watermark: u64) -> Vec<LeaderDiskWaiter> {
-    let covered: Vec<[u8; 16]> = inner
-        .leader_disk
+fn covered_signals(registry: &mut LeaderDiskRegistry, watermark: u64) -> Vec<LeaderDiskWaiter> {
+    let covered: Vec<[u8; 16]> = registry
+        .waiters
         .iter()
         .filter_map(|(command_id, waiter)| {
             waiter
@@ -445,8 +628,16 @@ fn covered_signals(inner: &mut LogInner, watermark: u64) -> Vec<LeaderDiskWaiter
         .collect();
     covered
         .into_iter()
-        .filter_map(|command_id| inner.leader_disk.remove(&command_id))
+        .filter_map(|command_id| registry.waiters.remove(&command_id))
         .collect()
+}
+
+/// Result of reading a log range together with an atomic purge-gap check.
+pub(crate) enum CheckedEntries {
+    /// Requested entries read in log order.
+    Entries(Vec<RaftLogEntry>),
+    /// A purge crossed the requested lower boundary (`purged_index`).
+    PurgedGap { purged_index: u64 },
 }
 
 /// Shared read access to the log, used by the log reader and by
@@ -454,6 +645,17 @@ fn covered_signals(inner: &mut LogInner, watermark: u64) -> Vec<LeaderDiskWaiter
 #[derive(Clone)]
 pub(crate) struct SharedLog {
     inner: Arc<Mutex<LogInner>>,
+    /// Serializes segment fsync / truncation / close / hard-state ordering
+    /// without blocking metadata readers.
+    /// Lock ordering: ALWAYS `fsync_lock` -> `inner` -> (`commit_ts_meta` | `waiters`).
+    fsync_lock: Arc<Mutex<()>>,
+    /// Dedicated leaf mutex for O(1) commit-timestamp floor reads; never held
+    /// across any disk I/O (including rollover, truncation, purge, or fsync).
+    commit_ts_meta: Arc<Mutex<CommitTsFloorMeta>>,
+    /// Dedicated leaf mutex for LeaderDisk waiter registrations; never held
+    /// across any disk I/O so LeaderDisk proposal sequencing cannot stall
+    /// behind segment rollover, purge, or truncate.
+    waiters: Arc<Mutex<LeaderDiskRegistry>>,
 }
 
 impl SharedLog {
@@ -461,6 +663,26 @@ impl SharedLog {
         self.inner
             .lock()
             .map_err(|_| StoreError::corrupt(Path::new("<lock>"), "log lock poisoned"))
+    }
+
+    fn fsync_guard(&self) -> Result<MutexGuard<'_, ()>, StoreError> {
+        self.fsync_lock
+            .lock()
+            .map_err(|_| StoreError::corrupt(Path::new("<lock>"), "log fsync lock poisoned"))
+    }
+
+    fn waiters_lock(&self) -> Result<MutexGuard<'_, LeaderDiskRegistry>, StoreError> {
+        self.waiters
+            .lock()
+            .map_err(|_| StoreError::corrupt(Path::new("<lock>"), "leader-disk lock poisoned"))
+    }
+
+    fn publish_commit_ts_meta(&self, inner: &LogInner) {
+        if let Ok(mut meta) = self.commit_ts_meta.lock() {
+            meta.last_purged_index = inner.last_purged.map(|id| id.index);
+            meta.max_purged_commit_ts = inner.max_purged_commit_ts;
+            meta.max_retained_commit_ts = inner.max_retained_commit_ts;
+        }
     }
 
     /// The last log id openraft should know about (last entry or purged point).
@@ -475,47 +697,106 @@ impl SharedLog {
         Ok(self.lock()?.last_purged)
     }
 
-    /// Registers a LeaderDisk completion waiter for `command_id` (S2C). The
-    /// returned receiver resolves strictly after the segment fsync covering
-    /// the entry that carries this command (never before), or with a
-    /// [`LeaderDiskDrop`] reason when the entry can never become
-    /// leader-local durable here.
-    ///
-    /// Registration must precede the proposal's append so the bind in
-    /// `write_frames` cannot be missed. A second in-flight waiter for the
-    /// same command id fails fast.
+    /// Registers a LeaderDisk completion waiter bound to one exact proposal
+    /// (`command_id`, `expected_leader`, `expected_commit_ts`). Returns both a
+    /// generation-scoped RAII guard (deregistering on drop/abort) and the
+    /// post-fsync receiver. Uses only the leaf `waiters` lock (zero disk I/O
+    /// contention).
+    pub(crate) fn register_leader_disk_waiter_for_proposal(
+        &self,
+        command_id: [u8; 16],
+        expected_leader: CommittedLeaderIdOf<MongrelRaftConfig>,
+        expected_commit_ts: HlcTimestamp,
+    ) -> Result<
+        (
+            LeaderDiskWaiterGuard,
+            oneshot::Receiver<Result<RaftLogId, LeaderDiskDrop>>,
+        ),
+        StoreError,
+    > {
+        self.register_leader_disk_waiter_inner(
+            command_id,
+            Some(expected_leader),
+            Some(expected_commit_ts),
+        )
+    }
+
+    /// Low-level registration helper for storage unit tests.
+    #[cfg(test)]
     pub(crate) fn register_leader_disk_waiter(
         &self,
         command_id: [u8; 16],
     ) -> Result<oneshot::Receiver<Result<RaftLogId, LeaderDiskDrop>>, StoreError> {
-        let mut inner = self.lock()?;
-        // Reap waiters whose proposer already went away (deadline,
-        // cancellation) without an explicit deregister.
-        inner
-            .leader_disk
-            .retain(|_, waiter| !waiter.signal.is_closed());
-        if inner.leader_disk.contains_key(&command_id) {
+        let (mut guard, rx) = self.register_leader_disk_waiter_inner(command_id, None, None)?;
+        guard.disarm();
+        Ok(rx)
+    }
+
+    fn register_leader_disk_waiter_inner(
+        &self,
+        command_id: [u8; 16],
+        expected_leader: Option<CommittedLeaderIdOf<MongrelRaftConfig>>,
+        expected_commit_ts: Option<HlcTimestamp>,
+    ) -> Result<
+        (
+            LeaderDiskWaiterGuard,
+            oneshot::Receiver<Result<RaftLogId, LeaderDiskDrop>>,
+        ),
+        StoreError,
+    > {
+        let mut reg = self.waiters_lock()?;
+        if reg.closed {
+            return Err(StoreError::Io {
+                path: PathBuf::from("<leader-disk>"),
+                verb: "register",
+                source: io::Error::new(io::ErrorKind::BrokenPipe, "log store is closed"),
+            });
+        }
+        // Reap waiters whose proposer already went away without an explicit
+        // deregister.
+        reg.waiters.retain(|_, waiter| !waiter.signal.is_closed());
+        if reg.waiters.contains_key(&command_id) {
             return Err(StoreError::corrupt(
                 Path::new("<leader-disk>"),
                 "a LeaderDisk waiter for this command id is already in flight",
             ));
         }
+        reg.next_waiter_generation = reg.next_waiter_generation.wrapping_add(1);
+        let generation = reg.next_waiter_generation;
         let (signal, receiver) = oneshot::channel();
-        inner.leader_disk.insert(
+        reg.waiters.insert(
             command_id,
             LeaderDiskWaiter {
+                generation,
+                expected_leader,
+                expected_commit_ts,
                 log_id: None,
                 signal,
             },
         );
-        Ok(receiver)
+        Ok((
+            LeaderDiskWaiterGuard {
+                shared: self.clone(),
+                command_id,
+                generation,
+                active: true,
+            },
+            receiver,
+        ))
     }
 
-    /// Removes a LeaderDisk waiter without signaling (the proposal aborted
-    /// before its entry was appended or its waiter was superseded).
-    pub(crate) fn deregister_leader_disk_waiter(&self, command_id: [u8; 16]) {
-        if let Ok(mut inner) = self.lock() {
-            inner.leader_disk.remove(&command_id);
+    /// Removes a LeaderDisk waiter only if its registered generation matches
+    /// `generation`, preventing an old proposal from removing a newer retry's
+    /// waiter (ABA race).
+    pub(crate) fn deregister_leader_disk_waiter_gen(&self, command_id: [u8; 16], generation: u64) {
+        if let Ok(mut reg) = self.waiters_lock() {
+            if reg
+                .waiters
+                .get(&command_id)
+                .is_some_and(|waiter| waiter.generation == generation)
+            {
+                reg.waiters.remove(&command_id);
+            }
         }
     }
 
@@ -524,8 +805,8 @@ impl SharedLog {
     /// fsync began). Callers invoke this strictly AFTER a successful fsync
     /// and send the returned signals; sending consumes the waiter.
     fn take_durable_signals(&self, watermark: u64) -> Vec<LeaderDiskWaiter> {
-        match self.lock() {
-            Ok(mut inner) => covered_signals(&mut inner, watermark),
+        match self.waiters_lock() {
+            Ok(mut reg) => covered_signals(&mut reg, watermark),
             Err(_) => Vec::new(),
         }
     }
@@ -540,6 +821,109 @@ impl SharedLog {
         }
     }
 
+    /// Returns `(last_purged_index, max_commit_ts)` across all purged entries
+    /// (in this open generation) and all currently retained log entries in
+    /// O(1) time from the dedicated leaf metadata lock — never blocking on
+    /// segment rollover, truncation, purge, or disk fsync.
+    pub(crate) fn max_commit_ts_info(
+        &self,
+    ) -> Result<(Option<u64>, Option<HlcTimestamp>), StoreError> {
+        let meta = self.commit_ts_meta.lock().map_err(|_| {
+            StoreError::corrupt(Path::new("<lock>"), "commit_ts_meta lock poisoned")
+        })?;
+        let max_ts = match (meta.max_purged_commit_ts, meta.max_retained_commit_ts) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
+        Ok((meta.last_purged_index, max_ts))
+    }
+
+    /// Computes the maximum commit timestamp among retained entries at or below
+    /// `max_index` (`..=max_index`). Used once during startup to durably repair
+    /// legacy pre-patch `AppliedRecord` checkpoints whose `last_applied_commit_ts`
+    /// lagged behind a trailing already-applied duplicate entry.
+    pub(crate) fn max_commit_ts_up_to(
+        &self,
+        max_index: u64,
+    ) -> Result<Option<HlcTimestamp>, StoreError> {
+        let inner = self.lock()?;
+        let mut max_ts: Option<HlcTimestamp> = None;
+        for (_, entry) in inner.index.range(..=max_index) {
+            if let Some(ts) = entry.commit_ts {
+                max_ts = Some(max_ts.map_or(ts, |known| known.max(ts)));
+            }
+        }
+        Ok(max_ts)
+    }
+
+    /// Atomically verifies that `min_unpurged` (the first unread index, `>= 1`)
+    /// has not been purged (`last_purged.index < min_unpurged`) and reads
+    /// entries in `[start, end)`, at most `limit`, in log order. If a
+    /// concurrent purge removes unread frames before or during the read,
+    /// reports [`CheckedEntries::PurgedGap`] instead of silently skipping
+    /// entries.
+    pub(crate) fn read_entries_checked(
+        &self,
+        min_unpurged: u64,
+        start: u64,
+        end: u64,
+        limit: usize,
+    ) -> Result<CheckedEntries, StoreError> {
+        let locs: Vec<(PathBuf, FrameLoc)> = {
+            let inner = self.lock()?;
+            if let Some(purged) = inner.last_purged {
+                if purged.index >= min_unpurged {
+                    return Ok(CheckedEntries::PurgedGap {
+                        purged_index: purged.index,
+                    });
+                }
+            }
+            let mut out = Vec::new();
+            for (_, entry) in inner.index.range(start..end).take(limit) {
+                let seg = inner.segments.get(entry.loc.segment).ok_or_else(|| {
+                    StoreError::corrupt(
+                        &inner.dir,
+                        format!(
+                            "segment ordinal {} out of bounds (len {})",
+                            entry.loc.segment,
+                            inner.segments.len()
+                        ),
+                    )
+                })?;
+                out.push((seg.path.clone(), entry.loc));
+            }
+            out
+        };
+        let mut entries = Vec::with_capacity(locs.len());
+        for (path, loc) in locs {
+            match read_frame_at(&path, loc.offset) {
+                Ok((body, _)) => {
+                    let entry: RaftLogEntry = decode_versioned(&path, &body)?;
+                    entries.push(entry);
+                }
+                Err(StoreError::Io { ref source, .. })
+                    if source.kind() == io::ErrorKind::NotFound =>
+                {
+                    if let Some(purged) = self.last_purged_log_id()? {
+                        let gap_threshold = min_unpurged.min(start);
+                        if purged.index >= gap_threshold {
+                            return Ok(CheckedEntries::PurgedGap {
+                                purged_index: purged.index,
+                            });
+                        }
+                    }
+                    return Err(StoreError::Io {
+                        path,
+                        verb: "open",
+                        source: io::Error::new(io::ErrorKind::NotFound, "log segment disappeared"),
+                    });
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(CheckedEntries::Entries(entries))
+    }
+
     /// Reads entries in `[start, end)`, at most `limit`, in log order.
     /// Indices at or below the purge point are absent.
     pub(crate) fn read_entries(
@@ -550,12 +934,21 @@ impl SharedLog {
     ) -> Result<Vec<RaftLogEntry>, StoreError> {
         let locs: Vec<(PathBuf, FrameLoc)> = {
             let inner = self.lock()?;
-            inner
-                .index
-                .range(start..end)
-                .take(limit)
-                .map(|(_, (_, loc))| (inner.segments[loc.segment].path.clone(), *loc))
-                .collect()
+            let mut out = Vec::new();
+            for (_, entry) in inner.index.range(start..end).take(limit) {
+                let seg = inner.segments.get(entry.loc.segment).ok_or_else(|| {
+                    StoreError::corrupt(
+                        &inner.dir,
+                        format!(
+                            "segment ordinal {} out of bounds (len {})",
+                            entry.loc.segment,
+                            inner.segments.len()
+                        ),
+                    )
+                })?;
+                out.push((seg.path.clone(), entry.loc));
+            }
+            out
         };
         let mut entries = Vec::with_capacity(locs.len());
         for (path, loc) in locs {
@@ -566,38 +959,133 @@ impl SharedLog {
         Ok(entries)
     }
 
-    /// Stops the background flusher (if any) and fsyncs pending appends,
-    /// releasing their callbacks. Best-effort; used on group shutdown.
-    pub(crate) fn close(&self) {
-        if let Ok(mut inner) = self.inner.lock() {
+    /// Atomically verifies under `fsync_lock -> inner -> waiters` that the log
+    /// and hard state are completely empty (no entries, no purge point, no
+    /// persisted vote/committed hard state, not closed) and permanently seals
+    /// the log against all subsequent Raft writes (`append`, `save_vote`,
+    /// `save_committed`, `truncate`, `purge`) so an out-of-band local snapshot
+    /// restoration cannot race already-dispatched Raft RPCs holding a cloned
+    /// handle. Returns `Ok(true)` if sealed, `Ok(false)` if any state exists.
+    pub(crate) fn seal_if_empty(&self) -> Result<bool, StoreError> {
+        let _fsync = self.fsync_guard()?;
+        let mut inner = self.lock()?;
+        if inner.closed
+            || inner.has_hard_state
+            || inner.last_indexed().is_some()
+            || inner.last_purged.is_some()
+        {
+            return Ok(false);
+        }
+        inner.closed = true;
+        inner.stop.store(true, Ordering::Release);
+        inner.close_outcome = Some(Ok(()));
+        {
+            let mut reg = self.waiters_lock()?;
+            reg.closed = true;
+        }
+        Ok(true)
+    }
+
+    /// Stops the background flusher (if any), seals the log against further
+    /// appends/callbacks, fsyncs pending appends covered by the pre-sync
+    /// watermark, and releases ONLY those captured callbacks and waiters
+    /// honestly with the true fsync outcome. Subsequent calls replay the
+    /// recorded first close outcome preserving its exact `StoreError::Io`
+    /// path, verb, and `io::ErrorKind`.
+    pub(crate) fn close(&self) -> Result<(), StoreError> {
+        let _fsync = self.fsync_guard()?;
+        // Atomically mark closed and capture BOTH the exact pending callbacks
+        // and the active file/watermark BEFORE releasing `inner`. Any append
+        // or callback arriving after this point is rejected immediately and
+        // can never piggyback on this fsync or hang unresolved.
+        let (pending, active_clone, active_path, watermark) = {
+            let mut inner = self.lock()?;
+            if let Some(outcome) = &inner.close_outcome {
+                return match outcome {
+                    Ok(()) => Ok(()),
+                    Err(cached) => Err(StoreError::Io {
+                        path: cached.path.clone(),
+                        verb: cached.verb,
+                        source: io::Error::new(cached.kind, cached.message.clone()),
+                    }),
+                };
+            }
+            inner.closed = true;
             inner.stop.store(true, Ordering::Release);
-            // Only a successful fsync makes appended entries durable; a
-            // failed one must not release LeaderDisk signals (honesty).
-            let watermark = match &inner.active {
-                Some(active) if active.sync_data().is_ok() => {
-                    inner.last_indexed().map_or(0, |log_id| log_id.index)
-                }
-                _ => 0,
-            };
+            {
+                let mut reg = self.waiters_lock()?;
+                reg.closed = true;
+            }
+            let watermark = inner.last_indexed().map(|log_id| log_id.index);
+            let active_path = inner.segments.last().map(|s| s.path.clone());
+            let active_clone = inner.active.as_ref().map(File::try_clone);
             let pending = std::mem::take(&mut inner.pending);
-            // The fsync above covers every appended entry: release covered
-            // LeaderDisk waiters honestly, then fail the rest (never
-            // appended, or the fsync failed) so no proposer hangs across
-            // shutdown.
-            let signaled = covered_signals(&mut inner, watermark);
-            let dropped: Vec<LeaderDiskWaiter> =
-                inner.leader_disk.drain().map(|(_, w)| w).collect();
-            drop(inner);
-            for callback in pending {
-                callback.io_completed(Ok(()));
+            (pending, active_clone, active_path, watermark)
+        };
+        let sync_result: io::Result<()> = (|| {
+            mongreldb_fault::inject("raft.log.close.fsync.before").map_err(io::Error::other)?;
+            match active_clone {
+                Some(Ok(file)) => file.sync_data(),
+                Some(Err(err)) => Err(err),
+                None => Ok(()),
             }
-            for waiter in signaled {
-                if let Some(log_id) = waiter.log_id {
-                    let _ = waiter.signal.send(Ok(log_id));
+        })();
+        let err_path = active_path.unwrap_or_else(|| PathBuf::from("<active-segment>"));
+        let (signaled, dropped) = {
+            let mut inner = self.lock()?;
+            if sync_result.is_ok() {
+                if let Some(wm) = watermark {
+                    inner.flushed_watermark =
+                        Some(inner.flushed_watermark.map_or(wm, |f| f.max(wm)));
                 }
             }
-            for waiter in dropped {
-                let _ = waiter.signal.send(Err(LeaderDiskDrop::Closed));
+            inner.close_outcome = Some(match &sync_result {
+                Ok(()) => Ok(()),
+                Err(err) => Err(CachedCloseError {
+                    path: err_path.clone(),
+                    verb: "fsync",
+                    kind: err.kind(),
+                    message: err.to_string(),
+                }),
+            });
+            let mut reg = self.waiters_lock()?;
+            let signaled = if sync_result.is_ok() {
+                watermark.map_or_else(Vec::new, |wm| covered_signals(&mut reg, wm))
+            } else {
+                Vec::new()
+            };
+            let dropped: Vec<LeaderDiskWaiter> = reg.waiters.drain().map(|(_, w)| w).collect();
+            (signaled, dropped)
+        };
+        match sync_result {
+            Ok(()) => {
+                for callback in pending {
+                    callback.io_completed(Ok(()));
+                }
+                for waiter in signaled {
+                    if let Some(log_id) = waiter.log_id {
+                        let _ = waiter.signal.send(Ok(log_id));
+                    }
+                }
+                for waiter in dropped {
+                    let _ = waiter.signal.send(Err(LeaderDiskDrop::Closed));
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let kind = err.kind();
+                let msg = format!("close fsync: {err}");
+                for callback in pending {
+                    callback.io_completed(Err(io::Error::new(kind, msg.clone())));
+                }
+                for waiter in dropped {
+                    let _ = waiter.signal.send(Err(LeaderDiskDrop::Closed));
+                }
+                Err(StoreError::Io {
+                    path: err_path,
+                    verb: "fsync",
+                    source: err,
+                })
             }
         }
     }
@@ -667,7 +1155,7 @@ impl MongrelLogStore {
     pub fn open(group_dir: &Path, config: StorageConfig) -> Result<Self, StoreError> {
         let raft_dir = group_dir.join("raft");
         let log_dir = raft_dir.join("log");
-        std::fs::create_dir_all(&log_dir).map_err(StoreError::io(&log_dir, "create dirs"))?;
+        create_dir_all_durable(&log_dir)?;
 
         let last_purged: Option<RaftLogId> =
             match read_frame_file(&log_dir.join("PURGED"), PURGED_MAGIC)? {
@@ -690,16 +1178,29 @@ impl MongrelLogStore {
         }
         segment_files.sort_by_key(|(first_index, _)| *first_index);
 
+        let hard = HardStateStore { dir: raft_dir };
+        let initial_hard = hard.load()?;
+        let has_hard_state = initial_hard.vote.is_some() || initial_hard.committed.is_some();
+
         let mut inner = LogInner {
             dir: log_dir.clone(),
             segments: Vec::new(),
             index: BTreeMap::new(),
             last_purged,
+            has_hard_state,
+            max_retained_commit_ts: None,
+            max_purged_commit_ts: None,
+            // Conservative on open: recovered active-segment frames (including
+            // OpenRaft's index-0 initial membership entry) may have survived
+            // only in OS page cache across an unclean crash, so leave
+            // `flushed_watermark = None` until an explicit fsync covers them.
+            flushed_watermark: None,
+            closed: false,
+            close_outcome: None,
             active: None,
             active_len: 0,
             active_entry_count: 0,
             pending: Vec::new(),
-            leader_disk: HashMap::new(),
             flusher_spawned: false,
             stop: Arc::new(AtomicBool::new(false)),
             config,
@@ -720,11 +1221,20 @@ impl MongrelLogStore {
             inner.recount_active_entries();
         }
 
+        let initial_meta = CommitTsFloorMeta {
+            last_purged_index: inner.last_purged.map(|id| id.index),
+            max_purged_commit_ts: inner.max_purged_commit_ts,
+            max_retained_commit_ts: inner.max_retained_commit_ts,
+        };
+
         Ok(MongrelLogStore {
             shared: SharedLog {
                 inner: Arc::new(Mutex::new(inner)),
+                fsync_lock: Arc::new(Mutex::new(())),
+                commit_ts_meta: Arc::new(Mutex::new(initial_meta)),
+                waiters: Arc::new(Mutex::new(LeaderDiskRegistry::default())),
             },
-            hard: HardStateStore { dir: raft_dir },
+            hard,
         })
     }
 
@@ -796,15 +1306,27 @@ impl MongrelLogStore {
                 let index = entry.log_id.index;
                 let purged = last_purged.as_ref().is_some_and(|p| index <= p.index);
                 if !purged {
+                    let commit_ts = match &entry.payload {
+                        EntryPayload::Normal(command) => command.commit_ts(),
+                        _ => None,
+                    };
+                    if let Some(ts) = commit_ts {
+                        inner.max_retained_commit_ts = Some(
+                            inner
+                                .max_retained_commit_ts
+                                .map_or(ts, |known| known.max(ts)),
+                        );
+                    }
                     inner.index.insert(
                         index,
-                        (
-                            entry.log_id,
-                            FrameLoc {
+                        IndexedEntry {
+                            log_id: entry.log_id,
+                            loc: FrameLoc {
                                 segment: ordinal,
                                 offset,
                             },
-                        ),
+                            commit_ts,
+                        },
                     );
                 }
             }
@@ -830,12 +1352,101 @@ impl MongrelLogStore {
         self.shared.clone()
     }
 
+    /// Whether durable Raft hard state (a persisted vote or committed id)
+    /// already exists on disk.
+    pub(crate) fn has_hard_state(&self) -> Result<bool, StoreError> {
+        let state = self.hard.load()?;
+        Ok(state.vote.is_some() || state.committed.is_some())
+    }
+
+    /// Flushes any pending Deferred or unsynced recovered log frames under
+    /// `fsync_lock` before persisting hard state (`save_vote` /
+    /// `save_committed`), enforcing OpenRaft's serialized log-then-vote write
+    /// I/O ordering contract.
+    fn flush_pending_before_hard_state(
+        &self,
+        _fsync: &MutexGuard<'_, ()>,
+    ) -> Result<(), StoreError> {
+        let (pending, active_clone, active_path, watermark, needs_sync) = {
+            let mut inner = self.shared.lock()?;
+            if inner.closed {
+                return Err(StoreError::Io {
+                    path: inner.dir.clone(),
+                    verb: "write",
+                    source: io::Error::new(io::ErrorKind::BrokenPipe, "log store is closed"),
+                });
+            }
+            let watermark = inner.last_indexed().map(|log_id| log_id.index);
+            let pending = std::mem::take(&mut inner.pending);
+            let needs_sync = !pending.is_empty()
+                || watermark
+                    .is_some_and(|wm| inner.flushed_watermark.is_none_or(|flushed| wm > flushed));
+            let active_path = inner.segments.last().map(|s| s.path.clone());
+            let active_clone = if needs_sync {
+                inner.active.as_ref().map(File::try_clone)
+            } else {
+                None
+            };
+            (pending, active_clone, active_path, watermark, needs_sync)
+        };
+        if !needs_sync {
+            return Ok(());
+        }
+        let err_path = active_path.unwrap_or_else(|| PathBuf::from("<active-segment>"));
+        mongreldb_fault::inject("raft.log.hard_state_sync.before")
+            .map_err(|f| StoreError::fault(&err_path, "fsync", f))?;
+        let sync_result: io::Result<()> = match active_clone {
+            Some(Ok(file)) => file.sync_data(),
+            Some(Err(err)) => Err(err),
+            None => Ok(()),
+        };
+        match sync_result {
+            Ok(()) => {
+                if let Some(wm) = watermark {
+                    if let Ok(mut inner) = self.shared.lock() {
+                        inner.flushed_watermark =
+                            Some(inner.flushed_watermark.map_or(wm, |f| f.max(wm)));
+                    }
+                }
+                let signaled =
+                    watermark.map_or_else(Vec::new, |wm| self.shared.take_durable_signals(wm));
+                for callback in pending {
+                    callback.io_completed(Ok(()));
+                }
+                for waiter in signaled {
+                    if let Some(log_id) = waiter.log_id {
+                        let _ = waiter.signal.send(Ok(log_id));
+                    }
+                }
+                Ok(())
+            }
+            Err(err) => {
+                let kind = err.kind();
+                let msg = format!("hard-state ordering log fsync: {err}");
+                for callback in pending {
+                    callback.io_completed(Err(io::Error::new(kind, msg.clone())));
+                }
+                Err(StoreError::Io {
+                    path: err_path,
+                    verb: "fsync",
+                    source: err,
+                })
+            }
+        }
+    }
+
     #[allow(clippy::result_large_err)] // openraft's trait fixes this error type
     fn save_hard_state(
         &self,
         vote: Option<RaftVote>,
         committed: Option<RaftLogId>,
     ) -> Result<(), RaftStorageError> {
+        let fsync = self
+            .shared
+            .fsync_guard()
+            .map_err(|e| raft_storage_error(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+        self.flush_pending_before_hard_state(&fsync)
+            .map_err(|e| raft_storage_error(ErrorSubject::Logs, ErrorVerb::Write, e))?;
         let mut state = self
             .hard
             .load()
@@ -848,11 +1459,27 @@ impl MongrelLogStore {
         }
         self.hard
             .save(&state)
-            .map_err(|e| raft_storage_error(ErrorSubject::Vote, ErrorVerb::Write, e))
+            .map_err(|e| raft_storage_error(ErrorSubject::Vote, ErrorVerb::Write, e))?;
+        if state.vote.is_some() || state.committed.is_some() {
+            if let Ok(mut inner) = self.shared.lock() {
+                inner.has_hard_state = true;
+            }
+        }
+        Ok(())
     }
 
     /// Creates a new active segment whose first entry is `first_index`.
+    /// Syncs any outgoing active segment before replacing its handle so no
+    /// rolled-out frames can ever be acknowledged without a covering fsync.
     fn roll_segment(inner: &mut LogInner, first_index: u64) -> Result<(), StoreError> {
+        if let Some(prev) = inner.active.as_ref() {
+            if let Some(prev_meta) = inner.segments.last() {
+                mongreldb_fault::inject("raft.log.rollover.fsync.before")
+                    .map_err(|f| StoreError::fault(&prev_meta.path, "fsync", f))?;
+                prev.sync_data()
+                    .map_err(StoreError::io(&prev_meta.path, "fsync"))?;
+            }
+        }
         let path = inner.dir.join(segment_name(first_index));
         let mut file = File::create(&path).map_err(StoreError::io(&path, "create"))?;
         let mut header = Vec::with_capacity(20);
@@ -879,109 +1506,173 @@ impl MongrelLogStore {
     /// [`MongrelLogStore::fsync_active`]. Returns `true` if anything was
     /// written. Entries are readable as soon as this returns.
     fn write_frames(&self, entries: Vec<RaftLogEntry>) -> Result<bool, StoreError> {
-        let mut inner = self.shared.lock()?;
-        let mut wrote = false;
-        for entry in entries {
-            let index = entry.log_id.index;
-            if let Some((last_index, _)) = inner.index.iter().next_back() {
-                debug_assert!(
-                    index == last_index + 1 || inner.index.contains_key(&index),
-                    "raft log append must not leave holes: last {}, appending {}",
-                    last_index,
-                    index
+        let mut voided_waiters: Vec<LeaderDiskWaiter> = Vec::new();
+        let wrote = {
+            let mut inner = self.shared.lock()?;
+            if inner.closed {
+                let _ = mongreldb_fault::inject("raft.log.write_frames.closed");
+                return Err(StoreError::Io {
+                    path: inner.dir.clone(),
+                    verb: "write",
+                    source: io::Error::new(io::ErrorKind::BrokenPipe, "log store is closed"),
+                });
+            }
+            let mut wrote = false;
+            for entry in entries {
+                let index = entry.log_id.index;
+                if let Some((last_index, _)) = inner.index.iter().next_back() {
+                    debug_assert!(
+                        index == last_index + 1 || inner.index.contains_key(&index),
+                        "raft log append must not leave holes: last {}, appending {}",
+                        last_index,
+                        index
+                    );
+                }
+                // Review m5: a 0-length (or sub-header) active segment left by a
+                // crash between create and header write must not receive entry
+                // frames at offset 0 — roll a fresh segment whenever the active
+                // file is empty so the next reopen always sees a valid header.
+                let need_segment = inner.active.is_none()
+                    || inner.active_len == 0
+                    || (inner.active_entry_count > 0
+                        && inner.active_len >= inner.config.segment_roll_bytes);
+                if need_segment {
+                    // Drop a headerless empty file before rolling so it cannot
+                    // be re-adopted as active on the next open.
+                    if inner.active_len == 0 {
+                        if let Some(last) = inner.segments.last().map(|s| s.path.clone()) {
+                            let _ = std::fs::remove_file(&last);
+                            inner.segments.pop();
+                            inner.active = None;
+                        }
+                    }
+                    Self::roll_segment(&mut inner, index)?;
+                }
+                let body = encode_versioned(&entry)?;
+                let frame = encode_frame(&body);
+                let active = inner.active.as_mut().expect("segment rolled above");
+                active.write_all(&frame).map_err(StoreError::io(
+                    &inner.segments[inner.active_segment_ordinal()].path,
+                    "write",
+                ))?;
+                let loc = FrameLoc {
+                    segment: inner.active_segment_ordinal(),
+                    offset: inner.active_len,
+                };
+                inner.active_len += frame.len() as u64;
+                inner.active_entry_count += 1;
+                // A conflicting overwrite (same index, different log id) voids
+                // the old entry: its waiter can never become durable here. The
+                // real path always truncates first, so this is defensive.
+                let mut replaced_existing = false;
+                if let Some(old_entry) = inner.index.get(&index) {
+                    replaced_existing = true;
+                    let old_log_id = old_entry.log_id;
+                    if old_log_id != entry.log_id {
+                        let mut reg = self.shared.waiters_lock()?;
+                        let voided: Vec<[u8; 16]> = reg
+                            .waiters
+                            .iter()
+                            .filter_map(|(command_id, waiter)| {
+                                (waiter.log_id == Some(old_log_id)).then_some(*command_id)
+                            })
+                            .collect();
+                        for command_id in voided {
+                            if let Some(waiter) = reg.waiters.remove(&command_id) {
+                                voided_waiters.push(waiter);
+                            }
+                        }
+                    }
+                }
+                let commit_ts = match &entry.payload {
+                    EntryPayload::Normal(command) => command.commit_ts(),
+                    _ => None,
+                };
+                inner.index.insert(
+                    index,
+                    IndexedEntry {
+                        log_id: entry.log_id,
+                        loc,
+                        commit_ts,
+                    },
                 );
-            }
-            // Review m5: a 0-length (or sub-header) active segment left by a
-            // crash between create and header write must not receive entry
-            // frames at offset 0 — roll a fresh segment whenever the active
-            // file is empty so the next reopen always sees a valid header.
-            let need_segment = inner.active.is_none()
-                || inner.active_len == 0
-                || (inner.active_entry_count > 0
-                    && inner.active_len >= inner.config.segment_roll_bytes);
-            if need_segment {
-                // Drop a headerless empty file before rolling so it cannot
-                // be re-adopted as active on the next open.
-                if inner.active_len == 0 {
-                    if let Some(last) = inner.segments.last().map(|s| s.path.clone()) {
-                        let _ = std::fs::remove_file(&last);
-                        inner.segments.pop();
-                        inner.active = None;
-                    }
+                if replaced_existing {
+                    inner.recompute_max_retained_commit_ts();
+                } else if let Some(ts) = commit_ts {
+                    inner.max_retained_commit_ts = Some(
+                        inner
+                            .max_retained_commit_ts
+                            .map_or(ts, |known| known.max(ts)),
+                    );
                 }
-                Self::roll_segment(&mut inner, index)?;
-            }
-            let body = encode_versioned(&entry)?;
-            let frame = encode_frame(&body);
-            let active = inner.active.as_mut().expect("segment rolled above");
-            active.write_all(&frame).map_err(StoreError::io(
-                &inner.segments[inner.active_segment_ordinal()].path,
-                "write",
-            ))?;
-            let loc = FrameLoc {
-                segment: inner.active_segment_ordinal(),
-                offset: inner.active_len,
-            };
-            inner.active_len += frame.len() as u64;
-            inner.active_entry_count += 1;
-            // A conflicting overwrite (same index, different log id) voids
-            // the old entry: its waiter can never become durable here. The
-            // real path always truncates first, so this is defensive.
-            if let Some((old_log_id, _)) = inner.index.get(&index) {
-                if *old_log_id != entry.log_id {
-                    let voided: Vec<[u8; 16]> = inner
-                        .leader_disk
-                        .iter()
-                        .filter_map(|(command_id, waiter)| {
-                            (waiter.log_id == Some(*old_log_id)).then_some(*command_id)
-                        })
-                        .collect();
-                    for command_id in voided {
-                        if let Some(waiter) = inner.leader_disk.remove(&command_id) {
-                            let _ = waiter.signal.send(Err(LeaderDiskDrop::Truncated));
+                // Bind a LeaderDisk waiter only when the appended entry matches
+                // its exact proposal identity (command id, expected leader, and
+                // leader-stamped commit timestamp). Blank and membership payloads
+                // carry no command and never bind.
+                if let EntryPayload::Normal(command) = &entry.payload {
+                    if let Some(command_id) = command.command_id() {
+                        let mut reg = self.shared.waiters_lock()?;
+                        if let Some(waiter) = reg.waiters.get_mut(&command_id) {
+                            let leader_matches = waiter
+                                .expected_leader
+                                .is_none_or(|expected| entry.log_id.leader_id == expected);
+                            let ts_matches = waiter
+                                .expected_commit_ts
+                                .is_none_or(|expected_ts| command.commit_ts() == Some(expected_ts));
+                            if waiter.log_id.is_none() && leader_matches && ts_matches {
+                                waiter.log_id = Some(entry.log_id);
+                            }
                         }
                     }
                 }
+                wrote = true;
             }
-            inner.index.insert(index, (entry.log_id, loc));
-            // Bind a LeaderDisk waiter to the entry carrying its command.
-            // Blank and membership payloads carry no command and never bind.
-            if let EntryPayload::Normal(command) = &entry.payload {
-                if let Some(command_id) = command.command_id() {
-                    if let Some(waiter) = inner.leader_disk.get_mut(&command_id) {
-                        if waiter.log_id.is_none() {
-                            waiter.log_id = Some(entry.log_id);
-                        }
-                    }
-                }
+            if wrote {
+                self.shared.publish_commit_ts_meta(&inner);
             }
-            wrote = true;
+            wrote
+        };
+        for waiter in voided_waiters {
+            let _ = waiter.signal.send(Err(LeaderDiskDrop::Truncated));
         }
         Ok(wrote)
     }
 
-    /// Fsyncs the active segment (with fault hooks at the boundary) and
-    /// returns the durability watermark: the highest appended log index
-    /// when the fsync began. Every frame at or below it is durable once
-    /// this returns `Ok`.
+    /// Fsyncs the active segment (with fault hooks at the boundary) without
+    /// holding the metadata lock across disk I/O, and returns the durability
+    /// watermark: the highest appended log index when the fsync began. Every
+    /// frame at or below it (including any segments synced during rollover) is
+    /// durable once this returns `Ok`.
     fn fsync_active(&self) -> Result<u64, StoreError> {
-        let mut inner = self.shared.lock()?;
-        if inner.active.is_none() {
-            return Ok(0);
-        }
-        let watermark = inner.last_indexed().map_or(0, |log_id| log_id.index);
-        let path = inner.segments[inner.active_segment_ordinal()].path.clone();
+        let _fsync = self.shared.fsync_guard()?;
+        let (active_clone, watermark, path) = {
+            let inner = self.shared.lock()?;
+            let Some(active) = inner.active.as_ref() else {
+                return Ok(0);
+            };
+            let watermark = inner.last_indexed().map(|log_id| log_id.index);
+            let path = inner.segments[inner.active_segment_ordinal()].path.clone();
+            let cloned = active.try_clone().map_err(StoreError::io(&path, "clone"))?;
+            (cloned, watermark, path)
+        };
         mongreldb_fault::inject("raft.log.fsync.before")
             .map_err(|f| StoreError::fault(&path, "fsync", f))?;
-        let active = inner.active.as_mut().expect("checked above");
-        active.sync_data().map_err(StoreError::io(&path, "fsync"))?;
+        active_clone
+            .sync_data()
+            .map_err(StoreError::io(&path, "fsync"))?;
+        if let Some(wm) = watermark {
+            if let Ok(mut inner) = self.shared.lock() {
+                inner.flushed_watermark = Some(inner.flushed_watermark.map_or(wm, |f| f.max(wm)));
+            }
+        }
         mongreldb_fault::inject("raft.log.fsync.after")
             .map_err(|f| StoreError::fault(&path, "fsync", f))?;
-        Ok(watermark)
+        Ok(watermark.unwrap_or(0))
     }
 
     /// Queues a flush callback for the Deferred policy, spawning the
-    /// background flusher on first use.
+    /// background flusher on first use. Rejects immediately once storage has
+    /// entered shutdown so late callbacks never hang unresolved.
     fn defer_callback(&self, callback: IOFlushed<MongrelRaftConfig>, interval: Duration) {
         let spawn = {
             let mut inner = match self.shared.lock() {
@@ -991,92 +1682,153 @@ impl MongrelLogStore {
                     return;
                 }
             };
+            if inner.closed {
+                drop(inner);
+                callback.io_completed(Err(io::Error::new(
+                    io::ErrorKind::BrokenPipe,
+                    "log store is closed",
+                )));
+                return;
+            }
             inner.pending.push(callback);
             if inner.flusher_spawned {
                 None
             } else {
                 inner.flusher_spawned = true;
-                Some((self.shared.inner.clone(), inner.stop.clone()))
+                Some((
+                    self.shared.inner.clone(),
+                    self.shared.fsync_lock.clone(),
+                    self.shared.waiters.clone(),
+                    inner.stop.clone(),
+                ))
             }
         };
-        if let Some((inner, stop)) = spawn {
-            tokio::spawn(async move { deferred_flush_loop(inner, stop, interval).await });
+        if let Some((inner, fsync_lock, waiters, stop)) = spawn {
+            tokio::spawn(async move {
+                deferred_flush_loop(inner, fsync_lock, waiters, stop, interval).await
+            });
         }
     }
 
     fn truncate_log(&self, log_id: RaftLogId) -> Result<(), StoreError> {
-        let mut inner = self.shared.lock()?;
-        let first_victim = inner
-            .index
-            .range(log_id.index..)
-            .next()
-            .map(|(_, (_, loc))| *loc);
-        if let Some(victim) = first_victim {
-            // Review N1: victim segments are deleted *before* the directory
-            // fsync. A crash in between can resurrect truncated *uncommitted*
-            // entries on reopen. That is benign under raft (uncommitted
-            // entries may reappear; they are re-truncated by the next leader
-            // append and can never be committed under their old term). Do not
-            // "fix" this by fsyncing the directory first — that would make
-            // a crash leave an empty hole the open path cannot recover.
-            // Delete every segment after the victim's segment.
-            for meta in inner.segments.drain(victim.segment + 1..) {
-                std::fs::remove_file(&meta.path).map_err(StoreError::io(&meta.path, "delete"))?;
+        let voided_waiters = {
+            let _fsync = self.shared.fsync_guard()?;
+            let mut inner = self.shared.lock()?;
+            if inner.closed {
+                return Err(StoreError::Io {
+                    path: inner.dir.clone(),
+                    verb: "truncate",
+                    source: io::Error::new(io::ErrorKind::BrokenPipe, "log store is closed"),
+                });
             }
-            // Truncate the victim's segment at its frame start (possibly
-            // leaving a header-only active segment, which is fine).
-            let path = inner.segments[victim.segment].path.clone();
-            let file = OpenOptions::new()
-                .write(true)
-                .open(&path)
-                .map_err(StoreError::io(&path, "open truncate"))?;
-            file.set_len(victim.offset)
-                .map_err(StoreError::io(&path, "truncate"))?;
-            file.sync_data().map_err(StoreError::io(&path, "fsync"))?;
-            inner.active = Some(
-                OpenOptions::new()
-                    .append(true)
+            let first_victim = inner
+                .index
+                .range(log_id.index..)
+                .next()
+                .map(|(_, entry)| entry.loc);
+            if let Some(victim) = first_victim {
+                // Review N1: victim segments are deleted *before* the directory
+                // fsync. A crash in between can resurrect truncated *uncommitted*
+                // entries on reopen. That is benign under raft (uncommitted
+                // entries may reappear; they are re-truncated by the next leader
+                // append and can never be committed under their old term). Do not
+                // "fix" this by fsyncing the directory first — that would make
+                // a crash leave an empty hole the open path cannot recover.
+                // Delete every segment after the victim's segment.
+                for meta in inner.segments.drain(victim.segment + 1..) {
+                    std::fs::remove_file(&meta.path)
+                        .map_err(StoreError::io(&meta.path, "delete"))?;
+                }
+                // Truncate the victim's segment at its frame start (possibly
+                // leaving a header-only active segment, which is fine).
+                let path = inner.segments[victim.segment].path.clone();
+                let file = OpenOptions::new()
+                    .write(true)
                     .open(&path)
-                    .map_err(StoreError::io(&path, "open append"))?,
-            );
-            inner.active_len = victim.offset;
-            fsync_dir(&inner.dir)?;
-        }
-        inner.index.retain(|index, _| *index < log_id.index);
-        // LeaderDisk waiters bound to truncated entries can never become
-        // leader-local durable here (the entry is gone): fail them honestly.
-        // These are exactly the old-term conflicting entries raft removes on
-        // leadership change, which scopes waiters to their proposal's term.
-        let voided: Vec<[u8; 16]> = inner
-            .leader_disk
-            .iter()
-            .filter_map(|(command_id, waiter)| {
-                waiter
-                    .log_id
-                    .filter(|bound| bound.index >= log_id.index)
-                    .map(|_| *command_id)
-            })
-            .collect();
-        for command_id in voided {
-            if let Some(waiter) = inner.leader_disk.remove(&command_id) {
-                let _ = waiter.signal.send(Err(LeaderDiskDrop::Truncated));
+                    .map_err(StoreError::io(&path, "open truncate"))?;
+                file.set_len(victim.offset)
+                    .map_err(StoreError::io(&path, "truncate"))?;
+                file.sync_data().map_err(StoreError::io(&path, "fsync"))?;
+                inner.active = Some(
+                    OpenOptions::new()
+                        .append(true)
+                        .open(&path)
+                        .map_err(StoreError::io(&path, "open append"))?,
+                );
+                inner.active_len = victim.offset;
+                fsync_dir(&inner.dir)?;
             }
+            inner.index.retain(|index, _| *index < log_id.index);
+            inner.flushed_watermark = inner.flushed_watermark.and_then(|flushed| {
+                if log_id.index == 0 {
+                    None
+                } else {
+                    Some(flushed.min(log_id.index - 1))
+                }
+            });
+            inner.recompute_max_retained_commit_ts();
+            // LeaderDisk waiters bound to truncated entries can never become
+            // leader-local durable here (the entry is gone): fail them honestly.
+            // These are exactly the old-term conflicting entries raft removes on
+            // leadership change, which scopes waiters to their proposal's term.
+            let mut reg = self.shared.waiters_lock()?;
+            let voided_keys: Vec<[u8; 16]> = reg
+                .waiters
+                .iter()
+                .filter_map(|(command_id, waiter)| {
+                    waiter
+                        .log_id
+                        .filter(|bound| bound.index >= log_id.index)
+                        .map(|_| *command_id)
+                })
+                .collect();
+            let voided_waiters: Vec<LeaderDiskWaiter> = voided_keys
+                .into_iter()
+                .filter_map(|command_id| reg.waiters.remove(&command_id))
+                .collect();
+            drop(reg);
+            inner.recount_active_entries();
+            self.shared.publish_commit_ts_meta(&inner);
+            voided_waiters
+        };
+        for waiter in voided_waiters {
+            let _ = waiter.signal.send(Err(LeaderDiskDrop::Truncated));
         }
-        inner.recount_active_entries();
         Ok(())
     }
 
     fn purge_log(&self, log_id: RaftLogId) -> Result<(), StoreError> {
         let mut inner = self.shared.lock()?;
+        if inner.closed {
+            return Err(StoreError::Io {
+                path: inner.dir.clone(),
+                verb: "purge",
+                source: io::Error::new(io::ErrorKind::BrokenPipe, "log store is closed"),
+            });
+        }
+        let mut purged_max = inner.max_purged_commit_ts;
+        for (&index, entry) in &inner.index {
+            if index <= log_id.index {
+                if let Some(ts) = entry.commit_ts {
+                    purged_max = Some(purged_max.map_or(ts, |known| known.max(ts)));
+                }
+            } else {
+                break;
+            }
+        }
+        inner.max_purged_commit_ts = purged_max;
         inner.index.retain(|index, _| *index > log_id.index);
+        inner.recompute_max_retained_commit_ts();
         inner.last_purged = Some(log_id);
+        self.shared.publish_commit_ts_meta(&inner);
 
         // Persist the purge point atomically before deleting anything.
         let body = encode_versioned(&log_id)?;
         write_frame_file(&inner.dir, "PURGED", PURGED_MAGIC, &body)?;
 
-        // Delete segments fully covered by the purge point. Segment `i`
-        // covers `[first_i, first_{i+1})`; the last covers `[first_last, ∞)`.
+        // Delete segments fully covered by the purge point one at a time so
+        // an error mid-deletion never desynchronizes `inner.segments` from
+        // remaining `entry.loc.segment` ordinals.
         let mut covered = 0usize;
         for i in 0..inner.segments.len() {
             let range_end = inner
@@ -1089,15 +1841,35 @@ impl MongrelLogStore {
                 break;
             }
         }
-        for meta in inner.segments.drain(..covered) {
-            std::fs::remove_file(&meta.path).map_err(StoreError::io(&meta.path, "delete"))?;
+        let mut removed = 0usize;
+        let mut delete_err: Option<StoreError> = None;
+        for _ in 0..covered {
+            let path = inner.segments[0].path.clone();
+            match std::fs::remove_file(&path) {
+                Ok(()) => {
+                    inner.segments.remove(0);
+                    removed += 1;
+                }
+                Err(source) => {
+                    delete_err = Some(StoreError::Io {
+                        path,
+                        verb: "delete",
+                        source,
+                    });
+                    break;
+                }
+            }
         }
-        for (_, loc) in inner.index.values_mut() {
-            // Remaining locations referenced segments at or past `covered`.
-            loc.segment -= covered;
-        }
-        if covered > 0 {
-            fsync_dir(&inner.dir)?;
+        if removed > 0 {
+            for entry in inner.index.values_mut() {
+                // Remaining locations referenced segments at or past `removed`.
+                entry.loc.segment -= removed;
+            }
+            if delete_err.is_none() {
+                fsync_dir(&inner.dir)?;
+            } else {
+                let _ = fsync_dir(&inner.dir);
+            }
         }
         if inner.segments.is_empty() {
             // Every segment was purged: the next append rolls a fresh one.
@@ -1105,17 +1877,23 @@ impl MongrelLogStore {
             inner.active_len = 0;
         }
         inner.recount_active_entries();
+        if let Some(err) = delete_err {
+            return Err(err);
+        }
         Ok(())
     }
 }
 
 /// Background flusher for [`FsyncPolicy::Deferred`]: fsyncs the active
-/// segment on `interval` and releases the queued flush callbacks only after
-/// the fsync, preserving the "durable when acknowledged" contract. LeaderDisk
-/// waiters ride the same boundary: they are signaled from the drained batch,
-/// strictly after the batch fsync (never on the error path).
+/// segment on `interval` (without holding the metadata mutex across disk I/O)
+/// and releases the queued flush callbacks only after the fsync, preserving
+/// the "durable when acknowledged" contract. LeaderDisk waiters ride the same
+/// boundary: they are signaled from the drained batch, strictly after the
+/// batch fsync (never on the error path).
 async fn deferred_flush_loop(
     inner: Arc<Mutex<LogInner>>,
+    fsync_lock: Arc<Mutex<()>>,
+    waiters: Arc<Mutex<LeaderDiskRegistry>>,
     stop: Arc<AtomicBool>,
     interval: Duration,
 ) {
@@ -1124,7 +1902,10 @@ async fn deferred_flush_loop(
         if stop.load(Ordering::Acquire) {
             return;
         }
-        let (drained, signaled): (Vec<IOFlushed<MongrelRaftConfig>>, Vec<LeaderDiskWaiter>) = {
+        let Ok(_fsync) = fsync_lock.lock() else {
+            return;
+        };
+        let (pending, active_clone, watermark) = {
             let mut guard = match inner.lock() {
                 Ok(guard) => guard,
                 Err(_) => return,
@@ -1132,32 +1913,46 @@ async fn deferred_flush_loop(
             if guard.pending.is_empty() {
                 continue;
             }
-            let result = match guard.active.as_mut() {
-                Some(active) => active.sync_data(),
-                None => Ok(()),
-            };
-            match result {
-                Ok(()) => {
-                    let watermark = guard.last_indexed().map_or(0, |log_id| log_id.index);
-                    (
-                        std::mem::take(&mut guard.pending),
-                        covered_signals(&mut guard, watermark),
-                    )
-                }
-                Err(error) => {
-                    let pending = std::mem::take(&mut guard.pending);
-                    drop(guard);
-                    for callback in pending {
-                        callback.io_completed(Err(io::Error::new(
-                            error.kind(),
-                            format!("deferred fsync: {error}"),
-                        )));
+            let watermark = guard.last_indexed().map(|log_id| log_id.index);
+            let active_clone = guard.active.as_ref().map(File::try_clone);
+            let pending = std::mem::take(&mut guard.pending);
+            (pending, active_clone, watermark)
+        };
+        let result: io::Result<()> = match active_clone {
+            Some(Ok(file)) => file.sync_data(),
+            Some(Err(err)) => Err(err),
+            None => Ok(()),
+        };
+        let signaled = match result {
+            Ok(()) => {
+                if let Some(wm) = watermark {
+                    if let Ok(mut guard) = inner.lock() {
+                        guard.flushed_watermark =
+                            Some(guard.flushed_watermark.map_or(wm, |f| f.max(wm)));
                     }
-                    continue;
                 }
+                let mut reg = match waiters.lock() {
+                    Ok(reg) => reg,
+                    Err(_) => return,
+                };
+                watermark.map_or_else(Vec::new, |wm| covered_signals(&mut reg, wm))
+            }
+            Err(error) => {
+                for callback in pending {
+                    callback.io_completed(Err(io::Error::new(
+                        error.kind(),
+                        format!("deferred fsync: {error}"),
+                    )));
+                }
+                drop(_fsync);
+                continue;
             }
         };
-        for callback in drained {
+        // Keep `_fsync` held across non-blocking callback/waiter delivery so
+        // `save_hard_state` cannot persist and publish hard state before
+        // earlier covered callbacks and waiters have been notified.
+        let _ = mongreldb_fault::inject("raft.log.deferred_flush.before_notify");
+        for callback in pending {
             callback.io_completed(Ok(()));
         }
         for waiter in signaled {
@@ -1165,6 +1960,7 @@ async fn deferred_flush_loop(
                 let _ = waiter.signal.send(Ok(log_id));
             }
         }
+        drop(_fsync);
     }
 }
 
@@ -1590,7 +2386,7 @@ mod tests {
         store.write_frames(vec![entry(1, 1, 1)]).unwrap();
         // Entries are readable before the flusher runs.
         assert_eq!(store.shared_log().read_entries(1, 2, 1).unwrap().len(), 1);
-        store.shared_log().close(); // close fsyncs and releases pending callbacks
+        store.shared_log().close().unwrap(); // close fsyncs and releases pending callbacks
         drop(store);
         let store = MongrelLogStore::open(tmp.path(), StorageConfig::default()).unwrap();
         assert_eq!(store.shared_log().read_entries(1, 2, 1).unwrap().len(), 1);
@@ -1694,7 +2490,7 @@ mod tests {
             .register_leader_disk_waiter(command_id_of(10))
             .unwrap();
         // The command was never appended: shutdown resolves the waiter.
-        shared.close();
+        shared.close().unwrap();
         assert_eq!(receiver.try_recv().unwrap(), Err(LeaderDiskDrop::Closed));
     }
 
@@ -1709,5 +2505,498 @@ mod tests {
         assert!(shared
             .register_leader_disk_waiter(command_id_of(10))
             .is_err());
+    }
+
+    #[test]
+    fn max_commit_ts_info_tracks_append_truncate_purge_and_reopen() {
+        let entry_ts = |term: u64, index: u64, id_byte: u8, micros: u64| {
+            let envelope = CommandEnvelope::new(1, [id_byte; 16], vec![id_byte; 4]);
+            RaftLogEntry {
+                log_id: crate::identity::test_log_id(term, 1, index),
+                payload: EntryPayload::Normal(ReplicatedCommand::new(
+                    CommandKind::Transaction,
+                    envelope,
+                    HlcTimestamp {
+                        physical_micros: micros,
+                        logical: 0,
+                        node_tiebreaker: 1,
+                    },
+                )),
+            }
+        };
+        let ts = |micros: u64| HlcTimestamp {
+            physical_micros: micros,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+
+        let tmp = tempfile::tempdir().unwrap();
+        {
+            let store = MongrelLogStore::open(tmp.path(), StorageConfig::default()).unwrap();
+            let shared = store.shared_log();
+            assert_eq!(shared.max_commit_ts_info().unwrap(), (None, None));
+
+            append_and_sync(
+                &store,
+                vec![
+                    entry_ts(1, 1, 1, 100),
+                    entry_ts(1, 2, 2, 250),
+                    entry_ts(1, 3, 3, 300),
+                    blank_entry(1, 4),
+                ],
+            );
+            assert_eq!(shared.max_commit_ts_info().unwrap(), (None, Some(ts(300))));
+
+            // Truncating index 3.. removes 300 and recomputes max to 250.
+            store
+                .truncate_log(crate::identity::test_log_id(1, 1, 3))
+                .unwrap();
+            assert_eq!(shared.max_commit_ts_info().unwrap(), (None, Some(ts(250))));
+
+            // Re-append at index 3 and purge through index 2: retains 400 and
+            // remembers purged 250.
+            append_and_sync(&store, vec![entry_ts(2, 3, 4, 400)]);
+            store
+                .purge_log(crate::identity::test_log_id(1, 1, 2))
+                .unwrap();
+            assert_eq!(
+                shared.max_commit_ts_info().unwrap(),
+                (Some(2), Some(ts(400)))
+            );
+
+            // Purging index 3 leaves no retained entries, yet the in-memory
+            // purged ceiling still reports 400.
+            store
+                .purge_log(crate::identity::test_log_id(2, 1, 3))
+                .unwrap();
+            assert_eq!(
+                shared.max_commit_ts_info().unwrap(),
+                (Some(3), Some(ts(400)))
+            );
+        }
+
+        // Reopen on a store with retained entries reconstructs the maximum
+        // across all retained frames (including already-applied ones).
+        let tmp2 = tempfile::tempdir().unwrap();
+        {
+            let store = MongrelLogStore::open(tmp2.path(), StorageConfig::default()).unwrap();
+            append_and_sync(&store, vec![entry_ts(1, 1, 1, 100), entry_ts(1, 2, 1, 550)]);
+        }
+        let store = MongrelLogStore::open(tmp2.path(), StorageConfig::default()).unwrap();
+        assert_eq!(
+            store.shared_log().max_commit_ts_info().unwrap(),
+            (None, Some(ts(550)))
+        );
+    }
+
+    #[tokio::test]
+    async fn leader_disk_waiter_binds_exact_proposal_identity_and_guards_generation() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MongrelLogStore::open(tmp.path(), StorageConfig::default()).unwrap();
+        let shared = store.shared_log();
+
+        let leader_t1 = openraft::impls::leader_id_adv::LeaderId {
+            term: 1,
+            node_id: 1,
+        };
+        let leader_t2 = openraft::impls::leader_id_adv::LeaderId {
+            term: 2,
+            node_id: 2,
+        };
+        let ts_a = HlcTimestamp {
+            physical_micros: 100,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+        let ts_b = HlcTimestamp {
+            physical_micros: 101,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+
+        // Register a LeaderDisk waiter for (cmd=10, leader=t1, ts=ts_b).
+        let (guard_b, mut rx_b) = shared
+            .register_leader_disk_waiter_for_proposal(command_id_of(10), leader_t1, ts_b)
+            .unwrap();
+
+        // Appending an earlier Quorum entry with the SAME command_id=10 but
+        // ts=ts_a MUST NOT bind B's waiter!
+        let make_entry = |term: u64, node: u64, idx: u64, ts: HlcTimestamp| RaftLogEntry {
+            log_id: crate::identity::test_log_id(term, node, idx),
+            payload: EntryPayload::Normal(ReplicatedCommand::new(
+                CommandKind::Transaction,
+                CommandEnvelope::new(1, command_id_of(10), vec![10; 4]),
+                ts,
+            )),
+        };
+        append_and_sync(&store, vec![make_entry(1, 1, 1, ts_a)]);
+        shared.signal_durable(1);
+        assert!(
+            rx_b.try_recv().is_err(),
+            "different commit_ts must never bind LeaderDisk waiter"
+        );
+
+        // Appending a replicated entry from a DIFFERENT leader (t2, node 2)
+        // with the same command_id and even ts_b MUST NOT bind B's waiter!
+        append_and_sync(&store, vec![make_entry(2, 2, 2, ts_b)]);
+        shared.signal_durable(2);
+        assert!(
+            rx_b.try_recv().is_err(),
+            "different leader_id must never bind LeaderDisk waiter"
+        );
+
+        // Appending the exact matching entry binds and signals B cleanly.
+        append_and_sync(&store, vec![make_entry(1, 1, 3, ts_b)]);
+        shared.signal_durable(3);
+        assert_eq!(
+            rx_b.try_recv().unwrap().unwrap(),
+            crate::identity::test_log_id(1, 1, 3)
+        );
+
+        // ABA check: registering a new generation for cmd=10 and then dropping
+        // the old `guard_b` MUST NOT remove the new waiter!
+        let (guard_c, mut rx_c) = shared
+            .register_leader_disk_waiter_for_proposal(command_id_of(10), leader_t2, ts_b)
+            .unwrap();
+        drop(guard_b); // intentionally not disarmed to exercise generation check!
+        append_and_sync(&store, vec![make_entry(2, 2, 4, ts_b)]);
+        shared.signal_durable(4);
+        assert_eq!(
+            rx_c.try_recv().unwrap().unwrap(),
+            crate::identity::test_log_id(2, 2, 4)
+        );
+        drop(guard_c);
+
+        // External drop / abort check: dropping an unconsumed guard immediately
+        // frees the command_id slot for a subsequent registration.
+        let (guard_aborted, _rx_aborted) = shared
+            .register_leader_disk_waiter_for_proposal(command_id_of(11), leader_t1, ts_a)
+            .unwrap();
+        drop(guard_aborted);
+        let (_guard_retry, _rx_retry) = shared
+            .register_leader_disk_waiter_for_proposal(command_id_of(11), leader_t1, ts_b)
+            .unwrap();
+    }
+
+    #[test]
+    fn segment_rollover_within_single_batch_syncs_outgoing_segment() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = StorageConfig {
+            segment_roll_bytes: 128,
+            ..StorageConfig::default()
+        };
+        let store = MongrelLogStore::open(tmp.path(), config).unwrap();
+        // A single multi-entry write_frames batch that triggers multiple
+        // segment rollovers must succeed and persist every frame cleanly.
+        let entries: Vec<_> = (1..=8u64).map(|i| entry(1, i, i as u8)).collect();
+        store.write_frames(entries.clone()).unwrap();
+        let watermark = store.fsync_active().unwrap();
+        assert_eq!(watermark, 8);
+        drop(store);
+
+        let reopened = MongrelLogStore::open(tmp.path(), StorageConfig::default()).unwrap();
+        assert_eq!(
+            reopened.shared_log().read_entries(1, 100, 100).unwrap(),
+            entries
+        );
+    }
+
+    #[test]
+    fn closed_log_rejects_late_writes_and_waiter_registrations() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MongrelLogStore::open(tmp.path(), StorageConfig::default()).unwrap();
+        let shared = store.shared_log();
+        append_and_sync(&store, vec![entry(1, 1, 1)]);
+        shared.close().unwrap();
+
+        assert!(store.write_frames(vec![entry(1, 2, 2)]).is_err());
+        let leader = openraft::impls::leader_id_adv::LeaderId {
+            term: 1,
+            node_id: 1,
+        };
+        assert!(shared
+            .register_leader_disk_waiter_for_proposal(command_id_of(2), leader, HlcTimestamp::ZERO)
+            .is_err());
+    }
+
+    #[test]
+    fn read_entries_checked_detects_purge_gap_atomically() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MongrelLogStore::open(tmp.path(), StorageConfig::default()).unwrap();
+        let shared = store.shared_log();
+        append_and_sync(&store, (1..=10u64).map(|i| entry(1, i, i as u8)).collect());
+
+        // Batch 1 reads indices 1..=4 cleanly before any purge.
+        match shared.read_entries_checked(1, 1, 11, 4).unwrap() {
+            CheckedEntries::Entries(batch) => assert_eq!(batch.len(), 4),
+            CheckedEntries::PurgedGap { .. } => panic!("unexpected purge gap"),
+        }
+
+        // Purging up to index 4 leaves index 5 intact -> reading with
+        // `min_unpurged = 5` (after.index = 4, exact equality!) succeeds cleanly.
+        store
+            .purge_log(crate::identity::test_log_id(1, 1, 4))
+            .unwrap();
+        match shared.read_entries_checked(5, 5, 11, 3).unwrap() {
+            CheckedEntries::Entries(batch) => {
+                assert_eq!(batch.len(), 3);
+                assert_eq!(batch[0].log_id.index, 5);
+            }
+            CheckedEntries::PurgedGap { .. } => panic!("unexpected purge gap at intact cursor"),
+        }
+
+        // Purging up to index 8 creates a gap before continuation cursor=8
+        // -> atomic check reports PurgedGap instead of skipping entry 8.
+        store
+            .purge_log(crate::identity::test_log_id(1, 1, 8))
+            .unwrap();
+        match shared.read_entries_checked(8, 8, 11, 4).unwrap() {
+            CheckedEntries::PurgedGap { purged_index } => assert_eq!(purged_index, 8),
+            CheckedEntries::Entries(_) => panic!("expected PurgedGap when purge crosses cursor"),
+        }
+    }
+
+    #[tokio::test]
+    async fn deferred_save_vote_flushes_pending_log_frames_before_returning() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = StorageConfig {
+            fsync_policy: FsyncPolicy::Deferred {
+                interval: Duration::from_secs(60),
+            },
+            ..StorageConfig::default()
+        };
+        let mut store = MongrelLogStore::open(tmp.path(), config).unwrap();
+        let shared = store.shared_log();
+
+        let mut rx = shared
+            .register_leader_disk_waiter(command_id_of(1))
+            .unwrap();
+        // Write frames WITHOUT fsyncing (Deferred path): waiter is bound, not
+        // yet signaled because fsync hasn't run.
+        store.write_frames(vec![entry(1, 1, 1)]).unwrap();
+        assert!(rx.try_recv().is_err());
+
+        // Persisting hard state (vote) MUST flush earlier deferred log frames
+        // first and signal the covered LeaderDisk waiter BEFORE returning!
+        let vote = openraft::Vote::new(2, 1);
+        store.save_vote(&vote).await.unwrap();
+        assert_eq!(
+            rx.try_recv().unwrap().unwrap(),
+            crate::identity::test_log_id(1, 1, 1)
+        );
+        assert_eq!(store.read_vote().await.unwrap(), Some(vote));
+        shared.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn reopened_store_conservatively_resyncs_recovered_frames_before_hard_state() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = StorageConfig {
+            fsync_policy: FsyncPolicy::Deferred {
+                interval: Duration::from_secs(60),
+            },
+            ..StorageConfig::default()
+        };
+        {
+            let store = MongrelLogStore::open(tmp.path(), config.clone()).unwrap();
+            // Simulate an unclean crash leaving an unsynced complete frame in
+            // page cache (drop without close/fsync).
+            store.write_frames(vec![entry(1, 1, 1)]).unwrap();
+        }
+        let mut reopened = MongrelLogStore::open(tmp.path(), config).unwrap();
+        let shared = reopened.shared_log();
+        // Round-5 H3 / Round-6 H1: recovered active-segment frames MUST NOT be
+        // presumed durable on reopen (`flushed_watermark == None`).
+        assert_eq!(shared.lock().unwrap().flushed_watermark, None);
+        let vote = openraft::Vote::new(3, 1);
+        reopened.save_vote(&vote).await.unwrap();
+        // First hard-state write synchronized the recovered frame and advanced
+        // `flushed_watermark` to cover index 1.
+        assert_eq!(shared.lock().unwrap().flushed_watermark, Some(1));
+        assert_eq!(reopened.read_vote().await.unwrap(), Some(vote));
+        shared.close().unwrap();
+
+        // Index-0 initial membership boundary (Round-6 H1): a store reopened
+        // with ONLY an index-0 membership entry must still synchronize it
+        // before `save_vote` persists hard state.
+        let tmp_zero = tempfile::tempdir().unwrap();
+        let zero_cfg = StorageConfig {
+            fsync_policy: FsyncPolicy::Deferred {
+                interval: Duration::from_secs(60),
+            },
+            ..StorageConfig::default()
+        };
+        {
+            let store = MongrelLogStore::open(tmp_zero.path(), zero_cfg.clone()).unwrap();
+            let membership_entry = RaftLogEntry {
+                log_id: crate::identity::test_log_id(0, 0, 0),
+                payload: EntryPayload::Membership(openraft::Membership::new_with_defaults(
+                    vec![std::collections::BTreeSet::from([1u64])],
+                    std::iter::empty::<u64>(),
+                )),
+            };
+            store.write_frames(vec![membership_entry]).unwrap();
+        }
+        let mut reopened_zero = MongrelLogStore::open(tmp_zero.path(), zero_cfg).unwrap();
+        let shared_zero = reopened_zero.shared_log();
+        assert_eq!(shared_zero.lock().unwrap().flushed_watermark, None);
+        let vote0 = openraft::Vote::new(1, 1);
+        reopened_zero.save_vote(&vote0).await.unwrap();
+        assert_eq!(shared_zero.lock().unwrap().flushed_watermark, Some(0));
+        assert_eq!(reopened_zero.read_vote().await.unwrap(), Some(vote0));
+        shared_zero.close().unwrap();
+    }
+
+    #[tokio::test]
+    async fn seal_if_empty_rejects_write_frames_hard_state_truncate_purge_and_waiters() {
+        // (1) Empty store seals cleanly and directly rejects EVERY mutation
+        // path (`write_frames`, `save_vote`, `truncate_log`, `purge_log`,
+        // waiter registration) without creating segment or hard-state files.
+        let tmp = tempfile::tempdir().unwrap();
+        let mut store = MongrelLogStore::open(tmp.path(), StorageConfig::default()).unwrap();
+        let shared = store.shared_log();
+        assert!(shared.seal_if_empty().unwrap());
+        assert!(
+            !shared.seal_if_empty().unwrap(),
+            "second seal_if_empty on already-sealed store must return false"
+        );
+
+        assert!(matches!(
+            store.write_frames(vec![entry(1, 1, 1)]),
+            Err(StoreError::Io { verb: "write", .. })
+        ));
+        assert!(store.save_vote(&openraft::Vote::new(1, 1)).await.is_err());
+        assert!(matches!(
+            store.truncate_log(crate::identity::test_log_id(1, 1, 1)),
+            Err(StoreError::Io {
+                verb: "truncate",
+                ..
+            })
+        ));
+        assert!(matches!(
+            store.purge_log(crate::identity::test_log_id(1, 1, 1)),
+            Err(StoreError::Io { verb: "purge", .. })
+        ));
+        assert!(shared
+            .register_leader_disk_waiter(command_id_of(1))
+            .is_err());
+        assert!(!tmp.path().join("raft/hard-state").exists());
+        let seg_count = std::fs::read_dir(tmp.path().join("raft/log"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".seg"))
+            })
+            .count();
+        assert_eq!(
+            seg_count, 0,
+            "sealed store must not create any segment file"
+        );
+
+        // (2) Non-empty store (vote-only OR entry-present) refuses seal and
+        // remains open/writable.
+        let tmp_vote = tempfile::tempdir().unwrap();
+        let mut vote_store =
+            MongrelLogStore::open(tmp_vote.path(), StorageConfig::default()).unwrap();
+        vote_store
+            .save_vote(&openraft::Vote::new(2, 1))
+            .await
+            .unwrap();
+        assert!(!vote_store.shared_log().seal_if_empty().unwrap());
+        assert!(vote_store.write_frames(vec![entry(2, 1, 1)]).unwrap());
+    }
+
+    #[test]
+    fn create_dir_all_durable_resolves_relative_anchor_and_handles_retry() {
+        // Fresh single-component relative path: empty parent of `"__nonexistent__"`
+        // MUST resolve to `"."`, never leaving `"__nonexistent__"` as its own anchor.
+        let rel_probe = Path::new("__mongreldb_rel_anchor_probe__/nested/raft/log");
+        let (missing, anchor) = collect_missing_and_anchor(rel_probe).unwrap();
+        assert_eq!(anchor, Path::new("."));
+        assert_eq!(
+            missing,
+            vec![
+                PathBuf::from("__mongreldb_rel_anchor_probe__/nested/raft/log"),
+                PathBuf::from("__mongreldb_rel_anchor_probe__/nested/raft"),
+                PathBuf::from("__mongreldb_rel_anchor_probe__/nested"),
+                PathBuf::from("__mongreldb_rel_anchor_probe__"),
+            ]
+        );
+        assert_eq!(parent_dir_or_dot(Path::new("node")), Some(Path::new(".")));
+
+        // Real nested relative path creation + retry idempotency (syncs on
+        // second call too without failing).
+        let unique = format!(
+            "tmp-rel-durable-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        struct RemoveDirGuard(PathBuf);
+        impl Drop for RemoveDirGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let rel_root = PathBuf::from("target").join(&unique);
+        let _cleanup = RemoveDirGuard(rel_root.clone());
+        // Deep 6-level relative path (`target/<unique>/a/b/raft/log`) proves
+        // arbitrary depth beyond any fixed limit syncs every directory all the
+        // way to `"."`, including after an interrupted fsync retry AND partial
+        // creation retry!
+        let deep_rel = rel_root.join("a").join("b").join("raft").join("log");
+        assert!(deep_rel.is_relative());
+        let expected_chain = vec![
+            deep_rel.clone(),
+            rel_root.join("a").join("b").join("raft"),
+            rel_root.join("a").join("b"),
+            rel_root.join("a"),
+            rel_root.clone(),
+            PathBuf::from("target"),
+            PathBuf::from("."),
+        ];
+
+        // (1) First attempt creates all directories, then fails `fsync_dir` on
+        // the 2nd directory before reaching `"."`.
+        let mut failed_syncs = Vec::new();
+        let err = create_dir_all_durable_with(&deep_rel, &mut |dir| {
+            failed_syncs.push(dir.to_path_buf());
+            if failed_syncs.len() == 2 {
+                return Err(StoreError::io(dir, "dir fsync")(io::Error::other(
+                    "injected mid-chain fsync failure",
+                )));
+            }
+            fsync_dir(dir)
+        });
+        assert!(err.is_err());
+        assert!(deep_rel.is_dir());
+        assert_eq!(failed_syncs, expected_chain[..2]);
+
+        // (2) Retry when all directories already exist (`missing.is_empty()`):
+        // MUST still synchronize EVERY directory in the full chain up to `"."`!
+        let mut retry_syncs = Vec::new();
+        create_dir_all_durable_with(&deep_rel, &mut |dir| {
+            retry_syncs.push(dir.to_path_buf());
+            fsync_dir(dir)
+        })
+        .unwrap();
+        assert_eq!(retry_syncs, expected_chain);
+
+        // (3) Partial-creation retry: add a deeper leaf (`extra`) under the
+        // already-created hierarchy and confirm full ancestor chain sync.
+        let deeper_rel = deep_rel.join("extra");
+        let mut partial_syncs = Vec::new();
+        create_dir_all_durable_with(&deeper_rel, &mut |dir| {
+            partial_syncs.push(dir.to_path_buf());
+            fsync_dir(dir)
+        })
+        .unwrap();
+        let mut expected_partial = vec![deeper_rel];
+        expected_partial.extend(expected_chain);
+        assert_eq!(partial_syncs, expected_partial);
     }
 }

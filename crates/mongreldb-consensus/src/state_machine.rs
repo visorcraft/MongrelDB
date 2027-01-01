@@ -61,7 +61,8 @@ use crate::identity::{
     RaftStorageError, RaftStoredMembership, ReplicatedCommand,
 };
 use crate::storage::{
-    decode_versioned, encode_versioned, read_frame_file, write_frame_file, StoreError,
+    create_dir_all_durable, decode_versioned, encode_versioned, fsync_dir, parent_dir_or_dot,
+    read_frame_file, write_frame_file, StoreError,
 };
 use mongreldb_log::commit_log::LogPosition;
 use mongreldb_log::envelope::CommandEnvelope;
@@ -79,6 +80,8 @@ const MEMBERSHIP_MAGIC: &[u8; 8] = b"MRFT-MB1";
 const APPLIED_MAGIC: &[u8; 8] = b"MRFT-AP1";
 const SNAP_CURRENT_MAGIC: &[u8; 8] = b"MRFT-SC1";
 const SNAP_MAGIC: &[u8; 8] = b"MRFT-SN1";
+const RESTORE_MARKER_MAGIC: &[u8; 8] = b"MRFT-RS1";
+const RESTORE_MARKER_FILE: &str = "RESTORE_IN_PROGRESS";
 
 /// Default bound on the idempotency set (recently applied command IDs).
 pub const DEFAULT_IDEMPOTENCY_RETENTION: usize = 4096;
@@ -165,6 +168,19 @@ pub trait ApplySink: Send + 'static {
     /// Replaces the sink's state with snapshot payload produced by
     /// [`ApplySink::snapshot`].
     fn install(&mut self, data: &[u8]) -> Result<(), StateMachineError>;
+
+    /// Advances metadata-only watermarks when a committed normal command was
+    /// recognized as an idempotent duplicate and skipped without calling
+    /// [`Self::apply`], or when recovering persisted watermarks at open. Sinks
+    /// that mirror consensus watermarks into snapshots implement this to keep
+    /// engine and consensus checkpoints aligned.
+    fn advance_duplicate_watermark(
+        &mut self,
+        _position: LogPosition,
+        _commit_ts: Option<HlcTimestamp>,
+    ) -> Result<(), StateMachineError> {
+        Ok(())
+    }
 }
 
 /// In-memory [`ApplySink`] for tests: records every dispatched command and
@@ -258,6 +274,13 @@ impl AppliedRecord {
     }
 }
 
+/// A verified snapshot together with its exact embedded checkpoint timestamp.
+pub(crate) struct CapturedSnapshot {
+    pub meta: RaftSnapshotMeta,
+    pub commit_ts: Option<HlcTimestamp>,
+    pub framed: Vec<u8>,
+}
+
 /// Snapshot payload: apply checkpoint + membership + sink state.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct SmSnapshot {
@@ -274,6 +297,47 @@ struct SmInner {
     record: AppliedRecord,
     recent_set: HashSet<[u8; 16]>,
     membership: RaftStoredMembership,
+    /// Set once out-of-band local snapshot restoration acquires exclusive
+    /// ownership; rejects any subsequent OpenRaft `apply_entries`, snapshot
+    /// build/export, or incoming Raft `install_snapshot` RPCs until the node
+    /// is closed and reopened.
+    locally_restored: bool,
+    /// Set before any snapshot installation (local OR replicated) mutates the
+    /// sink, and cleared ONLY after checkpoint, membership, `CURRENT`, and
+    /// marker cleanup all complete. Prevents an in-process failed/partial
+    /// replicated restore from serving snapshots, exporting `CURRENT`, or
+    /// applying entries over partially mutated state.
+    restore_in_progress: bool,
+}
+
+impl SmInner {
+    fn ensure_not_isolated(&self, op: &str) -> Result<(), StateMachineError> {
+        if self.locally_restored {
+            return Err(StateMachineError::Corrupt(format!(
+                "cannot {op} after local restoration; close and reopen from disk first"
+            )));
+        }
+        if self.restore_in_progress {
+            return Err(StateMachineError::Corrupt(format!(
+                "cannot {op} after an incomplete snapshot installation; recover or reopen from disk"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Typed outcome of [`SharedStateMachine::install_local_snapshot_exclusively`]
+/// distinguishing pre-mutation rejections from post-seal failures so callers
+/// never re-enable bootstrap or transport after mutating operations began.
+pub(crate) enum LocalRestoreError {
+    /// Snapshot bytes failed pre-mutation validation (node left untouched).
+    InvalidSnapshot(StateMachineError),
+    /// Node already held durable log, hard-state, membership, or applied state
+    /// (node left untouched; caller should transition to Active).
+    AlreadyActive,
+    /// Node was sealed for local restoration and failed during/after mutating
+    /// operations; caller MUST stay LocallyRestored with transport detached.
+    FailedAfterSeal(StateMachineError),
 }
 
 /// Cloneable access to the apply state, used by the group and `RaftCommitLog`
@@ -281,6 +345,16 @@ struct SmInner {
 #[derive(Clone)]
 pub(crate) struct SharedStateMachine {
     inner: Arc<Mutex<SmInner>>,
+    /// Serializes state-machine mutations (`apply_entries`, `build_snapshot_now`,
+    /// `install_framed_snapshot`) so live snapshot installation can never race
+    /// concurrent apply and so `applied_watermark()` never blocks behind sink
+    /// I/O. Lock ordering: ALWAYS acquire `apply_gate` BEFORE `sink` or `inner`;
+    /// never hold `inner` while acquiring `sink`.
+    apply_gate: Arc<Mutex<()>>,
+    /// Per-instance test-only contention probe fired when `apply_gate_lock()`
+    /// observes `try_lock() == WouldBlock` right before blocking on `lock()`.
+    #[cfg(test)]
+    gate_contention_tx: Arc<Mutex<Option<std::sync::mpsc::Sender<bool>>>>,
     /// `<group dir>/raft`.
     raft_dir: PathBuf,
     sink: Arc<Mutex<dyn ApplySink>>,
@@ -297,6 +371,34 @@ impl SharedStateMachine {
             .map_err(|_| StateMachineError::Corrupt("state machine lock poisoned".to_owned()))
     }
 
+    fn apply_gate_lock(&self) -> Result<MutexGuard<'_, ()>, StateMachineError> {
+        #[cfg(test)]
+        if let Some(tx) = self
+            .gate_contention_tx
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.take())
+        {
+            match self.apply_gate.try_lock() {
+                Ok(guard) => {
+                    let _ = tx.send(false);
+                    return Ok(guard);
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let _ = tx.send(true);
+                }
+                Err(std::sync::TryLockError::Poisoned(_)) => {
+                    return Err(StateMachineError::Corrupt(
+                        "apply gate lock poisoned".to_owned(),
+                    ));
+                }
+            }
+        }
+        self.apply_gate
+            .lock()
+            .map_err(|_| StateMachineError::Corrupt("apply gate lock poisoned".to_owned()))
+    }
+
     fn sink_lock(&self) -> Result<MutexGuard<'_, dyn ApplySink>, StateMachineError> {
         self.sink
             .lock()
@@ -310,6 +412,25 @@ impl SharedStateMachine {
     /// The current apply checkpoint.
     pub(crate) fn applied_record(&self) -> Result<AppliedRecord, StateMachineError> {
         Ok(self.lock()?.record.clone())
+    }
+
+    /// Lightweight O(1) read of `(applied_index, last_applied_commit_ts)`
+    /// without cloning the bounded idempotency set or blocking behind sink I/O.
+    pub(crate) fn applied_watermark(
+        &self,
+    ) -> Result<(u64, Option<HlcTimestamp>), StateMachineError> {
+        let inner = self.lock()?;
+        let index = inner
+            .record
+            .last_applied
+            .as_ref()
+            .map_or(0, |log_id| log_id.index);
+        Ok((index, inner.record.last_applied_commit_ts))
+    }
+
+    /// Whether the state machine has a persisted membership configuration.
+    pub(crate) fn has_membership(&self) -> Result<bool, StateMachineError> {
+        Ok(self.lock()?.membership.log_id().is_some())
     }
 
     /// The applied position (`LogPosition::ZERO` before any apply).
@@ -360,16 +481,122 @@ impl SharedStateMachine {
         }
     }
 
-    /// Builds a snapshot of the current applied state, persists it under
-    /// `raft/snapshot/`, and returns its metadata and framed bytes.
-    pub(crate) fn build_snapshot_now(
+    /// Durably repairs any legacy pre-patch `AppliedRecord` checkpoint AND any
+    /// existing `CURRENT` snapshot on disk whose `last_applied_commit_ts`
+    /// lagged behind an already-applied retained log entry (e.g., a trailing
+    /// duplicate retry).
+    ///
+    /// Both halves are evaluated independently so an interruption/crash after
+    /// persisting `raft/state/applied` and before rewriting `CURRENT` is
+    /// cleanly resumed on the next startup. Existing snapshot `sink_payload`
+    /// bytes are preserved verbatim (never overwritten from a fresh/empty
+    /// sink), and the underlying sink watermark + clock observer are brought
+    /// into alignment.
+    pub(crate) fn repair_applied_commit_ts_floor(
         &self,
-    ) -> Result<(RaftSnapshotMeta, Vec<u8>), StateMachineError> {
-        let (record, membership, sink_payload) = {
+        shared_log: &crate::storage::SharedLog,
+    ) -> Result<(), StateMachineError> {
+        let _gate = self.apply_gate_lock()?;
+
+        // Step 1: checkpoint + sink watermark + clock observer (crash-resumable).
+        let (applied_log_id, applied_pos, applied_ts) = {
             let inner = self.lock()?;
-            let payload = self.sink_lock()?.snapshot()?;
-            (inner.record.clone(), inner.membership.clone(), payload)
+            (
+                inner.record.last_applied,
+                inner.record.position(),
+                inner.record.last_applied_commit_ts,
+            )
         };
+        let mut effective_applied_ts = applied_ts;
+        if let Some(last_applied) = applied_log_id {
+            let log_floor = shared_log.max_commit_ts_up_to(last_applied.index)?;
+            let target_ts = match (applied_ts, log_floor) {
+                (Some(a), Some(b)) => Some(a.max(b)),
+                (a, b) => a.or(b),
+            };
+            if target_ts > applied_ts {
+                let updated = {
+                    let mut inner = self.lock()?;
+                    inner.record.last_applied_commit_ts = target_ts;
+                    inner.record.clone()
+                };
+                self.persist_record(&updated)?;
+            }
+            if let Some(ts) = target_ts {
+                self.sink_lock()?
+                    .advance_duplicate_watermark(applied_pos, Some(ts))?;
+                self.observe_commit_ts(ts);
+            }
+            effective_applied_ts = target_ts;
+        }
+
+        // Step 2: independently inspect and repair any existing `CURRENT`
+        // snapshot on disk, preserving its exact `sink_payload` verbatim.
+        if let Some((_stored, mut snap)) = self.current_snapshot_decoded_locked()? {
+            let snap_log_id = snap.record.last_applied;
+            let log_floor_snap = match snap_log_id {
+                Some(id) if id.index > 0 => shared_log.max_commit_ts_up_to(id.index)?,
+                _ => None,
+            };
+            let same_checkpoint_ts = if snap_log_id.is_some() && snap_log_id == applied_log_id {
+                effective_applied_ts
+            } else {
+                None
+            };
+            let mut snap_target = snap.record.last_applied_commit_ts;
+            if let Some(ts) = log_floor_snap {
+                snap_target = Some(snap_target.map_or(ts, |known| known.max(ts)));
+            }
+            if let Some(ts) = same_checkpoint_ts {
+                snap_target = Some(snap_target.map_or(ts, |known| known.max(ts)));
+            }
+            if snap_target > snap.record.last_applied_commit_ts {
+                snap.record.last_applied_commit_ts = snap_target;
+                let body = encode_versioned(&snap)?;
+                let snapshot_id = snapshot_id_of(&snap.record, &body);
+                write_frame_file(
+                    &self.snapshot_dir(),
+                    &format!("snap-{snapshot_id}.snap"),
+                    SNAP_MAGIC,
+                    &body,
+                )?;
+                let stored_new = CurrentSnapshot {
+                    last_log_id: snap.record.last_applied,
+                    last_membership: snap.membership,
+                    snapshot_id: snapshot_id.clone(),
+                };
+                let meta_body = encode_versioned(&stored_new)?;
+                write_frame_file(
+                    &self.snapshot_dir(),
+                    "CURRENT",
+                    SNAP_CURRENT_MAGIC,
+                    &meta_body,
+                )?;
+                self.remove_stale_snapshots(&snapshot_id)?;
+                if let Some(ts) = snap_target {
+                    self.observe_commit_ts(ts);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Builds a snapshot of the current applied state, persists it under
+    /// `raft/snapshot/`, and returns its metadata, exact checkpoint commit
+    /// timestamp, and framed bytes.
+    pub(crate) fn build_snapshot_now(&self) -> Result<CapturedSnapshot, StateMachineError> {
+        let _gate = self.apply_gate_lock()?;
+        self.build_snapshot_now_locked()
+    }
+
+    fn build_snapshot_now_locked(&self) -> Result<CapturedSnapshot, StateMachineError> {
+        self.lock()?.ensure_not_isolated("build snapshot")?;
+        let sink_payload = self.sink_lock()?.snapshot()?;
+        let (record, membership) = {
+            let inner = self.lock()?;
+            (inner.record.clone(), inner.membership.clone())
+        };
+        let commit_ts = record.last_applied_commit_ts;
         let snapshot = SmSnapshot {
             record: record.clone(),
             membership: membership.clone(),
@@ -401,13 +628,53 @@ impl SharedStateMachine {
             &meta_body,
         )?;
         self.remove_stale_snapshots(&snapshot_id)?;
-        Ok((meta, framed_bytes(SNAP_MAGIC, &body)))
+        Ok(CapturedSnapshot {
+            meta,
+            commit_ts,
+            framed: framed_bytes(SNAP_MAGIC, &body),
+        })
     }
 
-    /// Reads the current snapshot metadata and framed bytes, if any.
-    pub(crate) fn current_snapshot(
+    /// Reads the current snapshot metadata, exact embedded checkpoint commit
+    /// timestamp, and framed bytes, if any. Serialized under [`Self::apply_gate`]
+    /// so concurrent snapshot publication/rotation cannot unlink the file
+    /// referenced by `CURRENT` mid-read, and cross-checks `CURRENT` metadata
+    /// against the embedded snapshot checkpoint.
+    pub(crate) fn current_snapshot(&self) -> Result<Option<CapturedSnapshot>, StateMachineError> {
+        let _gate = self.apply_gate_lock()?;
+        self.current_snapshot_locked()
+    }
+
+    fn current_snapshot_decoded_locked(
         &self,
-    ) -> Result<Option<(RaftSnapshotMeta, Vec<u8>)>, StateMachineError> {
+    ) -> Result<Option<(CurrentSnapshot, SmSnapshot)>, StateMachineError> {
+        let current_path = self.snapshot_dir().join("CURRENT");
+        let Some(meta_body) = read_frame_file(&current_path, SNAP_CURRENT_MAGIC)? else {
+            return Ok(None);
+        };
+        let stored: CurrentSnapshot = decode_versioned(&current_path, &meta_body)?;
+        let snap_path = self
+            .snapshot_dir()
+            .join(format!("snap-{}.snap", stored.snapshot_id));
+        let framed = std::fs::read(&snap_path).map_err(StoreError::io(&snap_path, "read"))?;
+        let body = parse_framed(SNAP_MAGIC, &framed).map_err(|e| match e {
+            StoreError::Corrupt { reason, .. } => StateMachineError::Corrupt(reason),
+            other => StateMachineError::Store(other),
+        })?;
+        let decoded: SmSnapshot = decode_versioned(&snap_path, &body)?;
+        if decoded.record.last_applied != stored.last_log_id
+            || decoded.membership != stored.last_membership
+        {
+            return Err(StateMachineError::Corrupt(format!(
+                "CURRENT snapshot metadata ({:?}) disagrees with embedded checkpoint ({:?})",
+                stored.last_log_id, decoded.record.last_applied
+            )));
+        }
+        Ok(Some((stored, decoded)))
+    }
+
+    fn current_snapshot_locked(&self) -> Result<Option<CapturedSnapshot>, StateMachineError> {
+        self.lock()?.ensure_not_isolated("export snapshot")?;
         let current_path = self.snapshot_dir().join("CURRENT");
         let Some(meta_body) = read_frame_file(&current_path, SNAP_CURRENT_MAGIC)? else {
             return Ok(None);
@@ -415,74 +682,207 @@ impl SharedStateMachine {
         let stored: CurrentSnapshot = decode_versioned(&current_path, &meta_body)?;
         let meta = RaftSnapshotMeta {
             last_log_id: stored.last_log_id,
-            last_membership: stored.last_membership,
+            last_membership: stored.last_membership.clone(),
         };
         let snap_path = self
             .snapshot_dir()
             .join(format!("snap-{}.snap", stored.snapshot_id));
         let framed = std::fs::read(&snap_path).map_err(StoreError::io(&snap_path, "read"))?;
-        // Verify the data frame before handing it out (fail closed).
-        parse_framed(SNAP_MAGIC, &framed).map_err(|e| match e {
+        // Verify the data frame and decode its embedded checkpoint before
+        // handing it out (fail closed; guarantees CURRENT matches payload).
+        let body = parse_framed(SNAP_MAGIC, &framed).map_err(|e| match e {
             StoreError::Corrupt { reason, .. } => StateMachineError::Corrupt(reason),
             other => StateMachineError::Store(other),
         })?;
-        Ok(Some((meta, framed)))
+        let decoded: SmSnapshot = decode_versioned(&snap_path, &body)?;
+        if decoded.record.last_applied != stored.last_log_id
+            || decoded.membership != stored.last_membership
+        {
+            return Err(StateMachineError::Corrupt(format!(
+                "CURRENT snapshot metadata ({:?}) disagrees with embedded checkpoint ({:?})",
+                stored.last_log_id, decoded.record.last_applied
+            )));
+        }
+        Ok(Some(CapturedSnapshot {
+            meta,
+            commit_ts: decoded.record.last_applied_commit_ts,
+            framed,
+        }))
     }
 
-    /// Installs a snapshot produced by [`SharedStateMachine::build_snapshot_now`]
-    /// locally (the `CommitLog::install_snapshot` path). The snapshot id is
-    /// derived from the framed content, so identical snapshots install under
-    /// identical names on every node.
-    pub(crate) fn install_local_snapshot(
-        &self,
+    /// Validates framed local-snapshot bytes against the caller's expected
+    /// position and commit timestamp without mutating live state.
+    pub(crate) fn validate_local_snapshot(
         framed: &[u8],
-    ) -> Result<AppliedRecord, StateMachineError> {
+        expected_position: LogPosition,
+        expected_commit_ts: HlcTimestamp,
+    ) -> Result<String, StateMachineError> {
         let body = parse_framed(SNAP_MAGIC, framed).map_err(|e| match e {
             StoreError::Corrupt { reason, .. } => StateMachineError::Corrupt(reason),
             other => StateMachineError::Store(other),
         })?;
         let snapshot: SmSnapshot = decode_versioned(Path::new("<snapshot>"), &body)?;
+        let actual_pos = snapshot.record.position();
+        if actual_pos != expected_position {
+            return Err(StateMachineError::Corrupt(format!(
+                "snapshot position {expected_position:?} does not match its checkpoint {actual_pos:?}"
+            )));
+        }
+        let actual_ts = snapshot
+            .record
+            .last_applied_commit_ts
+            .unwrap_or(HlcTimestamp::ZERO);
+        if actual_ts != expected_commit_ts {
+            return Err(StateMachineError::Corrupt(format!(
+                "snapshot commit_ts {expected_commit_ts:?} does not match its checkpoint {actual_ts:?}"
+            )));
+        }
+        Ok(snapshot_id_of(&snapshot.record, &body))
+    }
+
+    /// Atomically validates, seals, and installs a local snapshot on a fresh
+    /// uninitialized node (the `CommitLog::install_snapshot` path).
+    ///
+    /// 1. Validates framing, `expected_position`, and `expected_commit_ts`
+    ///    BEFORE acquiring `apply_gate` or sealing storage (`InvalidSnapshot`).
+    /// 2. Under `apply_gate`, checks state-machine emptiness AND calls
+    ///    `shared_log.seal_if_empty()` to atomically exclude already-dispatched
+    ///    pre-detach Raft RPCs (`AlreadyActive` if anything already wrote).
+    /// 3. Marks `inner.locally_restored = true` BEFORE any mutating step
+    ///    (`sink.install`, watermark, membership, checkpoint) so ANY failure
+    ///    after sealing returns `FailedAfterSeal` and keeps the node isolated.
+    pub(crate) fn install_local_snapshot_exclusively(
+        &self,
+        framed: &[u8],
+        expected_position: LogPosition,
+        expected_commit_ts: HlcTimestamp,
+        shared_log: &crate::storage::SharedLog,
+    ) -> Result<AppliedRecord, LocalRestoreError> {
+        let body = parse_framed(SNAP_MAGIC, framed)
+            .map_err(|e| match e {
+                StoreError::Corrupt { reason, .. } => StateMachineError::Corrupt(reason),
+                other => StateMachineError::Store(other),
+            })
+            .map_err(LocalRestoreError::InvalidSnapshot)?;
+        let snapshot: SmSnapshot = decode_versioned(Path::new("<snapshot>"), &body)
+            .map_err(StateMachineError::from)
+            .map_err(LocalRestoreError::InvalidSnapshot)?;
+        let actual_pos = snapshot.record.position();
+        if actual_pos != expected_position {
+            return Err(LocalRestoreError::InvalidSnapshot(
+                StateMachineError::Corrupt(format!(
+                    "snapshot position {expected_position:?} does not match its checkpoint {actual_pos:?}"
+                )),
+            ));
+        }
+        let actual_ts = snapshot
+            .record
+            .last_applied_commit_ts
+            .unwrap_or(HlcTimestamp::ZERO);
+        if actual_ts != expected_commit_ts {
+            return Err(LocalRestoreError::InvalidSnapshot(
+                StateMachineError::Corrupt(format!(
+                    "snapshot commit_ts {expected_commit_ts:?} does not match its checkpoint {actual_ts:?}"
+                )),
+            ));
+        }
         let snapshot_id = snapshot_id_of(&snapshot.record, &body);
-        self.install_framed_snapshot(&snapshot_id, framed)
+
+        let _gate = self
+            .apply_gate_lock()
+            .map_err(LocalRestoreError::InvalidSnapshot)?;
+        {
+            let inner = self.lock().map_err(LocalRestoreError::InvalidSnapshot)?;
+            if inner.locally_restored
+                || inner.membership.log_id().is_some()
+                || inner.record.position() != LogPosition::ZERO
+            {
+                return Err(LocalRestoreError::AlreadyActive);
+            }
+        }
+        let sealed = shared_log
+            .seal_if_empty()
+            .map_err(StateMachineError::from)
+            .map_err(LocalRestoreError::InvalidSnapshot)?;
+        if !sealed {
+            return Err(LocalRestoreError::AlreadyActive);
+        }
+        // Point of no return: BOTH `shared_log` and `self` are now permanently
+        // sealed against incoming Raft RPCs. Any subsequent error fails closed.
+        self.lock()
+            .map_err(LocalRestoreError::FailedAfterSeal)?
+            .locally_restored = true;
+        self.install_framed_snapshot_locked(&snapshot_id, &body, snapshot)
+            .map_err(LocalRestoreError::FailedAfterSeal)
     }
 
     /// Installs framed snapshot bytes (staging → verify → replace → update
-    /// last-applied → remove old state; spec section 11.5). Returns the
-    /// restored apply checkpoint.
-    ///
-    /// # Freshness guard (review finding **m4**)
-    ///
-    /// Rejects a snapshot whose restored position is strictly behind the
-    /// current applied record. The openraft-driven install path only offers
-    /// newer snapshots; this out-of-band path (`RaftCommitLog::install_snapshot`
-    /// / [`install_local_snapshot`](Self::install_local_snapshot)) must not
-    /// silently regress the watermark. Equal positions are accepted
-    /// (idempotent re-install).
-    pub(crate) fn install_framed_snapshot(
+    /// last-applied → remove old state; spec section 11.5) while serialized
+    /// under [`Self::apply_gate`] so concurrent apply cannot race freshness
+    /// validation and replacement. When `expected_meta` is provided, BOTH
+    /// `last_log_id` and `last_membership` must match the embedded checkpoint
+    /// **before** mutating live state.
+    pub(crate) fn install_framed_snapshot_checked(
         &self,
         snapshot_id: &str,
         framed: &[u8],
+        expected_meta: Option<&RaftSnapshotMeta>,
     ) -> Result<AppliedRecord, StateMachineError> {
         let body = parse_framed(SNAP_MAGIC, framed).map_err(|e| match e {
             StoreError::Corrupt { reason, .. } => StateMachineError::Corrupt(reason),
             other => StateMachineError::Store(other),
         })?;
         let snapshot: SmSnapshot = decode_versioned(Path::new("<snapshot>"), &body)?;
+        if let Some(meta) = expected_meta {
+            if snapshot.record.last_applied != meta.last_log_id
+                || snapshot.membership != meta.last_membership
+            {
+                return Err(StateMachineError::Corrupt(format!(
+                    "snapshot metadata (last_log_id={:?}, membership={:?}) != checkpoint \
+                     (last_log_id={:?}, membership={:?})",
+                    meta.last_log_id,
+                    meta.last_membership,
+                    snapshot.record.last_applied,
+                    snapshot.membership
+                )));
+            }
+        }
+        let _gate = self.apply_gate_lock()?;
+        self.lock()?.ensure_not_isolated("install snapshot")?;
+        self.install_framed_snapshot_locked(snapshot_id, &body, snapshot)
+    }
+
+    fn install_framed_snapshot_locked(
+        &self,
+        snapshot_id: &str,
+        body: &[u8],
+        snapshot: SmSnapshot,
+    ) -> Result<AppliedRecord, StateMachineError> {
         mongreldb_fault::inject("raft.snapshot.install.before")
             .map_err(|f| StateMachineError::Sink(f.to_string()))?;
 
-        // Freshness: refuse a strictly-stale snapshot (m4).
+        // Freshness: refuse a strictly-stale snapshot (m4) OR any snapshot
+        // whose embedded commit timestamp regresses an already-established
+        // applied HLC floor (regardless of advancing log position, including
+        // `None` over `Some(...)`).
         {
             let current = self.applied_record()?;
             let incoming = snapshot.record.position();
             let current_pos = current.position();
             if incoming.index < current_pos.index
                 || (incoming.index == current_pos.index && incoming.term < current_pos.term)
+                || (current.last_applied_commit_ts.is_some()
+                    && snapshot.record.last_applied_commit_ts < current.last_applied_commit_ts)
             {
                 return Err(StateMachineError::Corrupt(format!(
-                    "refusing stale snapshot install: snapshot position term={} index={} \
-                     is behind current applied term={} index={}",
-                    incoming.term, incoming.index, current_pos.term, current_pos.index
+                    "refusing stale snapshot install: snapshot position term={} index={} ts={:?} \
+                     is behind current applied term={} index={} ts={:?}",
+                    incoming.term,
+                    incoming.index,
+                    snapshot.record.last_applied_commit_ts,
+                    current_pos.term,
+                    current_pos.index,
+                    current.last_applied_commit_ts
                 )));
             }
         }
@@ -492,11 +892,46 @@ impl SharedStateMachine {
             &self.snapshot_dir(),
             &format!("snap-{snapshot_id}.snap"),
             SNAP_MAGIC,
-            &body,
+            body,
         )?;
-        // Replace applied state: sink first, then membership + checkpoint,
-        // each through the atomic frame path.
-        self.sink_lock()?.install(&snapshot.sink_payload)?;
+        // Persist a durable restore-in-progress marker AND mark in-memory
+        // `restore_in_progress = true` BEFORE the first mutating sink
+        // operation so neither a crash/restart nor an in-process concurrent
+        // snapshot/apply can observe partially restored application data.
+        // Sync `raft/`, `<group_dir>/`, and `<group_dir>`'s parent (when
+        // present) alongside `raft/snapshot/` so the full path to the marker
+        // is power-loss durable before `sink.install()` runs. Both the marker
+        // and the in-memory flag are cleared ONLY after checkpoint,
+        // membership, and `CURRENT` publication all succeed.
+        write_frame_file(
+            &self.snapshot_dir(),
+            RESTORE_MARKER_FILE,
+            RESTORE_MARKER_MAGIC,
+            snapshot_id.as_bytes(),
+        )?;
+        fsync_dir(&self.raft_dir)?;
+        if let Some(group_dir) = parent_dir_or_dot(&self.raft_dir) {
+            fsync_dir(group_dir)?;
+            if let Some(group_parent) = parent_dir_or_dot(group_dir) {
+                if group_parent != group_dir {
+                    fsync_dir(group_parent)?;
+                }
+            }
+        }
+        self.lock()?.restore_in_progress = true;
+        // Replace applied state: sink first, then bring the sink's watermark
+        // into alignment with the snapshot's checkpoint timestamp (important
+        // when a legacy snapshot had its checkpoint floor repaired while
+        // preserving its original sink payload verbatim), then membership +
+        // checkpoint, each through the atomic frame path.
+        {
+            let mut sink = self.sink_lock()?;
+            sink.install(&snapshot.sink_payload)?;
+            sink.advance_duplicate_watermark(
+                snapshot.record.position(),
+                snapshot.record.last_applied_commit_ts,
+            )?;
+        }
         self.persist_membership(&snapshot.membership)?;
         self.persist_record(&snapshot.record)?;
         {
@@ -523,6 +958,13 @@ impl SharedStateMachine {
             &meta_body,
         )?;
         self.remove_stale_snapshots(snapshot_id)?;
+        let marker_path = self.snapshot_dir().join(RESTORE_MARKER_FILE);
+        match std::fs::remove_file(&marker_path) {
+            Ok(()) => fsync_dir(&self.snapshot_dir())?,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(StoreError::io(&marker_path, "delete")(err).into()),
+        }
+        self.lock()?.restore_in_progress = false;
         mongreldb_fault::inject("raft.snapshot.install.after")
             .map_err(|f| StateMachineError::Sink(f.to_string()))?;
         Ok(snapshot.record)
@@ -639,9 +1081,28 @@ impl MongrelStateMachine {
         let raft_dir = group_dir.join("raft");
         let state_dir = raft_dir.join("state");
         let snapshot_dir = raft_dir.join("snapshot");
-        std::fs::create_dir_all(&state_dir).map_err(StoreError::io(&state_dir, "create dirs"))?;
-        std::fs::create_dir_all(&snapshot_dir)
-            .map_err(StoreError::io(&snapshot_dir, "create dirs"))?;
+        // Durably create all missing directories (including `<group_dir>` and
+        // any missing ancestors) and fsync each created directory plus the
+        // pre-existing anchor directory so the full path to any restore marker
+        // or checkpoint is power-loss durable (Round-7 H2 / Round-8 H2).
+        create_dir_all_durable(&state_dir)?;
+        create_dir_all_durable(&snapshot_dir)?;
+
+        // Fail closed if a prior snapshot restore crashed or failed after
+        // mutating application state and before completing checkpoint and
+        // `CURRENT` publication (Round-6 H2 / Round-7 M1: propagate stat I/O
+        // errors via `try_exists()` instead of failing open as `false`).
+        let marker_path = snapshot_dir.join(RESTORE_MARKER_FILE);
+        if marker_path
+            .try_exists()
+            .map_err(StoreError::io(&marker_path, "stat"))?
+        {
+            return Err(StateMachineError::Corrupt(format!(
+                "incomplete snapshot restore marker present at {}; \
+                 recover or wipe this node before reopening",
+                marker_path.display()
+            )));
+        }
 
         let record: AppliedRecord =
             match read_frame_file(&state_dir.join("applied"), APPLIED_MAGIC)? {
@@ -654,13 +1115,26 @@ impl MongrelStateMachine {
                 Some(body) => decode_versioned(&raft_dir.join("membership"), &body)?,
             };
         let recent_set: HashSet<[u8; 16]> = record.recent_command_ids.iter().copied().collect();
+        // Seed watermark-aware sinks (including production `open_engine_sink()`
+        // + `ConsensusGroup::create()` and composite sinks) from the durable
+        // applied record so pre-write snapshots after restart stay aligned.
+        if record.last_applied.is_some() {
+            sink.lock()
+                .map_err(|_| StateMachineError::Sink("sink lock poisoned".to_owned()))?
+                .advance_duplicate_watermark(record.position(), record.last_applied_commit_ts)?;
+        }
         Ok(MongrelStateMachine {
             shared: SharedStateMachine {
                 inner: Arc::new(Mutex::new(SmInner {
                     record,
                     recent_set,
                     membership,
+                    locally_restored: false,
+                    restore_in_progress: false,
                 })),
+                apply_gate: Arc::new(Mutex::new(())),
+                #[cfg(test)]
+                gate_contention_tx: Arc::new(Mutex::new(None)),
                 raft_dir,
                 sink,
                 retention: idempotency_retention,
@@ -674,7 +1148,10 @@ impl MongrelStateMachine {
         self.shared.clone()
     }
 
-    fn apply_one(
+    /// Applies a single entry while the caller holds [`SharedStateMachine::apply_gate`].
+    /// Never holds `self.shared.inner` across `ApplySink` dispatch or disk I/O
+    /// so `applied_watermark()` readers stay non-blocking.
+    fn apply_one_locked(
         &self,
         entry: &RaftLogEntry,
     ) -> Result<crate::identity::ApplyResponse, StateMachineError> {
@@ -685,53 +1162,82 @@ impl MongrelStateMachine {
             commit_ts: None,
             duplicate: false,
         };
-        let mut inner = self.shared.lock()?;
 
         // Skip entries at or below the persisted watermark entirely.
-        if let Some(last) = &inner.record.last_applied {
-            if entry.log_id.index <= last.index {
-                response.duplicate = true;
-                return Ok(response);
+        {
+            let inner = self.shared.lock()?;
+            if let Some(last) = &inner.record.last_applied {
+                if entry.log_id.index <= last.index {
+                    response.duplicate = true;
+                    return Ok(response);
+                }
             }
         }
 
         match &entry.payload {
-            openraft::EntryPayload::Blank => {}
+            openraft::EntryPayload::Blank => {
+                self.shared.lock()?.record.last_applied = Some(entry.log_id);
+            }
             openraft::EntryPayload::Membership(membership) => {
-                inner.membership =
-                    RaftStoredMembership::new(Some(entry.log_id), membership.clone());
-                self.shared.persist_membership(&inner.membership)?;
+                let stored = RaftStoredMembership::new(Some(entry.log_id), membership.clone());
+                self.shared.persist_membership(&stored)?;
+                let mut inner = self.shared.lock()?;
+                inner.membership = stored;
+                inner.record.last_applied = Some(entry.log_id);
             }
             openraft::EntryPayload::Normal(command) => {
                 response.command_id = command.command_id();
                 response.commit_ts = command.commit_ts();
-                let duplicate = command.command_id().is_some_and(|id| {
-                    inner.record.last_applied_command_id == Some(id)
-                        || inner.recent_set.contains(&id)
-                });
+                let duplicate = {
+                    let inner = self.shared.lock()?;
+                    command.command_id().is_some_and(|id| {
+                        inner.record.last_applied_command_id == Some(id)
+                            || inner.recent_set.contains(&id)
+                    })
+                };
                 if duplicate {
                     response.duplicate = true;
+                    self.shared
+                        .sink_lock()?
+                        .advance_duplicate_watermark(position, command.commit_ts())?;
                 } else {
                     let applied = AppliedCommand {
                         position,
                         command: command.clone(),
                     };
                     self.shared.sink_lock()?.apply(&applied)?;
-                    if let Some(id) = command.command_id() {
-                        self.shared.record_command_id(&mut inner, id);
+                }
+                {
+                    let mut inner = self.shared.lock()?;
+                    if !duplicate {
+                        if let Some(id) = command.command_id() {
+                            self.shared.record_command_id(&mut inner, id);
+                        }
                     }
                     if let Some(ts) = command.commit_ts() {
-                        inner.record.last_applied_commit_ts = Some(ts);
-                        // A received timestamp advances the local clock
-                        // (spec section 8.2): the group clock learns every
-                        // commit timestamp it applies, so a future leader on
-                        // this node never stamps below them.
-                        self.shared.observe_commit_ts(ts);
+                        // Advance the durable commit-timestamp floor even on
+                        // duplicate retries: the entry still occupies a committed
+                        // raft log index with this commit_ts, so preserving it in
+                        // the checkpoint prevents post-purge/post-restart HLC
+                        // inversions and keeps Snapshot read barriers satisfiable.
+                        inner.record.last_applied_commit_ts = Some(
+                            inner
+                                .record
+                                .last_applied_commit_ts
+                                .map_or(ts, |known| known.max(ts)),
+                        );
                     }
+                    inner.record.last_applied = Some(entry.log_id);
+                }
+                if let Some(ts) = command.commit_ts() {
+                    // A received timestamp advances the local clock
+                    // (spec section 8.2): the group clock learns every
+                    // commit timestamp it applies, so a future leader on
+                    // this node never stamps below them.
+                    self.shared.observe_commit_ts(ts);
                 }
             }
         }
-        inner.record.last_applied = Some(entry.log_id);
         Ok(response)
     }
 
@@ -744,6 +1250,23 @@ impl MongrelStateMachine {
         if entries.is_empty() {
             return Ok(Vec::new());
         }
+        let _gate = self.shared.apply_gate_lock().map_err(|e| {
+            sm_io(raft_sm_error(
+                ErrorSubject::StateMachine,
+                ErrorVerb::Write,
+                e,
+            ))
+        })?;
+        self.shared
+            .lock()
+            .and_then(|inner| inner.ensure_not_isolated("apply entries"))
+            .map_err(|e| {
+                sm_io(raft_sm_error(
+                    ErrorSubject::StateMachine,
+                    ErrorVerb::Write,
+                    e,
+                ))
+            })?;
         mongreldb_fault::inject("raft.sm.apply.before")
             .map_err(|f| StateMachineError::Sink(f.to_string()))
             .map_err(|e| {
@@ -755,7 +1278,7 @@ impl MongrelStateMachine {
             })?;
         let mut responses = Vec::with_capacity(entries.len());
         for entry in &entries {
-            responses.push(self.apply_one(entry).map_err(|e| {
+            responses.push(self.apply_one_locked(entry).map_err(|e| {
                 sm_io(raft_sm_error(
                     ErrorSubject::StateMachine,
                     ErrorVerb::Write,
@@ -865,9 +1388,8 @@ impl RaftStateMachine<MongrelRaftConfig> for MongrelStateMachine {
                 ))
             })?;
         let snapshot_id = snapshot_id_of(&decoded.record, &body);
-        let record = self
-            .shared
-            .install_framed_snapshot(&snapshot_id, &framed)
+        self.shared
+            .install_framed_snapshot_checked(&snapshot_id, &framed, Some(meta))
             .map_err(|e| {
                 sm_io(raft_sm_error(
                     ErrorSubject::StateMachine,
@@ -875,25 +1397,13 @@ impl RaftStateMachine<MongrelRaftConfig> for MongrelStateMachine {
                     e,
                 ))
             })?;
-        // The installed checkpoint must agree with the metadata openraft
-        // committed to (fail closed on divergence).
-        if record.last_applied != meta.last_log_id {
-            return Err(sm_io(raft_sm_error(
-                ErrorSubject::StateMachine,
-                ErrorVerb::Write,
-                StateMachineError::Corrupt(format!(
-                    "snapshot metadata last_log_id {:?} != checkpoint {:?}",
-                    meta.last_log_id, record.last_applied
-                )),
-            )));
-        }
         Ok(())
     }
 
     async fn get_current_snapshot(
         &mut self,
     ) -> Result<Option<crate::identity::RaftSnapshot>, io::Error> {
-        let Some((meta, framed)) = self.shared.current_snapshot().map_err(|e| {
+        let Some(snap) = self.shared.current_snapshot().map_err(|e| {
             sm_io(raft_sm_error(
                 ErrorSubject::StateMachine,
                 ErrorVerb::Read,
@@ -904,8 +1414,8 @@ impl RaftStateMachine<MongrelRaftConfig> for MongrelStateMachine {
             return Ok(None);
         };
         Ok(Some(Snapshot {
-            meta,
-            snapshot: Cursor::new(framed),
+            meta: snap.meta,
+            snapshot: Cursor::new(snap.framed),
         }))
     }
 }
@@ -928,7 +1438,7 @@ impl RaftSnapshotBuilder<MongrelRaftConfig> for MongrelSnapshotBuilder {
     type SnapshotData = Cursor<Vec<u8>>;
 
     async fn build_snapshot(&mut self) -> Result<crate::identity::RaftSnapshot, io::Error> {
-        let (meta, framed) = self.shared.build_snapshot_now().map_err(|e| {
+        let snap = self.shared.build_snapshot_now().map_err(|e| {
             sm_io(raft_sm_error(
                 ErrorSubject::StateMachine,
                 ErrorVerb::Write,
@@ -936,8 +1446,8 @@ impl RaftSnapshotBuilder<MongrelRaftConfig> for MongrelSnapshotBuilder {
             ))
         })?;
         Ok(Snapshot {
-            meta,
-            snapshot: Cursor::new(framed),
+            meta: snap.meta,
+            snapshot: Cursor::new(snap.framed),
         })
     }
 }
@@ -998,14 +1508,16 @@ mod tests {
         assert!(responses[0].duplicate);
         assert_eq!(test_sink.lock().unwrap().len(), 2);
 
-        // Checkpoint reflects the last applied entry.
+        // Checkpoint reflects the last applied entry, including the committed
+        // retry's commit_ts so the durable commit floor never regresses after
+        // snapshot/log purge + restart.
         let record = sm.shared.applied_record().unwrap();
         assert_eq!(record.last_applied.as_ref().map(|l| l.index), Some(3));
         assert_eq!(record.last_applied_command_id, Some([8u8; 16]));
         assert_eq!(
             record.last_applied_commit_ts,
             Some(HlcTimestamp {
-                physical_micros: 1_002,
+                physical_micros: 1_003,
                 logical: 0,
                 node_tiebreaker: 0,
             })
@@ -1052,7 +1564,7 @@ mod tests {
         sm_a.apply_entries(vec![command(1, 1), command(2, 2)])
             .await
             .unwrap();
-        let (meta, framed) = sm_a.shared.build_snapshot_now().unwrap();
+        let CapturedSnapshot { meta, framed, .. } = sm_a.shared.build_snapshot_now().unwrap();
 
         let mut sm_b = machine(tmp_b.path(), sink_b.clone());
         sm_b.install_snapshot(&meta, Cursor::new(framed))
@@ -1079,7 +1591,9 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let test_sink = Arc::new(Mutex::new(InMemoryApplySink::new()));
         let mut sm = machine(tmp.path(), test_sink);
-        let (meta, mut framed) = sm.shared.build_snapshot_now().unwrap();
+        let CapturedSnapshot {
+            meta, mut framed, ..
+        } = sm.shared.build_snapshot_now().unwrap();
         let last = framed.len() - 1;
         framed[last] ^= 0x01;
         assert!(sm
@@ -1186,7 +1700,7 @@ mod tests {
         sm_a.apply_entries(vec![command_at(1, 1, ahead)])
             .await
             .unwrap();
-        let (meta, framed) = sm_a.shared.build_snapshot_now().unwrap();
+        let CapturedSnapshot { meta, framed, .. } = sm_a.shared.build_snapshot_now().unwrap();
 
         let mut sm_b = MongrelStateMachine::open_with_clock(
             tmp_b.path(),
@@ -1204,5 +1718,398 @@ mod tests {
             "snapshot install must advance the group clock past the \
              checkpoint timestamp: {stamped:?} <= {ahead:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn install_snapshot_rejects_mismatched_metadata_and_regressing_ts_before_mutating() {
+        let tmp_a = tempfile::tempdir().unwrap();
+        let tmp_b = tempfile::tempdir().unwrap();
+        let sink_a = Arc::new(Mutex::new(InMemoryApplySink::new()));
+        let sink_b = Arc::new(Mutex::new(InMemoryApplySink::new()));
+        let mut sm_a = machine(tmp_a.path(), sink_a);
+        sm_a.apply_entries(vec![command(1, 1)]).await.unwrap();
+        let CapturedSnapshot {
+            meta: valid_meta,
+            framed,
+            ..
+        } = sm_a.shared.build_snapshot_now().unwrap();
+
+        let snap_dir_b = tmp_b.path().join("raft").join("snapshot");
+        let list_snaps = || -> Vec<String> {
+            match std::fs::read_dir(&snap_dir_b) {
+                Ok(rd) => {
+                    let mut names: Vec<_> = rd
+                        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                        .collect();
+                    names.sort();
+                    names
+                }
+                Err(_) => Vec::new(),
+            }
+        };
+
+        // (1) Mismatched membership rejected before staging or mutating state.
+        let mut bad_membership_meta = valid_meta.clone();
+        bad_membership_meta.last_membership = RaftStoredMembership::new(
+            valid_meta.last_log_id,
+            openraft::Membership::new_with_defaults(
+                vec![std::collections::BTreeSet::from([99u64])],
+                std::iter::empty::<u64>(),
+            ),
+        );
+        let mut sm_b = machine(tmp_b.path(), sink_b.clone());
+        assert!(sm_b
+            .install_snapshot(&bad_membership_meta, Cursor::new(framed.clone()))
+            .await
+            .is_err());
+        assert_eq!(sm_b.shared.applied_position(), LogPosition::ZERO);
+        assert!(sink_b.lock().unwrap().is_empty());
+        assert!(
+            list_snaps().is_empty(),
+            "must not stage snapshot on bad membership"
+        );
+        assert!(!tmp_b
+            .path()
+            .join("raft")
+            .join("state")
+            .join("applied")
+            .exists());
+
+        // (2) Mismatched last_log_id rejected before staging or mutating state.
+        let mut bad_log_id_meta = valid_meta.clone();
+        bad_log_id_meta.last_log_id = Some(crate::identity::test_log_id(1, 1, 99));
+        assert!(sm_b
+            .install_snapshot(&bad_log_id_meta, Cursor::new(framed.clone()))
+            .await
+            .is_err());
+        assert_eq!(sm_b.shared.applied_position(), LogPosition::ZERO);
+        assert!(sink_b.lock().unwrap().is_empty());
+        assert!(
+            list_snaps().is_empty(),
+            "must not stage snapshot on bad last_log_id"
+        );
+        assert!(!tmp_b
+            .path()
+            .join("raft")
+            .join("state")
+            .join("applied")
+            .exists());
+
+        // (3) Round-4 H3: once sm_b has an established applied HLC floor
+        // (ts = 5_000 at index 1), an incoming snapshot at a HIGHER index (2)
+        // with a LOWER commit_ts (4_000) OR `None` MUST be rejected before
+        // staging or mutating state!
+        let ts_high = HlcTimestamp {
+            physical_micros: 5_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+        let ts_low = HlcTimestamp {
+            physical_micros: 4_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+        let mut env_high = command(1, 1);
+        if let openraft::EntryPayload::Normal(ReplicatedCommand::Transaction(ref mut tx)) =
+            env_high.payload
+        {
+            tx.commit_ts = ts_high;
+        }
+        sm_b.apply_entries(vec![env_high]).await.unwrap();
+        assert_eq!(
+            sm_b.shared.applied_record().unwrap().last_applied_commit_ts,
+            Some(ts_high)
+        );
+
+        // Craft a snapshot at index 2 with ts_low < ts_high.
+        let tmp_c = tempfile::tempdir().unwrap();
+        let mut sm_c = machine(tmp_c.path(), Arc::new(Mutex::new(InMemoryApplySink::new())));
+        let mut env_low1 = command(1, 1);
+        let mut env_low2 = command(2, 2);
+        if let openraft::EntryPayload::Normal(ReplicatedCommand::Transaction(ref mut tx)) =
+            env_low1.payload
+        {
+            tx.commit_ts = ts_low;
+        }
+        if let openraft::EntryPayload::Normal(ReplicatedCommand::Transaction(ref mut tx)) =
+            env_low2.payload
+        {
+            tx.commit_ts = ts_low;
+        }
+        sm_c.apply_entries(vec![env_low1, env_low2]).await.unwrap();
+        let CapturedSnapshot {
+            meta: meta_low,
+            framed: framed_low,
+            ..
+        } = sm_c.shared.build_snapshot_now().unwrap();
+        assert_eq!(meta_low.last_log_id.unwrap().index, 2);
+        assert!(sm_b
+            .install_snapshot(&meta_low, Cursor::new(framed_low))
+            .await
+            .is_err());
+        assert_eq!(sm_b.shared.applied_position().index, 1);
+        assert_eq!(
+            sm_b.shared.applied_record().unwrap().last_applied_commit_ts,
+            Some(ts_high)
+        );
+        assert!(
+            list_snaps().is_empty(),
+            "must not stage regressing-ts snapshot"
+        );
+
+        // Also craft a snapshot at index 2 with `last_applied_commit_ts = None`.
+        let tmp_d = tempfile::tempdir().unwrap();
+        let mut sm_d = machine(tmp_d.path(), Arc::new(Mutex::new(InMemoryApplySink::new())));
+        let noop2 = RaftLogEntry {
+            log_id: crate::identity::test_log_id(1, 1, 2),
+            payload: openraft::EntryPayload::Normal(ReplicatedCommand::Noop),
+        };
+        sm_d.apply_entries(vec![noop2]).await.unwrap();
+        let CapturedSnapshot {
+            meta: meta_none,
+            framed: framed_none,
+            ..
+        } = sm_d.shared.build_snapshot_now().unwrap();
+        assert!(sm_b
+            .install_snapshot(&meta_none, Cursor::new(framed_none))
+            .await
+            .is_err());
+        assert_eq!(sm_b.shared.applied_position().index, 1);
+        assert_eq!(
+            sm_b.shared.applied_record().unwrap().last_applied_commit_ts,
+            Some(ts_high)
+        );
+        assert!(
+            list_snaps().is_empty(),
+            "must not stage None-ts regressing snapshot"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_build_snapshot_rejects_after_failed_local_restore() {
+        use std::sync::mpsc;
+
+        // Custom sink that signals when it enters `install()` (while `apply_gate`
+        // is held), waits until a concurrent `build_snapshot_now()` thread is
+        // launched and queued on `apply_gate`, mutates application state, and
+        // then fails `advance_duplicate_watermark()`.
+        struct BlockingFailWatermarkSink {
+            inner: InMemoryApplySink,
+            entered_tx: Option<mpsc::Sender<()>>,
+            proceed_rx: mpsc::Receiver<()>,
+        }
+
+        impl ApplySink for BlockingFailWatermarkSink {
+            fn apply(&mut self, command: &AppliedCommand) -> Result<(), StateMachineError> {
+                self.inner.apply(command)
+            }
+
+            fn advance_duplicate_watermark(
+                &mut self,
+                _position: LogPosition,
+                _commit_ts: Option<HlcTimestamp>,
+            ) -> Result<(), StateMachineError> {
+                Err(StateMachineError::Sink(
+                    "injected post-install watermark failure".to_owned(),
+                ))
+            }
+
+            fn snapshot(&self) -> Result<Vec<u8>, StateMachineError> {
+                self.inner.snapshot()
+            }
+
+            fn install(&mut self, data: &[u8]) -> Result<(), StateMachineError> {
+                self.inner.install(data)?;
+                if let Some(tx) = self.entered_tx.take() {
+                    let _ = tx.send(());
+                }
+                let _ = self.proceed_rx.recv();
+                Ok(())
+            }
+        }
+
+        let tmp_src = tempfile::tempdir().unwrap();
+        let mut sm_src = machine(
+            tmp_src.path(),
+            Arc::new(Mutex::new(InMemoryApplySink::new())),
+        );
+        sm_src.apply_entries(vec![command(1, 1)]).await.unwrap();
+        let CapturedSnapshot {
+            meta,
+            commit_ts,
+            framed,
+        } = sm_src.shared.build_snapshot_now().unwrap();
+        let pos = log_position_of(&meta.last_log_id.unwrap());
+        let ts = commit_ts.unwrap();
+
+        let tmp_dst = tempfile::tempdir().unwrap();
+        let log_store = crate::storage::MongrelLogStore::open(
+            tmp_dst.path(),
+            crate::storage::StorageConfig::default(),
+        )
+        .unwrap();
+        let shared_log = log_store.shared_log();
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (proceed_tx, proceed_rx) = mpsc::channel();
+        let sink = Arc::new(Mutex::new(BlockingFailWatermarkSink {
+            inner: InMemoryApplySink::new(),
+            entered_tx: Some(entered_tx),
+            proceed_rx,
+        }));
+        let sm_dst = MongrelStateMachine::open(
+            tmp_dst.path(),
+            sink.clone() as Arc<Mutex<dyn ApplySink>>,
+            DEFAULT_IDEMPOTENCY_RETENTION,
+        )
+        .unwrap();
+        let shared_sm = sm_dst.shared();
+
+        let wait_timeout = std::time::Duration::from_secs(5);
+        struct ReleaseOnDrop(Option<mpsc::Sender<()>>);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        // Thread 1 starts exclusive local restore and pauses inside `sink.install()`
+        // (holding `apply_gate` with `locally_restored == true`).
+        let mut release_local = ReleaseOnDrop(Some(proceed_tx));
+        let sm_for_restore = shared_sm.clone();
+        let log_for_restore = shared_log.clone();
+        let framed_local = framed.clone();
+        let restore_thread = std::thread::spawn(move || {
+            sm_for_restore.install_local_snapshot_exclusively(
+                &framed_local,
+                pos,
+                ts,
+                &log_for_restore,
+            )
+        });
+        entered_rx
+            .recv_timeout(wait_timeout)
+            .expect("restore thread must enter sink.install()");
+
+        // Thread 2 simulates an already-admitted `snapshot_with_timeout()` call
+        // that deterministically contends on `apply_gate` (`WouldBlock`) while
+        // restore holds it — zero sleeps!
+        let (contended_tx, contended_rx) = mpsc::channel();
+        *shared_sm.gate_contention_tx.lock().unwrap() = Some(contended_tx);
+        let sm_for_snap = shared_sm.clone();
+        let snap_thread = std::thread::spawn(move || sm_for_snap.build_snapshot_now());
+        // Blocks deterministically (with bounded timeout) until Thread 2's
+        // `apply_gate_lock()` has observed `try_lock() == WouldBlock` right
+        // before blocking on `lock()`.
+        assert!(
+            contended_rx
+                .recv_timeout(wait_timeout)
+                .expect("snapshot builder must hit apply_gate contention probe"),
+            "snapshot builder must deterministically contend on apply_gate while restore holds it"
+        );
+        if let Some(tx) = release_local.0.take() {
+            let _ = tx.send(());
+        }
+
+        let restore_res = restore_thread.join().unwrap();
+        assert!(matches!(
+            restore_res,
+            Err(LocalRestoreError::FailedAfterSeal(_))
+        ));
+        // Round-7 H1: the queued `build_snapshot_now()` MUST fail closed on
+        // `locally_restored` instead of publishing `CURRENT` with replaced
+        // sink payload + empty checkpoint!
+        let snap_res = snap_thread.join().unwrap();
+        assert!(
+            matches!(snap_res, Err(StateMachineError::Corrupt(_))),
+            "concurrent build_snapshot_now must reject after failed local restore: {:?}",
+            snap_res.err()
+        );
+        assert!(
+            !tmp_dst.path().join("raft/snapshot/CURRENT").exists(),
+            "failed restore + concurrent snapshot must never publish CURRENT"
+        );
+        assert!(
+            matches!(
+                shared_sm.current_snapshot(),
+                Err(StateMachineError::Corrupt(_))
+            ),
+            "current_snapshot export must also fail closed on locally_restored state machine"
+        );
+
+        // Round-8 H1: also verify the REPLICATED installation path
+        // (`install_framed_snapshot_checked`) fails closed on `restore_in_progress`
+        // if `advance_duplicate_watermark()` fails after `sink.install()` —
+        // blocking subsequent `build_snapshot_now`, `current_snapshot`,
+        // `apply_entries`, AND another `install_framed_snapshot_checked`!
+        let tmp_rep = tempfile::tempdir().unwrap();
+        let rep_dir = tmp_rep.path().join("nested").join("group-rep");
+        let (rep_entered_tx, rep_entered_rx) = mpsc::channel();
+        let (rep_proceed_tx, rep_proceed_rx) = mpsc::channel();
+        let mut release_rep = ReleaseOnDrop(Some(rep_proceed_tx));
+        let rep_sink = Arc::new(Mutex::new(BlockingFailWatermarkSink {
+            inner: InMemoryApplySink::new(),
+            entered_tx: Some(rep_entered_tx),
+            proceed_rx: rep_proceed_rx,
+        }));
+        let mut sm_rep = MongrelStateMachine::open(
+            &rep_dir,
+            rep_sink as Arc<Mutex<dyn ApplySink>>,
+            DEFAULT_IDEMPOTENCY_RETENTION,
+        )
+        .unwrap();
+        let shared_rep = sm_rep.shared();
+        let framed_rep = framed.clone();
+        let meta_rep = meta.clone();
+        let rep_shared_clone = shared_rep.clone();
+        let rep_thread = std::thread::spawn(move || {
+            rep_shared_clone.install_framed_snapshot_checked(
+                "rep-snap-1",
+                &framed_rep,
+                Some(&meta_rep),
+            )
+        });
+        rep_entered_rx
+            .recv_timeout(wait_timeout)
+            .expect("replicated restore thread must enter sink.install()");
+
+        let (rep_contended_tx, rep_contended_rx) = mpsc::channel();
+        *shared_rep.gate_contention_tx.lock().unwrap() = Some(rep_contended_tx);
+        let rep_snap_sm = shared_rep.clone();
+        let rep_snap_thread = std::thread::spawn(move || rep_snap_sm.build_snapshot_now());
+        assert!(
+            rep_contended_rx
+                .recv_timeout(wait_timeout)
+                .expect("replicated snapshot builder must hit apply_gate contention probe"),
+            "replicated restore must hold apply_gate while concurrent snapshot contends"
+        );
+        if let Some(tx) = release_rep.0.take() {
+            let _ = tx.send(());
+        }
+
+        assert!(
+            matches!(rep_thread.join().unwrap(), Err(StateMachineError::Sink(_))),
+            "replicated restore must fail on injected watermark error"
+        );
+        let rep_snap_res = rep_snap_thread.join().unwrap();
+        assert!(
+            matches!(rep_snap_res, Err(StateMachineError::Corrupt(_))),
+            "concurrent build_snapshot_now must reject after failed replicated restore: {:?}",
+            rep_snap_res.err()
+        );
+        assert!(
+            !rep_dir.join("raft/snapshot/CURRENT").exists(),
+            "failed replicated restore must never publish CURRENT"
+        );
+        assert!(matches!(
+            shared_rep.current_snapshot(),
+            Err(StateMachineError::Corrupt(_))
+        ));
+        assert!(sm_rep.apply_entries(vec![command(2, 2)]).await.is_err());
+        assert!(matches!(
+            shared_rep.install_framed_snapshot_checked("rep-snap-2", &framed, Some(&meta)),
+            Err(StateMachineError::Corrupt(_))
+        ));
     }
 }

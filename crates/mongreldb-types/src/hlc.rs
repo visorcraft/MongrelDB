@@ -116,6 +116,20 @@ pub struct ClockSkewError {
     pub maximum: Duration,
 }
 
+/// Error returned by [`HlcClock::allocate_after_checked`] when a prospective
+/// timestamp cannot be allocated safely without exceeding clock skew or
+/// saturating the HLC domain. The clock state is left unchanged on every error.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum HlcAllocationError {
+    /// Excessive clock skew was already observed, or the prospective timestamp
+    /// would exceed [`HlcClock::max_skew`] ahead of the local physical wall.
+    #[error(transparent)]
+    ClockSkew(#[from] ClockSkewError),
+    /// The HLC `(physical_micros, logical)` counter saturated at `u64::MAX`.
+    #[error("HLC clock saturated and cannot advance past {0}")]
+    Saturated(HlcTimestamp),
+}
+
 /// Injectable wall-clock source: microseconds since the Unix epoch.
 pub type WallClockSource = Arc<dyn Fn() -> u64 + Send + Sync>;
 
@@ -267,6 +281,85 @@ impl HlcClock {
             candidate = self.stamp(&state);
         }
         candidate
+    }
+
+    /// Atomically allocates a fresh timestamp strictly greater than both the
+    /// clock's previous state and `minimum` (if `Some`), validating skew and
+    /// saturation **before** mutating clock state.
+    ///
+    /// Unlike [`Self::now`] and [`Self::next_after`], this method rolls
+    /// logical overflow (`u32::MAX`) into `(physical_micros + 1, 0)` instead
+    /// of saturating, rejects any prospective timestamp that exceeds
+    /// [`Self::max_skew`] ahead of the local physical wall, and leaves internal
+    /// clock state and `max_observed_skew` completely unchanged on error so a
+    /// rejected allocation never permanently poisons the clock.
+    pub fn allocate_after_checked(
+        &self,
+        minimum: Option<HlcTimestamp>,
+    ) -> Result<HlcTimestamp, HlcAllocationError> {
+        let wall = (self.wall)();
+        let mut state = self.state.lock().expect("HLC clock state poisoned");
+        self.reject_excessive_skew(&state)?;
+
+        let (mut phys, mut logical) = if wall > state.physical_micros {
+            (wall, 0)
+        } else if state.logical < u32::MAX {
+            (state.physical_micros, state.logical + 1)
+        } else {
+            let next_phys = state
+                .physical_micros
+                .checked_add(1)
+                .ok_or_else(|| HlcAllocationError::Saturated(self.stamp(&state)))?;
+            (next_phys, 0)
+        };
+
+        if let Some(min) = minimum {
+            let candidate = HlcTimestamp {
+                physical_micros: phys,
+                logical,
+                node_tiebreaker: self.node_tiebreaker,
+            };
+            if candidate <= min {
+                let (min_phys, min_logical) = if min.logical < u32::MAX {
+                    (min.physical_micros, min.logical + 1)
+                } else {
+                    let next_phys = min
+                        .physical_micros
+                        .checked_add(1)
+                        .ok_or(HlcAllocationError::Saturated(min))?;
+                    (next_phys, 0)
+                };
+                if (min_phys, min_logical) > (phys, logical) {
+                    phys = min_phys;
+                    logical = min_logical;
+                }
+            }
+        }
+
+        let candidate = HlcTimestamp {
+            physical_micros: phys,
+            logical,
+            node_tiebreaker: self.node_tiebreaker,
+        };
+        if let Some(min) = minimum {
+            if candidate <= min {
+                return Err(HlcAllocationError::Saturated(min));
+            }
+        }
+
+        if phys > wall {
+            let skew = Duration::from_micros(phys - wall);
+            if skew > self.max_skew {
+                return Err(HlcAllocationError::ClockSkew(ClockSkewError {
+                    observed: skew,
+                    maximum: self.max_skew,
+                }));
+            }
+        }
+
+        state.physical_micros = phys;
+        state.logical = logical;
+        Ok(candidate)
     }
 
     /// Commit timestamp strictly greater than every participant read/write
@@ -588,6 +681,43 @@ mod tests {
             assert!(current > previous);
             previous = current;
         }
+    }
+
+    #[test]
+    fn allocate_after_checked_rolls_over_rejects_skew_without_poisoning_and_recovers() {
+        let wall = ManualWall::new(1_000_000);
+        let clock = HlcClock::with_time_source(1, Duration::from_micros(500), wall.source());
+
+        // Advance to (W + S, MAX - 2) -> succeeds at (W + S, MAX - 1).
+        let boundary = 1_000_500;
+        let t1 = clock
+            .allocate_after_checked(Some(ts(boundary, u32::MAX - 2, 99)))
+            .unwrap();
+        assert_eq!(t1, ts(boundary, u32::MAX - 1, 1));
+
+        // Next call lands at (W + S, MAX) -> still within skew bound.
+        let t2 = clock.allocate_after_checked(Some(t1)).unwrap();
+        assert_eq!(t2, ts(boundary, u32::MAX, 1));
+
+        // Next call would roll over to (W + S + 1, 0), exceeding skew bound:
+        // must fail WITHOUT mutating or poisoning the clock!
+        let err = clock.allocate_after_checked(Some(t2)).unwrap_err();
+        assert!(matches!(err, HlcAllocationError::ClockSkew(_)));
+        assert_eq!(clock.max_observed_skew(), Duration::ZERO);
+
+        // Once the wall advances by 1 µs, the rollover is back within skew
+        // and allocation succeeds immediately!
+        wall.set(1_000_001);
+        let t3 = clock.allocate_after_checked(Some(t2)).unwrap();
+        assert_eq!(t3, ts(boundary + 1, 0, 1));
+
+        // True u64::MAX saturation fails closed with Saturated.
+        let sat_wall = ManualWall::new(u64::MAX);
+        let sat_clock = HlcClock::with_time_source(1, Duration::ZERO, sat_wall.source());
+        let err = sat_clock
+            .allocate_after_checked(Some(HlcTimestamp::MAX))
+            .unwrap_err();
+        assert!(matches!(err, HlcAllocationError::Saturated(_)));
     }
 
     #[test]

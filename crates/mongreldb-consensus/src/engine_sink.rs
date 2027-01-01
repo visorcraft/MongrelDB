@@ -2053,7 +2053,10 @@ impl ApplySink for EngineApplySink {
                     self.apply_tablet_data(record, command.position, commit_ts)
                         .map_err(|error| StateMachineError::Sink(error.to_string()))?;
                     self.last_applied = command.position;
-                    self.last_commit_ts = Some(commit_ts);
+                    self.last_commit_ts = Some(
+                        self.last_commit_ts
+                            .map_or(commit_ts, |known| known.max(commit_ts)),
+                    );
                     return Ok(());
                 }
                 if catalog.envelope.command_type == COMMAND_TYPE_TABLET_WRITE {
@@ -2070,7 +2073,10 @@ impl ApplySink for EngineApplySink {
                     self.apply_tablet_writes(record, command.position, commit_ts)
                         .map_err(|error| StateMachineError::Sink(error.to_string()))?;
                     self.last_applied = command.position;
-                    self.last_commit_ts = Some(commit_ts);
+                    self.last_commit_ts = Some(
+                        self.last_commit_ts
+                            .map_or(commit_ts, |known| known.max(commit_ts)),
+                    );
                     return Ok(());
                 }
                 if catalog.envelope.command_type != COMMAND_TYPE_CATALOG_COMMAND {
@@ -2091,7 +2097,24 @@ impl ApplySink for EngineApplySink {
         }
         self.last_applied = command.position;
         if let Some(commit_ts) = command.commit_ts() {
-            self.last_commit_ts = Some(commit_ts);
+            self.last_commit_ts = Some(
+                self.last_commit_ts
+                    .map_or(commit_ts, |known| known.max(commit_ts)),
+            );
+        }
+        Ok(())
+    }
+
+    fn advance_duplicate_watermark(
+        &mut self,
+        position: LogPosition,
+        commit_ts: Option<HlcTimestamp>,
+    ) -> Result<(), StateMachineError> {
+        if position > self.last_applied {
+            self.last_applied = position;
+        }
+        if let Some(ts) = commit_ts {
+            self.last_commit_ts = Some(self.last_commit_ts.map_or(ts, |known| known.max(ts)));
         }
         Ok(())
     }
@@ -2234,7 +2257,7 @@ pub fn open_engine_sink(
     config: &EngineGroupConfig,
 ) -> Result<Arc<Mutex<EngineApplySink>>, EngineSinkError> {
     let db_root = config.database_root();
-    std::fs::create_dir_all(&db_root).map_err(MongrelError::Io)?;
+    crate::storage::create_dir_all_durable(&db_root)?;
     let sink = EngineApplySink::open(
         &db_root,
         config.group_id,
@@ -2396,6 +2419,11 @@ pub fn open_engine_group(config: &EngineGroupConfig) -> Result<EngineGroupParts,
         sink.clone() as Arc<Mutex<dyn ApplySink>>,
         config.idempotency_retention,
     )?;
+    // Repair any legacy pre-patch checkpoint or CURRENT snapshot whose
+    // `last_applied_commit_ts` lagged behind an already-applied retained log
+    // entry before snapshots or purges can run.
+    let sm_shared = state_machine.shared();
+    sm_shared.repair_applied_commit_ts_floor(&log_store.shared_log())?;
     // Review m8: recover the engine-side watermark from the SM's durable
     // applied record so the next snapshot does not advertise ZERO.
     let record = state_machine
@@ -2800,9 +2828,18 @@ mod tests {
             .unwrap();
         let snapshot = group_a.snapshot().await.unwrap();
 
-        // A fresh replica of the same database (different node identity)
-        // installs the snapshot and catches up with identical table state.
-        let (group_b, sink_b, _config_b, _tmp_b) = one_node_group(Path::new("node-b"), 2, 50).await;
+        // A fresh (uninitialized) replica of the same database (different node
+        // identity) installs the snapshot and catches up with identical table state.
+        let tmp_b = tempfile::tempdir().unwrap();
+        let config_b = engine_config(&tmp_b.path().join("node-b"), 50);
+        let sink_b = open_engine_sink(&config_b).unwrap();
+        let group_b = ConsensusGroup::create(
+            group_config(2, &config_b.group_dir()),
+            Arc::new(InMemoryTransport::new()),
+            sink_b.clone() as Arc<Mutex<dyn ApplySink>>,
+        )
+        .await
+        .unwrap();
         group_b.install_snapshot(&snapshot).unwrap();
         let db_a = sink_a.lock().unwrap().database().unwrap();
         let db_b = sink_b.lock().unwrap().database().unwrap();
@@ -4689,5 +4726,94 @@ mod tests {
         );
         // Child is queryable after install with preserved index defs.
         assert_eq!(dst.tablet_typed_rows().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn duplicate_retry_keeps_engine_and_consensus_watermarks_aligned_across_snapshot_and_restart(
+    ) {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = engine_config(tmp.path(), 88);
+        let parts = open_engine_group(&cfg).unwrap();
+        let mut sm = parts.state_machine;
+
+        let ts1 = HlcTimestamp {
+            physical_micros: 10_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+        let ts2 = HlcTimestamp {
+            physical_micros: 20_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        };
+        let env = CommandEnvelope::new(1, [88u8; 16], vec![1, 2, 3]);
+        let e1 = crate::identity::RaftLogEntry {
+            log_id: crate::identity::test_log_id(1, 1, 1),
+            payload: openraft::EntryPayload::Normal(ReplicatedCommand::new(
+                CommandKind::Maintenance,
+                env.clone(),
+                ts1,
+            )),
+        };
+        let e2 = crate::identity::RaftLogEntry {
+            log_id: crate::identity::test_log_id(1, 1, 2),
+            payload: openraft::EntryPayload::Normal(ReplicatedCommand::new(
+                CommandKind::Maintenance,
+                env,
+                ts2,
+            )),
+        };
+        let responses = sm.apply_entries(vec![e1, e2]).await.unwrap();
+        assert!(!responses[0].duplicate);
+        assert!(responses[1].duplicate);
+
+        // Before snapshot / restart: EngineApplySink watermark matches outer
+        // state-machine checkpoint including the trailing duplicate.
+        let sm_record = sm.applied_record().unwrap();
+        assert_eq!(sm_record.position(), LogPosition { term: 1, index: 2 });
+        assert_eq!(sm_record.last_applied_commit_ts, Some(ts2));
+        {
+            let sink = parts.sink.lock().unwrap();
+            assert_eq!(sink.last_applied(), LogPosition { term: 1, index: 2 });
+            assert_eq!(sink.last_commit_ts, Some(ts2));
+            let snap_bytes = sink.snapshot().unwrap();
+            let decoded = EngineSnapshot::decode(&snap_bytes).unwrap();
+            assert_eq!(decoded.last_included, LogPosition { term: 1, index: 2 });
+            assert_eq!(decoded.commit_ts, Some(ts2));
+        }
+
+        // After reopen via `open_engine_group`: watermarks match identically.
+        drop(sm);
+        drop(parts.sink);
+        drop(parts.log_store);
+        {
+            let reopened = open_engine_group(&cfg).unwrap();
+            let sink2 = reopened.sink.lock().unwrap();
+            assert_eq!(sink2.last_applied(), LogPosition { term: 1, index: 2 });
+            assert_eq!(sink2.last_commit_ts, Some(ts2));
+        }
+
+        // Production open path (`open_engine_sink()` + `ConsensusGroup::create()`):
+        // must ALSO seed the engine watermark from the durable applied record
+        // BEFORE any post-restart writes!
+        let prod_sink = open_engine_sink(&cfg).unwrap();
+        let group_cfg = GroupConfig::new("prod-open-wm", 1, cfg.group_dir());
+        let prod_group = ConsensusGroup::create(
+            group_cfg,
+            Arc::new(InMemoryTransport::new()),
+            prod_sink.clone() as Arc<Mutex<dyn ApplySink>>,
+        )
+        .await
+        .unwrap();
+        {
+            let sink3 = prod_sink.lock().unwrap();
+            assert_eq!(sink3.last_applied(), LogPosition { term: 1, index: 2 });
+            assert_eq!(sink3.last_commit_ts, Some(ts2));
+            let snap_bytes = sink3.snapshot().unwrap();
+            let decoded = EngineSnapshot::decode(&snap_bytes).unwrap();
+            assert_eq!(decoded.last_included, LogPosition { term: 1, index: 2 });
+            assert_eq!(decoded.commit_ts, Some(ts2));
+        }
+        prod_group.shutdown().await.unwrap();
     }
 }
