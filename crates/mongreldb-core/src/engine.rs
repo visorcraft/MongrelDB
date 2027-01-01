@@ -12356,7 +12356,12 @@ impl Table {
         }
         let rls_active = candidate_authorization
             .is_some_and(|auth| auth.security.rls_enabled(auth.table) && !auth.principal.is_admin);
-        let check_one = |row_id: RowId, read_ctx: &mut SearchReadContext<'_>| -> Result<bool> {
+        let mut lookups_warmed = false;
+        let mut check_one = |row_id: RowId, read_ctx: &mut SearchReadContext<'_>| -> Result<bool> {
+            if !lookups_warmed {
+                index.warm_lookups(context)?;
+                lookups_warmed = true;
+            }
             if !index.contains_row(row_id) {
                 return Ok(false);
             }

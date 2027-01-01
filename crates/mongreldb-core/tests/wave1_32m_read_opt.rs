@@ -5345,7 +5345,7 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
     // Disjoint non-empty `hard_filter` and `allowed` with cap=0 MUST report
     // `eligible_candidates_exhausted`, NOT `candidate_cap` — tested in BOTH
     // orientations (`allowed.len() <= filter.len()` AND `allowed.len() > filter.len()`
-    // so `RowIdSet::any_in_with_context` is directly covered!).
+    // so `RowIdSet::try_any` is directly covered!).
     let disjoint_allowed_small: HashSet<RowId> = [cat2_rid].into_iter().collect();
     let mut filter_small_req = unfiltered_req.clone();
     filter_small_req.must = vec![Condition::BitmapEq {
@@ -5768,6 +5768,54 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
         );
         assert!(hlc_trace.ann_candidate_cap_hit);
         assert_eq!(hlc_trace.underfill_reason, Some("candidate_cap"));
+
+        // Cold-reopened IVF ANN index with `cap == 0` and a tight work budget
+        // MUST call `index.warm_lookups(context)?` before `index.contains_row`
+        // and fail closed with `WorkBudgetExceeded` instead of bypassing budget!
+        let ivf_dir = tempdir().unwrap();
+        let mut ivf_schema = dense_hybrid_schema(2, false, AnnQuantization::Dense, None);
+        for idx in &mut ivf_schema.indexes {
+            if idx.kind == IndexKind::Ann {
+                idx.options.ann = Some(AnnOptions {
+                    algorithm: mongreldb_core::schema::AnnAlgorithm::Ivf,
+                    quantization: AnnQuantization::Dense,
+                    ..AnnOptions::default()
+                });
+            }
+        }
+        {
+            let mut ivf_tbl = Table::create(ivf_dir.path(), ivf_schema, 1).unwrap();
+            for i in 1..=100i64 {
+                let angle = (i as f32) * 0.05;
+                ivf_tbl
+                    .put(vec![
+                        (1, Value::Int64(i)),
+                        (2, Value::Int64(1)),
+                        (3, Value::Null),
+                        (4, Value::Embedding(vec![angle.cos(), angle.sin()])),
+                        (5, Value::Null),
+                        (6, Value::Bytes(b"ivf".to_vec())),
+                        (7, Value::Bytes(b"u".to_vec())),
+                    ])
+                    .unwrap();
+            }
+            ivf_tbl.commit().unwrap();
+            ivf_tbl.force_flush().unwrap();
+        }
+        let mut ivf_reopened = Table::open(ivf_dir.path()).unwrap();
+        let ivf_snap = ivf_reopened.snapshot();
+        let ivf_tight_cap0 =
+            AiExecutionContext::with_limits(std::time::Duration::from_secs(30), 5, 0);
+        let ivf_err = ivf_reopened.search_at_with_candidate_authorization_and_context(
+            &filtered_req,
+            ivf_snap,
+            None,
+            Some(&ivf_tight_cap0),
+        );
+        assert!(
+            matches!(ivf_err, Err(MongrelError::WorkBudgetExceeded)),
+            "cold-reopened IVF ordinary filtered cap=0 must charge warm_lookups against work budget, got {ivf_err:?}"
+        );
     }
 
     // Empty table (both non-clustered ordinary AND clustered `needs_visible`)
