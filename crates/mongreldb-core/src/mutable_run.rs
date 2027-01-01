@@ -480,7 +480,10 @@ impl<'a> Iterator for MutableRunVisibleVersionCursor<'a> {
         }
         self.last_examined = 0;
         loop {
-            let PmaHead { rid, index, row } = self.heap.pop()?;
+            let Some(PmaHead { rid, index, row }) = self.heap.pop() else {
+                self.peak_examined = self.peak_examined.max(self.last_examined);
+                return None;
+            };
             self.last_examined += 1;
             if let Some(((next_rid, _), next_row)) = self.sources[index].next() {
                 self.heap.push(PmaHead {
@@ -823,5 +826,13 @@ mod tests {
             c_iter.next_controlled(&cancelled),
             Err(crate::MongrelError::Cancelled)
         ));
+
+        // Trailing invisible versions on heap exhaustion must still update `peak_examined`
+        // on plain `Iterator::next()` (matching `next_controlled`).
+        let mut mr_trailing = MutableRun::new();
+        mr_trailing.insert_many(vec![row(1, 10, 1), row(2, 11, 2), row(3, 12, 3)]);
+        let mut plain = mr_trailing.newest_visible_iter(&snap);
+        assert!(plain.next().is_none());
+        assert_eq!(plain.peak_examined, 3);
     }
 }

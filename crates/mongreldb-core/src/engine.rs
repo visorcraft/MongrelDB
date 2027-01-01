@@ -973,7 +973,7 @@ impl<'a> ControlledVisibleSource<'a> {
             }
             ControlledVisibleCursor::MutableRun(iter) => {
                 let prev_peak = iter.peak_examined;
-                let next = iter.next().map(|(rid, epoch, row)| {
+                let next = iter.next_controlled(control)?.map(|(rid, epoch, row)| {
                     ControlledVisibleCandidate::MutableRun(rid, epoch, row)
                 });
                 if let Some(peak) = iter.peak_examined.checked_sub(prev_peak) {
@@ -4472,6 +4472,7 @@ impl Table {
                         manifest.retiring.clear();
                         manifest.live_count = 0;
                         manifest.global_idx_epoch = 0;
+                        manifest.ann_semantic_identities.clear();
                         manifest.current_epoch = manifest.current_epoch.max(epoch);
                         recovered_manifest_dirty = true;
                         saw_delete = true;
@@ -4515,6 +4516,21 @@ impl Table {
 
         let rcache_dir = dir.join(RCACHE_DIR);
         let column_keys = build_column_keys(ctx.kek.as_deref(), &schema);
+        let keep_ann_cols: std::collections::HashSet<u16> = schema
+            .indexes
+            .iter()
+            .filter(|idx| idx.kind == IndexKind::Ann)
+            .map(|idx| idx.column_id)
+            .collect();
+        let ann_semantic_identities: std::collections::BTreeMap<
+            u16,
+            crate::embedding::EmbeddingProviderRef,
+        > = manifest
+            .ann_semantic_identities
+            .iter()
+            .filter(|(cid, _)| keep_ann_cols.contains(cid))
+            .map(|(&cid, id)| (cid, id.clone()))
+            .collect();
         let initial_view = ReadGeneration::empty(&schema);
         let mut db = Self {
             dir,
@@ -4570,7 +4586,7 @@ impl Table {
             global_idx_epoch: manifest.global_idx_epoch,
             checkpoint_format_needs_upgrade: false,
             indexes_complete: true,
-            ann_semantic_identities: manifest.ann_semantic_identities.clone(),
+            ann_semantic_identities,
             reused_nonclustered_row_ids: false,
             index_build_policy: IndexBuildPolicy::default(),
             pk_by_row_complete: false,
@@ -12640,19 +12656,42 @@ impl Table {
                         let cap = ann_candidate_cap(cap_base, context);
                         crate::trace::QueryTrace::record(|trace| trace.candidate_cap = cap);
                         if cap == 0 {
-                            let has_storage_rows = self.run_refs.iter().any(|r| r.row_count > 0)
-                                || !self.memtable.is_empty()
-                                || !self.mutable_run.is_empty();
-                            let may_have_visible_rows = if is_historical {
-                                snapshot.epoch.0 > 0 && has_storage_rows
-                            } else {
-                                self.live_count > 0 || self.has_pending_mutations()
-                            };
-                            if *k > 0 && may_have_visible_rows {
-                                crate::trace::QueryTrace::record(|trace| {
-                                    trace.candidate_cap_hit = true;
-                                    trace.ann_candidate_cap_hit = true;
-                                });
+                            if *k > 0 {
+                                let has_storage_rows =
+                                    self.run_refs.iter().any(|r| r.row_count > 0)
+                                        || !self.memtable.is_empty()
+                                        || !self.mutable_run.is_empty();
+                                let has_visible_row = if is_historical {
+                                    if snapshot.epoch.0 == 0 || !has_storage_rows {
+                                        false
+                                    } else {
+                                        let default_control = crate::ExecutionControl::new(None);
+                                        let control =
+                                            context.map_or(&default_control, |ctx| ctx.control());
+                                        let mut stream =
+                                            StreamingVisibleRowIds::new(self, snapshot, control)?;
+                                        let mut probe = Vec::with_capacity(1);
+                                        stream.next_batch(&mut probe, 1, control, context)?
+                                    }
+                                } else if self.live_count > 0 {
+                                    true
+                                } else if self.has_pending_mutations() && has_storage_rows {
+                                    let default_control = crate::ExecutionControl::new(None);
+                                    let control =
+                                        context.map_or(&default_control, |ctx| ctx.control());
+                                    let mut stream =
+                                        StreamingVisibleRowIds::new(self, snapshot, control)?;
+                                    let mut probe = Vec::with_capacity(1);
+                                    stream.next_batch(&mut probe, 1, control, context)?
+                                } else {
+                                    false
+                                };
+                                if has_visible_row {
+                                    crate::trace::QueryTrace::record(|trace| {
+                                        trace.candidate_cap_hit = true;
+                                        trace.ann_candidate_cap_hit = true;
+                                    });
+                                }
                             }
                             break 'ann Vec::new();
                         }

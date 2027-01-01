@@ -5259,8 +5259,9 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
         1,
     )
     .unwrap();
+    let mut cat1_rids = HashSet::new();
     for i in 1..=10i64 {
-        table
+        let rid = table
             .put(vec![
                 (1, Value::Int64(i)),
                 (2, Value::Int64(1)),
@@ -5271,10 +5272,11 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
                 (7, Value::Bytes(b"u".to_vec())),
             ])
             .unwrap();
+        cat1_rids.insert(rid);
     }
     table.commit().unwrap();
     let hist_snap = table.snapshot();
-    table
+    let cat2_rid = table
         .put(vec![
             (1, Value::Int64(11)),
             (2, Value::Int64(2)),
@@ -5340,22 +5342,40 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
         );
     }
 
-    // Disjoint non-empty `hard_filter` (cat=1 -> RowIds 1..=10) and `allowed`
-    // (only RowId(11), which has cat=2) with cap=0 MUST report
-    // `eligible_candidates_exhausted`, NOT `candidate_cap`!
-    let disjoint_allowed: HashSet<RowId> = [RowId(11)].into_iter().collect();
-    for (label, snap) in [
-        ("disjoint_ordinary_filtered", cur_snap),
-        ("disjoint_historical_filtered", hist_snap),
+    // Disjoint non-empty `hard_filter` and `allowed` with cap=0 MUST report
+    // `eligible_candidates_exhausted`, NOT `candidate_cap` — tested in BOTH
+    // orientations (`allowed.len() <= filter.len()` AND `allowed.len() > filter.len()`
+    // so `RowIdSet::any_in_with_context` is directly covered!).
+    let disjoint_allowed_small: HashSet<RowId> = [cat2_rid].into_iter().collect();
+    let mut filter_small_req = unfiltered_req.clone();
+    filter_small_req.must = vec![Condition::BitmapEq {
+        column_id: 2,
+        value: Value::Int64(2).encode_key(), // 1 row: cat2_rid
+    }];
+    let disjoint_allowed_large: HashSet<RowId> = cat1_rids; // 10 rows > 1!
+    for (label, req, snap, allowed_set) in [
+        (
+            "disjoint_ordinary_filtered_small_allowed",
+            &filtered_req,
+            cur_snap,
+            &disjoint_allowed_small,
+        ),
+        (
+            "disjoint_ordinary_filtered_large_allowed",
+            &filter_small_req,
+            cur_snap,
+            &disjoint_allowed_large,
+        ),
+        (
+            "disjoint_historical_filtered",
+            &filtered_req,
+            hist_snap,
+            &disjoint_allowed_small,
+        ),
     ] {
         let (hits, trace) = QueryTrace::capture(|| {
             table
-                .search_at_with_allowed_and_context(
-                    &filtered_req,
-                    snap,
-                    Some(&disjoint_allowed),
-                    Some(&cap0),
-                )
+                .search_at_with_allowed_and_context(req, snap, Some(allowed_set), Some(&cap0))
                 .unwrap()
         });
         assert!(hits.is_empty(), "{label}");
@@ -5373,6 +5393,64 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
             Some("eligible_candidates_exhausted"),
             "{label} must report eligible_candidates_exhausted, got {:?}",
             trace.underfill_reason
+        );
+    }
+
+    // Historical empty snapshot (rows were all deleted at `deleted_snap`, then
+    // new rows inserted later so storage is non-empty!) with cap=0 MUST report
+    // `eligible_candidates_exhausted`, NOT `candidate_cap`!
+    {
+        let hdir = tempdir().unwrap();
+        let mut htbl = Table::create(
+            hdir.path(),
+            dense_hybrid_schema(2, false, AnnQuantization::Dense, None),
+            1,
+        )
+        .unwrap();
+        let rid1 = htbl
+            .put(vec![
+                (1, Value::Int64(1)),
+                (2, Value::Int64(1)),
+                (3, Value::Null),
+                (4, Value::Embedding(vec![1.0, 0.0])),
+                (5, Value::Null),
+                (6, Value::Bytes(b"a".to_vec())),
+                (7, Value::Bytes(b"u".to_vec())),
+            ])
+            .unwrap();
+        htbl.commit().unwrap();
+        htbl.delete(rid1).unwrap();
+        htbl.commit().unwrap();
+        let empty_hist_snap = htbl.snapshot(); // epoch 2: 0 live rows visible!
+        htbl.put(vec![
+            (1, Value::Int64(2)),
+            (2, Value::Int64(1)),
+            (3, Value::Null),
+            (4, Value::Embedding(vec![0.0, 1.0])),
+            (5, Value::Null),
+            (6, Value::Bytes(b"b".to_vec())),
+            (7, Value::Bytes(b"u".to_vec())),
+        ])
+        .unwrap();
+        htbl.commit().unwrap();
+        htbl.force_flush().unwrap();
+
+        let (hits, trace) = QueryTrace::capture(|| {
+            htbl.search_at_with_candidate_authorization_and_context(
+                &unfiltered_req,
+                empty_hist_snap,
+                None,
+                Some(&cap0),
+            )
+            .unwrap()
+        });
+        assert!(hits.is_empty());
+        assert!(!trace.candidate_cap_hit);
+        assert!(!trace.ann_candidate_cap_hit);
+        assert_eq!(
+            trace.underfill_reason,
+            Some("eligible_candidates_exhausted"),
+            "empty historical snapshot with newer storage rows must report eligible_candidates_exhausted"
         );
     }
 
@@ -5861,5 +5939,198 @@ fn generated_embedding_durable_manifest_identity_survives_update_same_stamp_and_
             !ann.contains_row(RowId(1)),
             "(c) post-reopen id_stale write must be rejected under durable id_v1 binding"
         );
+    }
+
+    // (d) Private-WAL `TRUNCATE` replay clears `manifest.ann_semantic_identities`
+    //     on crash before manifest persist, allowing a fresh `id_stale` binding
+    //     after truncate reopen!
+    {
+        let tdir = tempdir().unwrap();
+        let tbl = Table::create(tdir.path(), schema(), 1).unwrap();
+        let e1 = Epoch(tbl.current_epoch().0 + 1);
+        drop(tbl);
+
+        // Seed RowId(10) with `id_v1` via private WAL, reopen + force_flush so
+        // `_mf` durably records `ann_semantic_identities[3] = id_v1`.
+        let wal1_path = tdir.path().join("_wal").join("seg-000010.wal");
+        let mut wal1 = mongreldb_core::wal::Wal::create(&wal1_path, e1).unwrap();
+        let mut r10 = make_row(10, 10, gen_val(vec![1.0, 0.0], &id_v1));
+        r10.committed_epoch = e1;
+        wal1.append_txn(
+            10,
+            mongreldb_core::wal::Op::Put {
+                table_id: 1,
+                rows: bincode::serialize(&vec![r10]).unwrap(),
+            },
+        )
+        .unwrap();
+        wal1.append_txn(
+            10,
+            mongreldb_core::wal::Op::TxnCommit {
+                epoch: e1.0,
+                added_runs: Vec::new(),
+            },
+        )
+        .unwrap();
+        wal1.sync().unwrap();
+        drop(wal1);
+
+        let mut seeded = Table::open(tdir.path()).unwrap();
+        seeded.force_flush().unwrap();
+        assert_eq!(
+            seeded.ann_index(3).unwrap().semantic_identity(),
+            Some(&id_v1)
+        );
+        let trunc_epoch = Epoch(seeded.current_epoch().0 + 1);
+        drop(seeded);
+
+        // Simulate crash after private-WAL TruncateTable + TxnCommit sync
+        // BEFORE `apply_truncate` / `persist_manifest`:
+        let wal_path = tdir.path().join("_wal").join("seg-000099.wal");
+        let mut wal = mongreldb_core::wal::Wal::create(&wal_path, trunc_epoch).unwrap();
+        wal.append_txn(99, mongreldb_core::wal::Op::TruncateTable { table_id: 1 })
+            .unwrap();
+        wal.append_txn(
+            99,
+            mongreldb_core::wal::Op::TxnCommit {
+                epoch: trunc_epoch.0,
+                added_runs: Vec::new(),
+            },
+        )
+        .unwrap();
+        wal.sync().unwrap();
+        drop(wal);
+
+        let reopened = Table::open(tdir.path()).unwrap();
+        assert_eq!(
+            reopened.ann_index(3).unwrap().semantic_identity(),
+            None,
+            "(d) private-WAL truncate replay must clear stale manifest ann_semantic_identities"
+        );
+        let e3 = Epoch(reopened.current_epoch().0 + 1);
+        drop(reopened);
+
+        // Confirm a subsequent `id_stale` commit binds cleanly post-truncate!
+        let wal3_path = tdir.path().join("_wal").join("seg-000199.wal");
+        let mut wal3 = mongreldb_core::wal::Wal::create(&wal3_path, e3).unwrap();
+        let mut r2 = make_row(2, 2, gen_val(vec![0.0, 1.0], &id_stale));
+        r2.committed_epoch = e3;
+        wal3.append_txn(
+            199,
+            mongreldb_core::wal::Op::Put {
+                table_id: 1,
+                rows: bincode::serialize(&vec![r2]).unwrap(),
+            },
+        )
+        .unwrap();
+        wal3.append_txn(
+            199,
+            mongreldb_core::wal::Op::TxnCommit {
+                epoch: e3.0,
+                added_runs: Vec::new(),
+            },
+        )
+        .unwrap();
+        wal3.sync().unwrap();
+        drop(wal3);
+
+        let post = Table::open(tdir.path()).unwrap();
+        assert_eq!(
+            post.ann_index(3).unwrap().semantic_identity(),
+            Some(&id_stale),
+            "(d) post-truncate table must accept fresh semantic identity"
+        );
+        assert!(post.ann_index(3).unwrap().contains_row(RowId(2)));
+    }
+
+    // (e) `Table::open_in` prunes dropped ANN column identities when `schema.json`
+    //     drops the ANN index before `persist_manifest` (simulated by rewriting
+    //     manifest with stale identity after drop_index + reopen).
+    {
+        let dir = tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("gen_drop", schema()).unwrap();
+        let tid = db.table("gen_drop").unwrap().lock().table_id();
+        let p1 = StagedTxnWrite::Put {
+            table_id: tid,
+            rows: bincode::serialize(&vec![make_row(10, 10, gen_val(vec![1.0, 0.0], &id_v1))])
+                .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            1,
+            &[p1],
+            mongreldb_types::hlc::HlcTimestamp {
+                physical_micros: 1_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        // Drop the ANN index, delete RowId(10), insert RowId(20) with `id_stale`.
+        db.drop_index("gen_drop", "ann_emb").unwrap();
+        let d2 = StagedTxnWrite::Delete {
+            table_id: tid,
+            row_ids: vec![10],
+        }
+        .encode()
+        .unwrap();
+        let p3 = StagedTxnWrite::Put {
+            table_id: tid,
+            rows: bincode::serialize(&vec![make_row(20, 20, gen_val(vec![0.0, 1.0], &id_stale))])
+                .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            2,
+            &[d2, p3],
+            mongreldb_types::hlc::HlcTimestamp {
+                physical_micros: 2_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        drop(db);
+
+        // Simulate crash between schema drop and manifest persist by injecting
+        // stale `id_v1` back into `_mf` for column 3 while schema has no ANN!
+        let tdir = dir.path().join("tables").join(tid.to_string());
+        let mut mf = mongreldb_core::manifest::read(&tdir, None).unwrap();
+        mf.ann_semantic_identities.insert(3, id_v1.clone());
+        mongreldb_core::manifest::write_atomic(&tdir, &mut mf, None).unwrap();
+
+        let reopened = Database::open(dir.path()).unwrap();
+        reopened
+            .create_index(
+                "gen_drop",
+                IndexDef {
+                    name: "ann_emb_fresh".into(),
+                    column_id: 3,
+                    kind: IndexKind::Ann,
+                    predicate: None,
+                    options: IndexOptions {
+                        ann: Some(AnnOptions {
+                            quantization: AnnQuantization::Dense,
+                            ..AnnOptions::default()
+                        }),
+                        ..IndexOptions::default()
+                    },
+                },
+            )
+            .unwrap();
+        let tbl = reopened.table("gen_drop").unwrap();
+        let guard = tbl.lock();
+        let ann = guard.ann_index(3).unwrap();
+        assert_eq!(
+            ann.semantic_identity(),
+            Some(&id_stale),
+            "(e) Table::open_in must prune stale dropped-ANN manifest identity so fresh CREATE INDEX binds id_stale"
+        );
+        assert!(ann.contains_row(RowId(20)));
     }
 }
