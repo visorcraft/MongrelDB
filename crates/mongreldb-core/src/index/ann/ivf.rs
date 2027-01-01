@@ -287,6 +287,15 @@ impl AnnBackend for IvfBackend {
         self.vector_for(row_id).is_some()
     }
 
+    fn has_duplicate_rows(&self) -> bool {
+        let total = self.lists.values().map(|l| l.len()).sum::<usize>() + self.pending.len();
+        if total <= 1 {
+            return false;
+        }
+        let _ = self.rebuild_row_to_vector(None);
+        self.row_to_vector.lock().len() < total
+    }
+
     fn prepare_lookups(&self, context: Option<&AiExecutionContext>) -> Result<()> {
         self.rebuild_row_to_vector(context)
     }

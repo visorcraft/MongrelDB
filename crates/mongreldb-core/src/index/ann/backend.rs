@@ -110,6 +110,15 @@ pub(crate) trait AnnBackend: Send + Sync {
         self.entries().iter().any(|(_, id)| *id == row_id)
     }
 
+    /// True when this backend stores more than one entry for the same `RowId`
+    /// (e.g., intra-layer clustered-table updates before seal). Backends with
+    /// an O(1) latest-node map override this directly.
+    fn has_duplicate_rows(&self) -> bool {
+        let entries = self.entries();
+        let mut seen = std::collections::HashSet::with_capacity(entries.len());
+        entries.iter().any(|(_, id)| !seen.insert(*id))
+    }
+
     /// Borrow the lossless full-precision f32 vector for `row_id` if this
     /// backend stores exact f32 vectors with O(1) lookup (`DenseHnsw`).
     fn exact_f32_vector(&self, _row_id: RowId) -> Option<&[f32]> {
@@ -298,6 +307,10 @@ impl AnnBackend for Hnsw {
         Hnsw::contains_row(self, row_id)
     }
 
+    fn has_duplicate_rows(&self) -> bool {
+        Hnsw::has_duplicate_rows(self)
+    }
+
     fn insert_validated(
         &mut self,
         vec: &[f32],
@@ -406,6 +419,10 @@ impl AnnBackend for DenseHnsw {
 
     fn contains_row(&self, row_id: RowId) -> bool {
         DenseHnsw::contains_row(self, row_id)
+    }
+
+    fn has_duplicate_rows(&self) -> bool {
+        DenseHnsw::has_duplicate_rows(self)
     }
 
     fn exact_f32_vector(&self, row_id: RowId) -> Option<&[f32]> {

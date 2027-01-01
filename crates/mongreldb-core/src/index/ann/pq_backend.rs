@@ -174,6 +174,10 @@ impl AnnBackend for PqBackend {
         self.pending.contains_key(&row_id) || self.codes.contains_key(&row_id)
     }
 
+    fn has_duplicate_rows(&self) -> bool {
+        self.pending.keys().any(|id| self.codes.contains_key(id))
+    }
+
     fn is_empty(&self) -> bool {
         self.codes.is_empty() && self.pending.is_empty()
     }

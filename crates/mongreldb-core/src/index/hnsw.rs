@@ -283,6 +283,12 @@ impl Hnsw {
         self.row_to_latest_node.contains_key(&row_id)
     }
 
+    /// True when the graph holds at least two nodes for the same `RowId`
+    /// (e.g., an intra-layer update before seal on a clustered table). O(1).
+    pub(crate) fn has_duplicate_rows(&self) -> bool {
+        self.row_to_latest_node.len() < self.row_ids.len()
+    }
+
     pub(crate) fn entries(&self) -> impl Iterator<Item = (Vec<u8>, RowId)> + '_ {
         self.vectors
             .iter()
@@ -1248,6 +1254,12 @@ impl DenseHnsw {
 
     pub(crate) fn contains_row(&self, row_id: RowId) -> bool {
         self.row_to_latest_node.contains_key(&row_id)
+    }
+
+    /// True when the graph holds at least two nodes for the same `RowId`
+    /// (e.g., an intra-layer update before seal on a clustered table). O(1).
+    pub(crate) fn has_duplicate_rows(&self) -> bool {
+        self.row_to_latest_node.len() < self.row_ids.len()
     }
 
     /// Borrow the latest full-precision f32 vector stored for `row_id` in O(1).

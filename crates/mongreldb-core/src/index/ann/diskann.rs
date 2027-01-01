@@ -346,6 +346,14 @@ impl AnnBackend for DiskAnnBackend {
         self.latest_node(row_id).is_some()
     }
 
+    fn has_duplicate_rows(&self) -> bool {
+        if self.vectors.len() <= 1 {
+            return false;
+        }
+        let _ = self.rebuild_latest_nodes(None);
+        self.row_to_latest_node.lock().len() < self.vectors.len()
+    }
+
     fn prepare_lookups(&self, context: Option<&AiExecutionContext>) -> Result<()> {
         self.rebuild_latest_nodes(context)
     }
@@ -368,8 +376,26 @@ impl AnnBackend for DiskAnnBackend {
         ef: usize,
         context: Option<&AiExecutionContext>,
     ) -> Result<Vec<(RowId, f64)>> {
-        let ef = ef.max(k).max(self.beam_width);
+        self.rebuild_latest_nodes(context)?;
+        let dup_count = self
+            .vectors
+            .len()
+            .saturating_sub(self.row_to_latest_node.lock().len());
+        let ef = ef
+            .max(k)
+            .max(self.beam_width)
+            .saturating_add(dup_count)
+            .min(self.vectors.len().max(1));
         let results = self.search_layer(query, ef, context)?;
+        if dup_count > 0 {
+            let latest = self.row_to_latest_node.lock();
+            return Ok(results
+                .into_iter()
+                .filter(|&(_, node)| latest.get(&self.row_ids[node]) == Some(&node))
+                .take(k)
+                .map(|(dist, node)| (self.row_ids[node], f64::from(dist)))
+                .collect());
+        }
         Ok(results
             .into_iter()
             .take(k)

@@ -1187,6 +1187,12 @@ impl AnnIndex {
         layers: &[FrozenAnnLayer],
         control: Option<&crate::ExecutionControl>,
     ) -> Result<bool> {
+        if layers.is_empty() {
+            return Ok(false);
+        }
+        if layers[0].backend.has_duplicate_rows() {
+            return Ok(true);
+        }
         if layers.len() < 2 {
             return Ok(false);
         }
@@ -1407,9 +1413,16 @@ impl AnnIndex {
     }
 
     /// Wave 3 P2.2: capture an O(1) `Arc`-shared snapshot of frozen ANN layers
-    /// for lock-free background compaction when at least 2 frozen layers exist.
+    /// for lock-free background compaction when at least 2 frozen layers exist
+    /// OR when a single frozen base carries invalidated tombstones or intra-layer
+    /// duplicate `RowId`s.
     pub(crate) fn snapshot_frozen_layers(&self) -> Option<Arc<Vec<FrozenAnnLayer>>> {
-        if self.frozen.len() < 2 {
+        let needs_compact = self.frozen.len() >= 2
+            || self
+                .frozen
+                .first()
+                .is_some_and(|l| !l.invalidated.is_empty() || l.backend.has_duplicate_rows());
+        if !needs_compact {
             return None;
         }
         Some(Arc::clone(&self.frozen))
@@ -1421,7 +1434,13 @@ impl AnnIndex {
         layers: &[FrozenAnnLayer],
         control: Option<&crate::ExecutionControl>,
     ) -> Result<Option<FrozenAnnLayer>> {
-        if layers.len() < 2 {
+        if layers.is_empty() {
+            return Ok(None);
+        }
+        if layers.len() == 1
+            && layers[0].invalidated.is_empty()
+            && !layers[0].backend.has_duplicate_rows()
+        {
             return Ok(layers.first().cloned());
         }
         if let Some(ctrl) = control {
@@ -1508,7 +1527,7 @@ impl AnnIndex {
         captured: &[FrozenAnnLayer],
         replacement: Option<FrozenAnnLayer>,
     ) -> bool {
-        if captured.len() < 2 || self.frozen.len() < captured.len() {
+        if captured.is_empty() || self.frozen.len() < captured.len() {
             return false;
         }
         for (cur, cap) in self.frozen.iter().zip(captured.iter()) {

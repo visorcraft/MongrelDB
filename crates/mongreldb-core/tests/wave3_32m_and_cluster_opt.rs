@@ -2289,3 +2289,172 @@ fn p2_3_broad_historical_delta_tight_cap_does_not_starve_unchanged_nearest_neigh
         "P1-03: unchanged nearest neighbor PK=1 must NOT be starved when changed.len() >= candidate_cap"
     );
 }
+
+#[test]
+fn p2_2_ann_compaction_deduplicates_intra_layer_base_updates_hnsw_and_diskann() {
+    // Residual P0-01 regression: insert PK=1 ([1,0,0,0]) and update PK=1
+    // ([0,1,0,0]) in separate commits BEFORE the first seal so BOTH nodes live
+    // inside `layers[0]` (empty `invalidated`, intra-layer duplicate RowId!),
+    // then seal `layers[0]`, insert unrelated PK=11, seal `layers[1]`, and run
+    // `compact_index_generations()`. Must deduplicate `layers[0]` for BOTH
+    // Dense HNSW AND DiskANN (and also for 1-layer dirty base compaction!).
+    use mongreldb_core::schema::{AnnAlgorithm, DiskAnnOptions};
+
+    for algo in [AnnAlgorithm::Hnsw, AnnAlgorithm::DiskAnn] {
+        let dir = tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        let mut schema = wave3_hybrid_schema(4, None, None);
+        schema.clustered = true;
+        for idx in &mut schema.indexes {
+            if idx.kind == IndexKind::Ann {
+                idx.options.ann = Some(AnnOptions {
+                    m: 16,
+                    ef_construction: 64,
+                    ef_search: 64,
+                    quantization: AnnQuantization::Dense,
+                    algorithm: algo,
+                    diskann: (algo == AnnAlgorithm::DiskAnn).then(DiskAnnOptions::default),
+                    ..AnnOptions::default()
+                });
+            }
+        }
+        db.create_table("intra", schema).unwrap();
+
+        // Commit 1: insert PK=1 ([1,0,0,0]) + PK=2..=10 ([0,0,1,0]).
+        db.transaction(|txn| {
+            txn.put(
+                "intra",
+                make_row(
+                    1,
+                    b"active",
+                    b"alice",
+                    Value::Embedding(vec![1.0, 0.0, 0.0, 0.0]),
+                    &[(1, 1.0)],
+                    b"orig",
+                    1,
+                ),
+            )?;
+            for i in 2..=10i64 {
+                txn.put(
+                    "intra",
+                    make_row(
+                        i,
+                        b"active",
+                        b"alice",
+                        Value::Embedding(vec![0.0, 0.0, 1.0, 0.0]),
+                        &[(1, 1.0)],
+                        b"bg",
+                        1,
+                    ),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+        // Commit 2 (NO seal between commit 1 and commit 2!): update PK=1 to
+        // orthogonal [0,1,0,0] inside the SAME `active` backend -> intra-layer
+        // duplicate RowId!
+        db.transaction(|txn| {
+            txn.put(
+                "intra",
+                make_row(
+                    1,
+                    b"active",
+                    b"alice",
+                    Value::Embedding(vec![0.0, 1.0, 0.0, 0.0]),
+                    &[(1, 1.0)],
+                    b"updated",
+                    1,
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+        let handle = db.table("intra").unwrap();
+        // Seal dirty `layers[0]` (11 graph nodes for 10 unique RowIds).
+        let _ = handle.read_generation_with_context(None).unwrap();
+
+        // Commit 3: insert unrelated PK=11 ([0,0,0,1]) and seal `layers[1]`.
+        // `layers[1]` does NOT overlap `layers[0]` at all — only `layers[0]`
+        // holds an internal duplicate!
+        db.transaction(|txn| {
+            txn.put(
+                "intra",
+                make_row(
+                    11,
+                    b"active",
+                    b"alice",
+                    Value::Embedding(vec![0.0, 0.0, 0.0, 1.0]),
+                    &[(1, 1.0)],
+                    b"unrel",
+                    1,
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let _ = handle.read_generation_with_context(None).unwrap();
+
+        let outcome = db.compact_index_generations("intra").unwrap();
+        assert!(outcome.compacted);
+        assert_eq!(outcome.ann_compacted, 1);
+
+        let pk1_rid = handle
+            .lock()
+            .query(&Query {
+                conditions: vec![Condition::Pk(Value::Int64(1).encode_key())],
+                limit: Some(1),
+                offset: 0,
+            })
+            .unwrap()[0]
+            .row_id;
+
+        // Checkpoint & inspect raw persisted ANN graph directly!
+        db.checkpoint_with_options(CheckpointOptions::default())
+            .unwrap();
+        let loaded = mongreldb_core::global_idx::read(
+            &dir.path()
+                .join("tables")
+                .join(handle.read().table_id().to_string()),
+            handle.read().table_id(),
+            handle.read().schema(),
+            None,
+        )
+        .unwrap()
+        .expect("checkpoint must exist");
+        let ann = loaded.ann.get(&4).expect("ANN index on col 4");
+        assert_eq!(
+            ann.len(),
+            11,
+            "algo={algo:?}: intra-layer base duplicate must be deduplicated (expected len=11, got {})",
+            ann.len()
+        );
+        let raw_stale = ann.search(&[1.0, 0.0, 0.0, 0.0], 20).unwrap();
+        assert_eq!(
+            raw_stale.iter().filter(|(r, _)| *r == pk1_rid).count(),
+            1,
+            "algo={algo:?}: PK=1 must appear strictly once in raw ANN search"
+        );
+        for (rid, dist) in &raw_stale {
+            if *rid == pk1_rid {
+                match dist {
+                    mongreldb_core::index::AnnDistance::Cosine(d) => {
+                        assert!(
+                            *d > 0.5,
+                            "algo={algo:?}: stale intra-layer vector [1,0,0,0] resurrected for PK=1 (dist={d})"
+                        );
+                    }
+                    other => panic!("expected Cosine distance, got {other:?}"),
+                }
+            }
+        }
+        let raw_new = ann.search(&[0.0, 1.0, 0.0, 0.0], 5).unwrap();
+        assert_eq!(raw_new[0].0, pk1_rid);
+        match raw_new[0].1 {
+            mongreldb_core::index::AnnDistance::Cosine(d) => assert!(d < 1e-4),
+            other => panic!("expected Cosine distance, got {other:?}"),
+        }
+    }
+}
