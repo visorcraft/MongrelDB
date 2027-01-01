@@ -18784,11 +18784,9 @@ fn validate_shared_wal_recovery_plan(
                             record.txn_id
                         ),
                     })?;
-                let is_staged_txn_record = (record.txn_id & 0x8000_0000) != 0;
                 for row in &decoded {
                     if !table.schema.clustered
                         && !allow_replicated_row_id_reuse
-                        && !is_staged_txn_record
                         && !recovered_row_ids
                             .entry(*table_id)
                             .or_default()

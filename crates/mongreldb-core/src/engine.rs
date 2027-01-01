@@ -11300,6 +11300,7 @@ impl Table {
         self.global_idx_epoch = 0;
         self.checkpoint_format_needs_upgrade = false;
         self.bump_index_structure_epoch();
+        self.reset_historical_deltas_now();
         self.refresh_active_run_fingerprint();
         if let Some(root) = self.idx_root.as_deref() {
             let _ = root.remove_file(global_idx::IDX_FILENAME);
@@ -13607,12 +13608,6 @@ impl Table {
                 if broad_historical_delta {
                     let changed = historical_delta_ann.as_ref().expect("checked Some above");
                     let cap = ann_candidate_cap(index.len(), context);
-                    crate::trace::QueryTrace::record(|trace| {
-                        trace.candidate_cap = cap;
-                        trace.historical_delta_ann_used = true;
-                        trace.historical_delta_changed_rows =
-                            trace.historical_delta_changed_rows.max(changed.len());
-                    });
                     let exact_bound = match (hard_filter, allowed) {
                         (Some(filter), Some(allowed)) => Some(if allowed.len() <= filter.len() {
                             allowed
@@ -13631,9 +13626,24 @@ impl Table {
                         None => *k,
                     };
                     if effective_k == 0 {
+                        crate::trace::QueryTrace::record(|trace| {
+                            trace.candidate_cap = cap;
+                        });
                         break 'ann Vec::new();
                     }
-                    if cap >= effective_k {
+                    // P1-03: only take the changed-plus-HNSW broad merge when
+                    // `cap` leaves full room for BOTH all `changed` rows AND
+                    // at least `effective_k` unchanged HNSW candidates; when
+                    // `cap` is tighter than `changed.len() + effective_k`,
+                    // fall straight through to the conservative exact scan so
+                    // unchanged nearest neighbors are never starved out.
+                    if cap >= effective_k.saturating_add(changed.len()) {
+                        crate::trace::QueryTrace::record(|trace| {
+                            trace.candidate_cap = cap;
+                            trace.historical_delta_ann_used = true;
+                            trace.historical_delta_changed_rows =
+                                trace.historical_delta_changed_rows.max(changed.len());
+                        });
                         let mut changed_cands: Vec<RowId> = changed
                             .iter()
                             .copied()
@@ -23033,6 +23043,7 @@ impl Table {
         self.note_table_epoch(run_epoch);
         self.refresh_active_run_fingerprint();
         self.indexes_complete = false;
+        self.reset_historical_deltas_now();
         true
     }
 

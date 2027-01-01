@@ -1183,6 +1183,32 @@ impl AnnIndex {
         }
     }
 
+    fn layers_have_rowid_overlap(
+        layers: &[FrozenAnnLayer],
+        control: Option<&crate::ExecutionControl>,
+    ) -> Result<bool> {
+        if layers.len() < 2 {
+            return Ok(false);
+        }
+        let base = &layers[0].backend;
+        let mut seen_delta: HashSet<RowId> = HashSet::new();
+        let mut step = 0usize;
+        for layer in layers.iter().skip(1) {
+            for (_, row_id) in layer.backend.entries() {
+                if step & 63 == 0 {
+                    if let Some(ctrl) = control {
+                        ctrl.checkpoint()?;
+                    }
+                }
+                step += 1;
+                if base.contains_row(row_id) || !seen_delta.insert(row_id) {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn merge_frozen_range(&mut self, start: usize, end: usize) {
         if end <= start + 1 || end > self.frozen.len() {
             return;
@@ -1193,7 +1219,9 @@ impl AnnIndex {
         }
         let slice = &self.frozen[start..end];
         let any_invalidated = slice.iter().any(|l| !l.invalidated.is_empty());
-        let merged_layer = if !any_invalidated {
+        let has_overlap =
+            !any_invalidated && Self::layers_have_rowid_overlap(slice, None).unwrap_or(true);
+        let merged_layer = if !any_invalidated && !has_overlap {
             let mut base = slice[0].backend.clone_box();
             let mut incremental = true;
             for layer in slice.iter().skip(1) {
@@ -1279,7 +1307,9 @@ impl AnnIndex {
         if self.frozen.is_empty() {
             return;
         }
-        if self.frozen.iter().any(|l| !l.invalidated.is_empty()) {
+        if self.frozen.iter().any(|l| !l.invalidated.is_empty())
+            || Self::layers_have_rowid_overlap(&self.frozen, None).unwrap_or(true)
+        {
             self.consolidate_frozen();
             return;
         }
@@ -1314,17 +1344,29 @@ impl AnnIndex {
             return;
         }
         let template = self.frozen[0].backend.clone();
-        let mut entries: Vec<(Vec<u8>, RowId)> = Vec::new();
+        let mut latest: HashMap<RowId, (usize, Vec<u8>)> = HashMap::new();
+        let mut serial = 0usize;
         let mut net_invalidated: HashSet<RowId> = HashSet::new();
         for layer in self.frozen.iter() {
             for (bytes, row_id) in layer.backend.entries() {
                 net_invalidated.remove(&row_id);
-                entries.push((bytes, row_id));
+                latest.insert(row_id, (serial, bytes));
+                serial += 1;
             }
             for &row_id in layer.invalidated.iter() {
+                latest.remove(&row_id);
                 net_invalidated.insert(row_id);
             }
         }
+        let mut ordered: Vec<(usize, Vec<u8>, RowId)> = latest
+            .into_iter()
+            .map(|(row_id, (ord, bytes))| (ord, bytes, row_id))
+            .collect();
+        ordered.sort_by_key(|(ord, _, _)| *ord);
+        let entries: Vec<(Vec<u8>, RowId)> = ordered
+            .into_iter()
+            .map(|(_, bytes, row_id)| (bytes, row_id))
+            .collect();
         let consolidated: Arc<dyn AnnBackend> = Arc::from(template.rebuild_from_entries(&entries));
         self.frozen = Arc::new(vec![FrozenAnnLayer {
             backend: consolidated,
@@ -1386,7 +1428,12 @@ impl AnnIndex {
             ctrl.checkpoint()?;
         }
         let any_invalidated = layers.iter().any(|l| !l.invalidated.is_empty());
-        if !any_invalidated {
+        let has_overlap = if !any_invalidated {
+            Self::layers_have_rowid_overlap(layers, control)?
+        } else {
+            false
+        };
+        if !any_invalidated && !has_overlap {
             let mut base = layers[0].backend.clone_box();
             let mut incremental = true;
             let mut step = 0usize;

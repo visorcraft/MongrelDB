@@ -486,6 +486,13 @@ fn p2_2_background_lock_free_index_compaction_concurrent_rw_stale_abort_and_pin_
             .persisted_generation_file
             .clone()
             .expect("persisted FM/Sparse base must compact into a fresh _idx/gen-*.idx file");
+        // P2-03: verify gen filename carries a unique 16-hex-char random nonce.
+        assert!(
+            gen_file_1.starts_with("gen-")
+                && gen_file_1.ends_with(".idx")
+                && gen_file_1.matches('-').count() == 2,
+            "generation filename must include a random restart-safe nonce, got {gen_file_1}"
+        );
         let gen_path_1 = idx_dir.join(&gen_file_1);
         assert!(gen_path_1.exists(), "gen-1 file must exist on disk");
         assert_eq!(
@@ -632,12 +639,15 @@ fn p2_2_background_lock_free_index_compaction_concurrent_rw_stale_abort_and_pin_
         assert!(!stale_outcome.compacted);
         assert!(stale_outcome.persisted_generation_file.is_none());
 
-        // 4. Crash-recovery sweep: drop a stray `_idx/gen-999999.idx` file on
-        //    disk, close & reopen -> reopen sweeps stale `gen-*.idx` without
+        // 4. Crash-recovery sweep: drop BOTH a stray `_idx/gen-999999.idx` AND
+        //    an interrupted atomic-write `_idx/.gen-999999.idx.tmp-4242-deadbeef01234567`
+        //    file on disk, close & reopen -> reopen sweeps BOTH without
         //    touching `_idx/global.idx` or losing any row!
         let stray = idx_dir.join("gen-999999.idx");
+        let stray_tmp = idx_dir.join(".gen-999999.idx.tmp-4242-deadbeef01234567");
         std::fs::write(&stray, b"stray-crash-gen").unwrap();
-        assert!(stray.exists());
+        std::fs::write(&stray_tmp, b"stray-crash-tmp").unwrap();
+        assert!(stray.exists() && stray_tmp.exists());
         drop(handle);
         drop(db);
         let reopened = if encrypted {
@@ -648,6 +658,10 @@ fn p2_2_background_lock_free_index_compaction_concurrent_rw_stale_abort_and_pin_
         assert!(
             !stray.exists(),
             "writable reopen must sweep stray _idx/gen-*.idx files"
+        );
+        assert!(
+            !stray_tmp.exists(),
+            "writable reopen must sweep interrupted _idx/.gen-*.idx.tmp-* files (P2-02)"
         );
         assert_eq!(reopened.table("docs").unwrap().read().count(), 67);
         drop(reopened);
@@ -1615,57 +1629,63 @@ fn transatlantic_finding_3_cluster_replica_clean_close_flushes_memtable_and_pres
 #[test]
 fn transatlantic_finding_2_standalone_duplicate_rowid_wal_still_fails_closed() {
     use mongreldb_core::wal::{Op, SharedWal};
-    let dir = tempdir().unwrap();
-    let epoch = {
-        let db = Database::create(dir.path()).unwrap();
-        db.create_table("items", cluster_kv_schema(false)).unwrap();
-        db.visible_epoch().0 + 1
-    };
-    let mut wal = SharedWal::open(dir.path(), Epoch(epoch - 1), None).unwrap();
-    let mut row1 = Row::new(RowId(1405), Epoch(epoch));
-    row1.columns.insert(1, Value::Int64(1405));
-    row1.columns.insert(2, Value::Bytes(b"a".to_vec()));
-    row1.columns.insert(3, Value::Bytes(b"v1".to_vec()));
-    let mut row2 = Row::new(RowId(1405), Epoch(epoch + 1));
-    row2.columns.insert(1, Value::Int64(1405));
-    row2.columns.insert(2, Value::Bytes(b"b".to_vec()));
-    row2.columns.insert(3, Value::Bytes(b"v2".to_vec()));
-    // Non-synthetic standalone txn IDs (bit 31 clear) repeating RowId(1405).
-    wal.append(
-        101,
-        0,
-        Op::Put {
-            table_id: 0,
-            rows: bincode::serialize(&vec![row1]).unwrap(),
-        },
-    )
-    .unwrap();
-    wal.append_commit(101, Epoch(epoch), &[]).unwrap();
-    wal.append(
-        102,
-        0,
-        Op::Put {
-            table_id: 0,
-            rows: bincode::serialize(&vec![row2]).unwrap(),
-        },
-    )
-    .unwrap();
-    wal.append_commit(102, Epoch(epoch + 1), &[]).unwrap();
-    wal.group_sync().unwrap();
-    drop(wal);
+    // Verify BOTH ordinary standalone txn IDs (bit 31 clear) AND forged/raw
+    // bit-31 txn IDs (`0x8000_0001` / `0x8000_0002`, P1-02) fail closed on an
+    // ordinary standalone database!
+    for (txn1, txn2) in [(101u64, 102u64), (0x8000_0001u64, 0x8000_0002u64)] {
+        let dir = tempdir().unwrap();
+        let epoch = {
+            let db = Database::create(dir.path()).unwrap();
+            db.create_table("items", cluster_kv_schema(false)).unwrap();
+            db.visible_epoch().0 + 1
+        };
+        let mut wal = SharedWal::open(dir.path(), Epoch(epoch - 1), None).unwrap();
+        let mut row1 = Row::new(RowId(1405), Epoch(epoch));
+        row1.columns.insert(1, Value::Int64(1405));
+        row1.columns.insert(2, Value::Bytes(b"a".to_vec()));
+        row1.columns.insert(3, Value::Bytes(b"v1".to_vec()));
+        let mut row2 = Row::new(RowId(1405), Epoch(epoch + 1));
+        row2.columns.insert(1, Value::Int64(1405));
+        row2.columns.insert(2, Value::Bytes(b"b".to_vec()));
+        row2.columns.insert(3, Value::Bytes(b"v2".to_vec()));
+        wal.append(
+            txn1,
+            0,
+            Op::Put {
+                table_id: 0,
+                rows: bincode::serialize(&vec![row1]).unwrap(),
+            },
+        )
+        .unwrap();
+        wal.append_commit(txn1, Epoch(epoch), &[]).unwrap();
+        wal.append(
+            txn2,
+            0,
+            Op::Put {
+                table_id: 0,
+                rows: bincode::serialize(&vec![row2]).unwrap(),
+            },
+        )
+        .unwrap();
+        wal.append_commit(txn2, Epoch(epoch + 1), &[]).unwrap();
+        wal.group_sync().unwrap();
+        drop(wal);
 
-    let err = match Database::open(dir.path()) {
-        Ok(_) => panic!("standalone non-clustered duplicate WAL RowId must fail closed"),
-        Err(err) => err,
-    };
-    match err {
-        MongrelError::CorruptWal { reason, .. } => {
-            assert!(
-                reason.contains("repeats recovered row id 1405"),
-                "unexpected CorruptWal reason: {reason}"
-            );
+        let err = match Database::open(dir.path()) {
+            Ok(_) => panic!(
+                "standalone non-clustered duplicate WAL RowId must fail closed for txn_ids=({txn1:#x}, {txn2:#x})"
+            ),
+            Err(err) => err,
+        };
+        match err {
+            MongrelError::CorruptWal { reason, .. } => {
+                assert!(
+                    reason.contains("repeats recovered row id 1405"),
+                    "unexpected CorruptWal reason: {reason}"
+                );
+            }
+            other => panic!("expected CorruptWal, got {other:?}"),
         }
-        other => panic!("expected CorruptWal, got {other:?}"),
     }
 }
 
@@ -1858,5 +1878,414 @@ fn p2_3_hlc_older_watermark_and_post_compact_fall_back_conservatively_with_exact
     assert!(
         old_hits.is_empty(),
         "watermark older than all commits must see 0 rows"
+    );
+}
+
+#[test]
+fn p2_2_ann_compaction_deduplicates_updated_vector_across_frozen_layers() {
+    // P0-01 regression: updating an existing row's embedding on a clustered
+    // table (same RowId across sealed frozen layers with empty `invalidated`)
+    // MUST deduplicate during `compact_index_generations()`, NEVER duplicating
+    // graph nodes or resurrecting the stale embedding!
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    let mut schema = wave3_hybrid_schema(4, None, None);
+    schema.clustered = true;
+    db.create_table("vecs", schema).unwrap();
+
+    // Layer 0: PK=1 has [1,0,0,0], PK=2..=10 have [0,0,1,0].
+    db.transaction(|txn| {
+        txn.put(
+            "vecs",
+            make_row(
+                1,
+                b"active",
+                b"alice",
+                Value::Embedding(vec![1.0, 0.0, 0.0, 0.0]),
+                &[(1, 1.0)],
+                b"v1",
+                1,
+            ),
+        )?;
+        for i in 2..=10i64 {
+            txn.put(
+                "vecs",
+                make_row(
+                    i,
+                    b"active",
+                    b"alice",
+                    Value::Embedding(vec![0.0, 0.0, 1.0, 0.0]),
+                    &[(1, 1.0)],
+                    b"bg",
+                    1,
+                ),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let handle = db.table("vecs").unwrap();
+    // Seal layer 0.
+    let _ = handle.read_generation_with_context(None).unwrap();
+
+    // Layer 1: update PK=1 (SAME clustered RowId!) to orthogonal [0,1,0,0].
+    db.transaction(|txn| {
+        txn.put(
+            "vecs",
+            make_row(
+                1,
+                b"active",
+                b"alice",
+                Value::Embedding(vec![0.0, 1.0, 0.0, 0.0]),
+                &[(1, 1.0)],
+                b"v1_updated",
+                1,
+            ),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    // Seal layer 1 -> now layers[0] has (rid1, [1,0,0,0]) and layers[1] has
+    // (rid1, [0,1,0,0]) with `invalidated` empty!
+    let _ = handle.read_generation_with_context(None).unwrap();
+
+    let outcome = db.compact_index_generations("vecs").unwrap();
+    assert!(outcome.compacted);
+    assert_eq!(outcome.ann_compacted, 1);
+
+    // Inspect ANN directly via search & checkpoint:
+    // 1. Querying [0,1,0,0] returns PK=1 once with exact distance 0.0 (and total
+    //    unique hits == 10, zero duplicate RowIds!).
+    let snap = handle.read().snapshot();
+    let hits_new = handle
+        .lock()
+        .retrieve_at(
+            &Retriever::Ann {
+                column_id: 4,
+                query: vec![0.0, 1.0, 0.0, 0.0],
+                k: 20,
+            },
+            snap,
+            None,
+        )
+        .unwrap();
+    assert_eq!(
+        hits_new.len(),
+        10,
+        "compacted ANN must contain exactly 10 unique rows, never duplicate RowIds"
+    );
+    let pk1_rid = handle
+        .lock()
+        .query(&Query {
+            conditions: vec![Condition::Pk(Value::Int64(1).encode_key())],
+            limit: Some(1),
+            offset: 0,
+        })
+        .unwrap()[0]
+        .row_id;
+    assert_eq!(hits_new[0].row_id, pk1_rid);
+    assert_eq!(
+        hits_new.iter().filter(|h| h.row_id == pk1_rid).count(),
+        1,
+        "PK=1 must appear strictly once after compaction"
+    );
+
+    // 2. Querying the STALE vector [1,0,0,0] must NOT find PK=1 at distance 0.0!
+    //    Also verify via raw `AnnIndex` directly by checkpointing + reading global.idx!
+    db.checkpoint_with_options(CheckpointOptions::default())
+        .unwrap();
+    let loaded = mongreldb_core::global_idx::read(
+        &dir.path()
+            .join("tables")
+            .join(handle.read().table_id().to_string()),
+        handle.read().table_id(),
+        handle.read().schema(),
+        None,
+    )
+    .unwrap()
+    .expect("checkpoint must exist");
+    let ann = loaded.ann.get(&4).expect("ANN index on col 4");
+    assert_eq!(
+        ann.len(),
+        10,
+        "P0-01: persisted compacted ANN must have exact len=10 (no duplicate node for updated RowId)"
+    );
+    let raw_stale = ann.search(&[1.0, 0.0, 0.0, 0.0], 10).unwrap();
+    for (rid, dist) in &raw_stale {
+        if *rid == pk1_rid {
+            match dist {
+                mongreldb_core::index::AnnDistance::Cosine(d) => {
+                    assert!(
+                        *d > 0.5,
+                        "P0-01: stale vector [1,0,0,0] resurrected for PK=1 (cosine dist={d})"
+                    );
+                }
+                other => panic!("expected Cosine distance, got {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn p2_3_replicated_spilled_run_recovery_resets_historical_deltas() {
+    // P1-01 regression: linking a committed `TxnCommit.added_runs` `.sr` run
+    // via `Table::recover_spilled_run` during WAL recovery MUST reset
+    // `HistoricalDeltaLog` (advancing `coverage_floor_epoch` past pre-spill
+    // epoch `s1_epoch`!) so once indexes rebuild, historical queries at `s1`
+    // fall back conservatively instead of trusting the rebuilt current indexes
+    // with an empty delta log and leaking post-spill `RowId(99)`!
+    use mongreldb_core::sorted_run::RunWriter;
+    use mongreldb_core::wal::{AddedRun, SharedWal};
+
+    let dir = tempdir().unwrap();
+    let initial_schema = wave3_hybrid_schema(4, None, None);
+    let (tid, schema, s1_epoch) = {
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("spilled", initial_schema).unwrap();
+        db.transaction(|txn| {
+            txn.put(
+                "spilled",
+                make_row(
+                    1,
+                    b"active",
+                    b"alice",
+                    Value::Embedding(vec![1.0, 0.0, 0.0, 0.0]),
+                    &[(1, 10.0)],
+                    b"orig",
+                    1,
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        db.checkpoint_with_options(CheckpointOptions::default())
+            .unwrap();
+        let h = db.table("spilled").unwrap();
+        let tid = h.read().table_id();
+        let schema = h.read().schema().clone();
+        let ep = db.visible_epoch();
+        (tid, schema, ep)
+    };
+    let spill_epoch = s1_epoch.0 + 1;
+
+    // Stage a valid `.sr` run directly in `_runs/r-9001.sr` containing a new
+    // perfect-match row (PK=99, RowId(99)) at `spill_epoch`, and append the
+    // committed `TxnCommit { added_runs }` WAL record (simulating a crash
+    // between WAL commit sync and manifest publish!).
+    let mut r99 = Row::new(RowId(99), Epoch(0));
+    r99.columns.insert(1, Value::Int64(99));
+    r99.columns.insert(2, Value::Bytes(b"active".to_vec()));
+    r99.columns.insert(3, Value::Bytes(b"alice".to_vec()));
+    r99.columns
+        .insert(4, Value::Embedding(vec![1.0, 0.0, 0.0, 0.0]));
+    r99.columns.insert(5, encode_sparse(&[(1, 999.0)]));
+    r99.columns
+        .insert(6, Value::Bytes(b"spilled_future".to_vec()));
+    r99.columns.insert(7, Value::Int64(1));
+
+    let runs_dir = dir
+        .path()
+        .join("tables")
+        .join(tid.to_string())
+        .join("_runs");
+    std::fs::create_dir_all(&runs_dir).unwrap();
+    let run_path = runs_dir.join("r-9001.sr");
+    let header = RunWriter::new(&schema, 9001, Epoch(0), 0)
+        .uniform_epoch(true)
+        .write(&run_path, &[r99])
+        .unwrap();
+
+    let mut wal = SharedWal::open(dir.path(), s1_epoch, None).unwrap();
+    wal.append_commit(
+        5001,
+        Epoch(spill_epoch),
+        &[AddedRun {
+            table_id: tid,
+            run_id: 9001,
+            row_count: header.row_count,
+            level: 0,
+            min_row_id: header.min_row_id,
+            max_row_id: header.max_row_id,
+            content_hash: header.content_hash,
+        }],
+    )
+    .unwrap();
+    wal.group_sync().unwrap();
+    drop(wal);
+
+    // Reopen runs `Table::open_in` (setting `coverage_floor_epoch = s1_epoch`)
+    // followed by Pass-3 `Table::recover_spilled_run(r-9001.sr)`!
+    let db = Database::open(dir.path()).unwrap();
+    let handle = db.table("spilled").unwrap();
+
+    // Trigger lazy index rebuild via current query so `indexes_complete` flips
+    // back to `true` (now current Bitmap/Sparse/ANN include RowId(99)!).
+    let req = SearchRequest {
+        must: vec![Condition::BitmapEq {
+            column_id: 2,
+            value: Value::Bytes(b"active".to_vec()).encode_key(),
+        }],
+        retrievers: vec![
+            NamedRetriever {
+                name: "ann".into(),
+                weight: 1.0,
+                retriever: Retriever::Ann {
+                    column_id: 4,
+                    query: vec![1.0, 0.0, 0.0, 0.0],
+                    k: 5,
+                },
+            },
+            NamedRetriever {
+                name: "sparse".into(),
+                weight: 1.0,
+                retriever: Retriever::Sparse {
+                    column_id: 5,
+                    query: vec![(1, 1.0)],
+                    k: 5,
+                },
+            },
+        ],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: None,
+        projection: Some(vec![1]),
+        limit: 5,
+    };
+    let cur_snap = handle.read().snapshot();
+    let cur_hits = handle
+        .lock()
+        .search_at_with_candidate_authorization_and_context(&req, cur_snap, None, None)
+        .unwrap();
+    assert_eq!(
+        cur_hits.len(),
+        2,
+        "current snapshot must see PK=1 and PK=99"
+    );
+
+    // Historical query at `s1_epoch` MUST fall back conservatively (NEVER
+    // trusting rebuilt current indexes with an empty delta log!) and MUST NOT
+    // leak post-spill PK=99!
+    let (hist_hits, hist_trace) = QueryTrace::capture(|| {
+        handle
+            .lock()
+            .search_at_with_candidate_authorization_and_context(
+                &req,
+                Snapshot::at(s1_epoch),
+                None,
+                None,
+            )
+            .unwrap()
+    });
+    assert!(
+        !hist_trace.historical_delta_bitmap_used
+            && !hist_trace.historical_delta_ann_used
+            && !hist_trace.historical_delta_sparse_used,
+        "P1-01: recover_spilled_run must reset HistoricalDeltaLog so pre-spill snapshot falls back conservatively"
+    );
+    assert_eq!(hist_hits.len(), 1);
+    assert_eq!(hist_hits[0].cells[0].1, Value::Int64(1));
+}
+
+#[test]
+fn p2_3_broad_historical_delta_tight_cap_does_not_starve_unchanged_nearest_neighbor() {
+    // P1-03 regression: when `changed.len() >= cap` on a >8,192-row table,
+    // broad historical delta MUST fall through instead of exhausting `cap` on
+    // `changed` rows and dropping 100% of unchanged nearest neighbors!
+    use mongreldb_core::query::AiExecutionContext;
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    let mut schema = wave3_hybrid_schema(4, None, None);
+    for idx in &mut schema.indexes {
+        if idx.kind == IndexKind::Ann {
+            idx.options.ann = Some(AnnOptions {
+                m: 8,
+                ef_construction: 16,
+                ef_search: 16,
+                quantization: AnnQuantization::Dense,
+                ..AnnOptions::default()
+            });
+        }
+    }
+    db.create_table("tight_broad", schema).unwrap();
+
+    let mut rows = Vec::with_capacity(9_000);
+    // Row 1 (UNCHANGED!): exact match [1, 0, 0, 0]!
+    rows.push(make_row(
+        1,
+        b"active",
+        b"t",
+        Value::Embedding(vec![1.0, 0.0, 0.0, 0.0]),
+        &[(1, 1.0)],
+        b"unchanged_best",
+        1,
+    ));
+    for i in 2..=9_000i64 {
+        rows.push(make_row(
+            i,
+            b"active",
+            b"t",
+            Value::Embedding(vec![0.0, 1.0, (i as f32) * 1e-5, 0.0]),
+            &[(1, 1.0)],
+            b"bg",
+            1,
+        ));
+    }
+    db.bulk_load("tight_broad", rows).unwrap();
+    let handle = db.table("tight_broad").unwrap();
+    handle.lock().ensure_indexes_complete().unwrap();
+    let snap0 = handle.read().snapshot();
+
+    // Mutate 25 FAR rows (5000..=5024) -> 50 changed RowIds (25 tombstoned + 25 new).
+    db.transaction(|txn| {
+        for i in 5_000..5_025i64 {
+            txn.put(
+                "tight_broad",
+                make_row(
+                    i,
+                    b"active",
+                    b"t",
+                    Value::Embedding(vec![0.0, 0.0, 0.0, 1.0]),
+                    &[(1, 0.1)],
+                    b"far_mut",
+                    1,
+                ),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    let req = SearchRequest {
+        must: vec![Condition::BitmapEq {
+            column_id: 2,
+            value: Value::Bytes(b"active".to_vec()).encode_key(),
+        }],
+        retrievers: vec![NamedRetriever {
+            name: "ann".into(),
+            weight: 1.0,
+            retriever: Retriever::Ann {
+                column_id: 4,
+                query: vec![1.0, 0.0, 0.0, 0.0],
+                k: 5,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: None,
+        projection: Some(vec![1]),
+        limit: 5,
+    };
+
+    // Tight candidate_cap = 15 (< changed.len() = 50): MUST NOT exhaust cap on
+    // changed rows 5000..5024 and starve unchanged nearest neighbor PK=1!
+    let tight_ctx =
+        AiExecutionContext::with_limits(std::time::Duration::from_secs(30), usize::MAX, 15);
+    let hits = handle
+        .lock()
+        .search_at_with_candidate_authorization_and_context(&req, snap0, None, Some(&tight_ctx))
+        .unwrap();
+    assert_eq!(hits.len(), 5);
+    assert_eq!(
+        hits[0].cells[0].1,
+        Value::Int64(1),
+        "P1-03: unchanged nearest neighbor PK=1 must NOT be starved when changed.len() >= candidate_cap"
     );
 }

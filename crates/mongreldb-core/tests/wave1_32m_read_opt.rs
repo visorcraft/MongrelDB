@@ -518,13 +518,36 @@ fn broad_filter_large_overlay_bounds_retained_rows() {
         &expected_b[..],
         "first 33 hits must be all 33 group-B rows in exact RowId tie-break order"
     );
-    let group_a_hits: HashSet<i64> = ids[33..64].iter().copied().collect();
+    let group_a_slice = &ids[33..64];
+    let group_a_hits: HashSet<i64> = group_a_slice.iter().copied().collect();
     assert_eq!(group_a_hits.len(), 31);
     assert!(
         group_a_hits
             .iter()
             .all(|&id| (1..=GROUP_A_COUNT).contains(&id)),
         "remaining 31 hits must come from group A"
+    );
+    // P2-04: larger group-A `id` has strictly larger y-component (`id * 1e-5`)
+    // and therefore strictly smaller cosine distance to `[0, 1, 0, 0]`. Assert
+    // exact monotonic distance ordering AND high recall within the true nearest
+    // group-A neighborhood (never arbitrary far rows!).
+    assert!(
+        group_a_slice.windows(2).all(|w| w[0] > w[1]),
+        "group-A hits must be strictly ordered by increasing cosine distance (descending id), got {group_a_slice:?}"
+    );
+    let expected_top_a: HashSet<i64> = ((GROUP_A_COUNT - 30)..=GROUP_A_COUNT).collect();
+    let recall_top_a = group_a_slice
+        .iter()
+        .filter(|id| expected_top_a.contains(id))
+        .count();
+    assert!(
+        group_a_slice.iter().all(|&id| id >= GROUP_A_COUNT - 200),
+        "every returned group-A hit must lie within the top-200 nearest neighborhood of {GROUP_A_COUNT}, got min={:?}",
+        group_a_slice.iter().min()
+    );
+    assert!(
+        recall_top_a >= 25,
+        "group-A HNSW recall@31 must be >= 25/31 after escaping group B, got {recall_top_a}/31 ({group_a_slice:?})"
     );
 }
 

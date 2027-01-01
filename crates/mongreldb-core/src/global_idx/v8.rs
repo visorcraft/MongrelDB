@@ -604,10 +604,15 @@ pub(crate) fn write_persisted_fm_sparse_generation(
     if let Some(ctrl) = control {
         ctrl.checkpoint()?;
     }
-    let filename = format!("{GEN_IDX_PREFIX}{gen_id}{GEN_IDX_SUFFIX}");
     let mut checkpoint_id = [0u8; 16];
     getrandom::fill(&mut checkpoint_id)
         .map_err(|e| MongrelError::Encryption(format!("v8 gen checkpoint id rng: {e}")))?;
+    let nonce_u64 = u64::from_le_bytes(
+        checkpoint_id[0..8]
+            .try_into()
+            .expect("8-byte checkpoint nonce"),
+    );
+    let filename = format!("{GEN_IDX_PREFIX}{gen_id}-{nonce_u64:016x}{GEN_IDX_SUFFIX}");
     let crypto = dek
         .map(|k| V8CheckpointCrypto::derive(k, &checkpoint_id, table_id, schema_id, epoch_built));
 
@@ -894,8 +899,9 @@ pub(crate) fn write_persisted_fm_sparse_generation(
     })
 }
 
-/// Remove any leftover `_idx/gen-*.idx` files from a prior process crash on
-/// writable open (never touching the authoritative `_idx/global.idx`).
+/// Remove any leftover `_idx/gen-*.idx` or interrupted atomic-write
+/// `_idx/.gen-*.idx.tmp-*` files from a prior process crash on writable open
+/// (never touching the authoritative `_idx/global.idx`).
 pub(crate) fn sweep_stale_generation_files(
     idx_root: Option<&crate::durable_file::DurableRoot>,
     table_dir: &std::path::Path,
@@ -904,12 +910,17 @@ pub(crate) fn sweep_stale_generation_files(
     let Ok(entries) = std::fs::read_dir(&idx_dir) else {
         return;
     };
+    let tmp_prefix = format!(".{GEN_IDX_PREFIX}");
+    let tmp_marker = format!("{GEN_IDX_SUFFIX}.tmp-");
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name_str) = name.to_str() else {
             continue;
         };
-        if name_str.starts_with(GEN_IDX_PREFIX) && name_str.ends_with(GEN_IDX_SUFFIX) {
+        let is_gen_file =
+            name_str.starts_with(GEN_IDX_PREFIX) && name_str.ends_with(GEN_IDX_SUFFIX);
+        let is_gen_tmp = name_str.starts_with(&tmp_prefix) && name_str.contains(&tmp_marker);
+        if is_gen_file || is_gen_tmp {
             if let Some(root) = idx_root {
                 let _ = root.remove_file(name_str);
             } else {

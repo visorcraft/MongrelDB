@@ -1525,15 +1525,8 @@ impl DenseHnsw {
         }
         scored.retain(|&(_, n)| n != base);
         scored.sort_by(|(da, na), (db, nb)| da.total_cmp(db).then_with(|| na.cmp(nb)));
-        let mut write = 0usize;
-        for read in 0..scored.len() {
-            let cand = scored[read];
-            if !scored[..write].iter().any(|&(_, seen)| seen == cand.1) {
-                scored[write] = cand;
-                write += 1;
-            }
-        }
-        scored.truncate(write);
+        let mut seen_nodes = std::collections::HashSet::with_capacity(scored.len());
+        scored.retain(|&(_, n)| seen_nodes.insert(n));
 
         for &(dist_to_base, cand) in scored.iter() {
             checkpoint()?;
