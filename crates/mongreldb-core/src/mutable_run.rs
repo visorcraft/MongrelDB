@@ -394,6 +394,83 @@ pub struct MutableRunVisibleVersionCursor<'a> {
     pub(crate) peak_examined: usize,
 }
 
+impl<'a> MutableRunVisibleVersionCursor<'a> {
+    /// Advance to the next `RowId` having at least one visible version under
+    /// `self.snapshot`, checking cooperative cancellation via `control` every
+    /// 256 examined versions (and skipping invisible-only `RowId` groups
+    /// without truncating the stream).
+    pub(crate) fn next_controlled(
+        &mut self,
+        control: &crate::ExecutionControl,
+    ) -> crate::Result<Option<(RowId, Epoch, &'a Row)>> {
+        if let Some(current) = self.current.take() {
+            return Ok(Some(current));
+        }
+        control.checkpoint()?;
+        self.last_examined = 0;
+        let mut total_examined = 0usize;
+        loop {
+            let Some(PmaHead { rid, index, row }) = self.heap.pop() else {
+                self.peak_examined = self.peak_examined.max(self.last_examined);
+                return Ok(None);
+            };
+            self.last_examined += 1;
+            total_examined += 1;
+            if total_examined.is_multiple_of(256) {
+                control.checkpoint()?;
+            }
+            if let Some(((next_rid, _), next_row)) = self.sources[index].next() {
+                self.heap.push(PmaHead {
+                    rid: *next_rid,
+                    index,
+                    row: next_row,
+                });
+            }
+            let mut best = if self
+                .snapshot
+                .observes_row(row.committed_epoch, row.commit_ts)
+            {
+                Some(row)
+            } else {
+                None
+            };
+            while self.heap.peek().is_some_and(|h| h.rid == rid) {
+                let head = self.heap.pop().unwrap();
+                self.last_examined += 1;
+                total_examined += 1;
+                if total_examined.is_multiple_of(256) {
+                    control.checkpoint()?;
+                }
+                if let Some(((next_rid, _), next_row)) = self.sources[head.index].next() {
+                    self.heap.push(PmaHead {
+                        rid: *next_rid,
+                        index: head.index,
+                        row: next_row,
+                    });
+                }
+                if self
+                    .snapshot
+                    .observes_row(head.row.committed_epoch, head.row.commit_ts)
+                    && best.is_none_or(|current| {
+                        crate::epoch::version_supersedes(
+                            head.row.committed_epoch,
+                            head.row.commit_ts,
+                            current.committed_epoch,
+                            current.commit_ts,
+                        )
+                    })
+                {
+                    best = Some(head.row);
+                }
+            }
+            if let Some(row) = best {
+                self.peak_examined = self.peak_examined.max(self.last_examined);
+                return Ok(Some((row.row_id, row.committed_epoch, row)));
+            }
+        }
+    }
+}
+
 impl<'a> Iterator for MutableRunVisibleVersionCursor<'a> {
     type Item = (RowId, Epoch, &'a Row);
 
@@ -402,50 +479,54 @@ impl<'a> Iterator for MutableRunVisibleVersionCursor<'a> {
             return Some(current);
         }
         self.last_examined = 0;
-        let PmaHead { rid, index, row } = self.heap.pop()?;
-        self.last_examined += 1;
-        if let Some(((next_rid, _), next_row)) = self.sources[index].next() {
-            self.heap.push(PmaHead {
-                rid: *next_rid,
-                index,
-                row: next_row,
-            });
-        }
-        let mut best = if self
-            .snapshot
-            .observes_row(row.committed_epoch, row.commit_ts)
-        {
-            Some(row)
-        } else {
-            None
-        };
-        while self.heap.peek().is_some_and(|h| h.rid == rid) {
-            let head = self.heap.pop().unwrap();
+        loop {
+            let PmaHead { rid, index, row } = self.heap.pop()?;
             self.last_examined += 1;
-            if let Some(((next_rid, _), next_row)) = self.sources[head.index].next() {
+            if let Some(((next_rid, _), next_row)) = self.sources[index].next() {
                 self.heap.push(PmaHead {
                     rid: *next_rid,
-                    index: head.index,
+                    index,
                     row: next_row,
                 });
             }
-            if self
+            let mut best = if self
                 .snapshot
-                .observes_row(head.row.committed_epoch, head.row.commit_ts)
-                && best.is_none_or(|current| {
-                    crate::epoch::version_supersedes(
-                        head.row.committed_epoch,
-                        head.row.commit_ts,
-                        current.committed_epoch,
-                        current.commit_ts,
-                    )
-                })
+                .observes_row(row.committed_epoch, row.commit_ts)
             {
-                best = Some(head.row);
+                Some(row)
+            } else {
+                None
+            };
+            while self.heap.peek().is_some_and(|h| h.rid == rid) {
+                let head = self.heap.pop().unwrap();
+                self.last_examined += 1;
+                if let Some(((next_rid, _), next_row)) = self.sources[head.index].next() {
+                    self.heap.push(PmaHead {
+                        rid: *next_rid,
+                        index: head.index,
+                        row: next_row,
+                    });
+                }
+                if self
+                    .snapshot
+                    .observes_row(head.row.committed_epoch, head.row.commit_ts)
+                    && best.is_none_or(|current| {
+                        crate::epoch::version_supersedes(
+                            head.row.committed_epoch,
+                            head.row.commit_ts,
+                            current.committed_epoch,
+                            current.commit_ts,
+                        )
+                    })
+                {
+                    best = Some(head.row);
+                }
+            }
+            if let Some(row) = best {
+                self.peak_examined = self.peak_examined.max(self.last_examined);
+                return Some((row.row_id, row.committed_epoch, row));
             }
         }
-        self.peak_examined = self.peak_examined.max(self.last_examined);
-        best.map(|row| (row.row_id, row.committed_epoch, row))
     }
 }
 
@@ -700,5 +781,47 @@ mod tests {
             vec![(1, 1, 42, Some(hlc_from_raw(200)))],
             "HLC newer wins over epoch-newer when both stamped"
         );
+    }
+
+    #[test]
+    fn newest_visible_iter_skips_invisible_lower_row_ids_and_preserves_tombstones() {
+        let mut mr = MutableRun::new();
+        // RowId(1) and RowId(2) exist ONLY at epoch 10 (invisible to snapshot 5),
+        // ahead of visible live RowId(10) and visible tombstone RowId(12).
+        mr.insert_many(vec![
+            row(1, 10, 100),
+            row(2, 11, 200),
+            row(10, 3, 10),
+            tomb(12, 4),
+            row(15, 12, 150),
+            row(20, 5, 20),
+        ]);
+        let snap = Snapshot::at(Epoch(5));
+        let got: Vec<(u64, u64, bool)> = mr
+            .newest_visible_iter(&snap)
+            .map(|(rid, epoch, r)| (rid.0, epoch.0, r.deleted))
+            .collect();
+        assert_eq!(
+            got,
+            vec![(10, 3, false), (12, 4, true), (20, 5, false)],
+            "invisible lower RowIds must be skipped without truncating later visible rows/tombstones"
+        );
+
+        let control = crate::ExecutionControl::new(None);
+        let mut controlled = mr.newest_visible_iter(&snap);
+        let mut got_ctrl = Vec::new();
+        while let Some((rid, epoch, r)) = controlled.next_controlled(&control).unwrap() {
+            got_ctrl.push((rid.0, epoch.0, r.deleted));
+        }
+        assert_eq!(got_ctrl, got);
+
+        // Pre-cancelled ExecutionControl must fail immediately with Cancelled.
+        let cancelled = crate::ExecutionControl::new(None);
+        cancelled.cancel(crate::CancellationReason::ClientRequest);
+        let mut c_iter = mr.newest_visible_iter(&snap);
+        assert!(matches!(
+            c_iter.next_controlled(&cancelled),
+            Err(crate::MongrelError::Cancelled)
+        ));
     }
 }

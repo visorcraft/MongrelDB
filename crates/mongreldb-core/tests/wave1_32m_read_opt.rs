@@ -5339,4 +5339,527 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
             trace.underfill_reason
         );
     }
+
+    // Disjoint non-empty `hard_filter` (cat=1 -> RowIds 1..=10) and `allowed`
+    // (only RowId(11), which has cat=2) with cap=0 MUST report
+    // `eligible_candidates_exhausted`, NOT `candidate_cap`!
+    let disjoint_allowed: HashSet<RowId> = [RowId(11)].into_iter().collect();
+    for (label, snap) in [
+        ("disjoint_ordinary_filtered", cur_snap),
+        ("disjoint_historical_filtered", hist_snap),
+    ] {
+        let (hits, trace) = QueryTrace::capture(|| {
+            table
+                .search_at_with_allowed_and_context(
+                    &filtered_req,
+                    snap,
+                    Some(&disjoint_allowed),
+                    Some(&cap0),
+                )
+                .unwrap()
+        });
+        assert!(hits.is_empty(), "{label}");
+        assert_eq!(trace.candidate_cap, 0, "{label}");
+        assert!(
+            !trace.candidate_cap_hit,
+            "{label} disjoint filter must NOT report candidate_cap_hit"
+        );
+        assert!(
+            !trace.ann_candidate_cap_hit,
+            "{label} disjoint filter must NOT report ann_candidate_cap_hit"
+        );
+        assert_eq!(
+            trace.underfill_reason,
+            Some("eligible_candidates_exhausted"),
+            "{label} must report eligible_candidates_exhausted, got {:?}",
+            trace.underfill_reason
+        );
+    }
+
+    // Empty table (both non-clustered ordinary AND clustered `needs_visible`)
+    // with cap=0 MUST report `eligible_candidates_exhausted`, NOT `candidate_cap`!
+    for clustered in [false, true] {
+        let empty_dir = tempdir().unwrap();
+        let mut empty_tbl = Table::create(
+            empty_dir.path(),
+            dense_hybrid_schema(2, clustered, AnnQuantization::Dense, None),
+            1,
+        )
+        .unwrap();
+        let empty_snap = empty_tbl.snapshot();
+        let (hits, trace) = QueryTrace::capture(|| {
+            empty_tbl
+                .search_at_with_candidate_authorization_and_context(
+                    &unfiltered_req,
+                    empty_snap,
+                    None,
+                    Some(&cap0),
+                )
+                .unwrap()
+        });
+        assert!(hits.is_empty(), "clustered={clustered} empty table");
+        assert!(
+            !trace.candidate_cap_hit,
+            "clustered={clustered} empty table must NOT report candidate_cap_hit"
+        );
+        assert!(
+            !trace.ann_candidate_cap_hit,
+            "clustered={clustered} empty table must NOT report ann_candidate_cap_hit"
+        );
+        assert_eq!(
+            trace.underfill_reason,
+            Some("eligible_candidates_exhausted"),
+            "clustered={clustered} empty table must report eligible_candidates_exhausted, got {:?}",
+            trace.underfill_reason
+        );
+    }
+}
+
+/// Wave 1 v5 P0 regression (`MutableRunVisibleVersionCursor::next` missing loop):
+/// When `mutable_run` holds an invisible lower `RowId(1)` (newer than snapshot
+/// `S`) ahead of visible live `RowId(10)` and visible tombstone `RowId(12)`
+/// (suppressing run 1's live `RowId(12)`), unfiltered historical ANN streaming
+/// at `S` MUST NOT truncate at `RowId(1)`, MUST return `RowId(10)`, and MUST
+/// NOT resurrect deleted `RowId(12)`!
+#[test]
+fn mutable_run_invisible_lower_rowid_does_not_truncate_historical_ann_or_resurrect_tombstone() {
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.create_table(
+        "docs",
+        dense_hybrid_schema(2, false, AnnQuantization::Dense, None),
+    )
+    .unwrap();
+    let table_id = db.table("docs").unwrap().lock().table_id();
+    let make_row = |rid: u64, id: i64, emb: Vec<f32>| Row {
+        row_id: RowId(rid),
+        committed_epoch: Epoch(1),
+        columns: HashMap::from([
+            (1, Value::Int64(id)),
+            (2, Value::Int64(1)),
+            (3, Value::Null),
+            (4, Value::Embedding(emb)),
+            (5, Value::Null),
+            (6, Value::Bytes(b"mrun".to_vec())),
+            (7, Value::Bytes(b"u".to_vec())),
+        ]),
+        deleted: false,
+        commit_ts: None,
+    };
+
+    // 1. Seed RowId(10) and RowId(12) into a flushed `.sr` run 1.
+    let p1 = StagedTxnWrite::Put {
+        table_id,
+        rows: bincode::serialize(&vec![
+            make_row(10, 10, vec![0.0, 1.0]),
+            make_row(12, 12, vec![1.0, 0.0]),
+        ])
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+    db.apply_staged_txn_writes(
+        1,
+        &[p1],
+        mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 1_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        },
+    )
+    .unwrap();
+    db.checkpoint().unwrap();
+
+    // 2. Update RowId(10) to `[1.0, 0.0]` and delete RowId(12) at t=2, then
+    //    `flush()` (NOT force_flush!) so both land in `mutable_run` (not `.sr`).
+    let p2 = StagedTxnWrite::Put {
+        table_id,
+        rows: bincode::serialize(&vec![make_row(10, 10, vec![1.0, 0.0])]).unwrap(),
+    }
+    .encode()
+    .unwrap();
+    let d2 = StagedTxnWrite::Delete {
+        table_id,
+        row_ids: vec![12],
+    }
+    .encode()
+    .unwrap();
+    db.apply_staged_txn_writes(
+        2,
+        &[p2, d2],
+        mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 2_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        },
+    )
+    .unwrap();
+    db.table("docs").unwrap().lock().flush().unwrap();
+
+    // Pin historical snapshot S at t=2: RowId(10) live `[1,0]`, RowId(12) deleted!
+    let (snap_s, _guard_s) = db.snapshot();
+
+    // 3. Insert LOWER RowId(1) at t=3 (newer than S) and `flush()` into
+    //    `mutable_run` so `RowId(1)` sits at the head of `mutable_run` ahead of
+    //    visible `RowId(10)` and visible tombstone `RowId(12)`!
+    let p3 = StagedTxnWrite::Put {
+        table_id,
+        rows: bincode::serialize(&vec![make_row(1, 1, vec![1.0, 0.0])]).unwrap(),
+    }
+    .encode()
+    .unwrap();
+    db.apply_staged_txn_writes(
+        3,
+        &[p3],
+        mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 3_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        },
+    )
+    .unwrap();
+    db.table("docs").unwrap().lock().flush().unwrap();
+
+    // 4. Query unfiltered historical ANN at S: MUST return ONLY RowId(10)
+    //    (NOT dropped by RowId(1), NOT resurrecting deleted RowId(12), NOT
+    //    leaking future RowId(1))!
+    let req = SearchRequest {
+        must: Vec::new(),
+        retrievers: vec![NamedRetriever {
+            name: "ann".into(),
+            weight: 1.0,
+            retriever: Retriever::Ann {
+                column_id: 4,
+                query: vec![1.0, 0.0],
+                k: 5,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: None,
+        projection: Some(vec![1]),
+        limit: 5,
+    };
+    let hits = db
+        .table("docs")
+        .unwrap()
+        .lock()
+        .search_at(&req, snap_s, None)
+        .unwrap();
+    let hit_ids: Vec<i64> = hits
+        .iter()
+        .map(|h| match h.cells[0].1 {
+            Value::Int64(v) => v,
+            ref other => panic!("expected Int64 id, got {other:?}"),
+        })
+        .collect();
+    assert_eq!(
+        hit_ids,
+        vec![10],
+        "invisible lower RowId(1) in mutable_run must NOT truncate RowId(10) or resurrect deleted RowId(12)"
+    );
+}
+
+/// Wave 1 v5 P1 regression (durable manifest v5 `ann_semantic_identities`):
+/// Cold reopen with deleted `_idx/global.idx` MUST preserve the exact live
+/// `AnnIndex` semantic-identity binding across ALL 3 adversarial cases:
+/// (a) Update of original binding row (`RowId(10)` updated AFTER `RowId(1)` `id_stale`),
+/// (b) Same-stamp batch (`[RowId(10) id_v1, RowId(1) id_stale]` in one commit),
+/// (c) Deletion of sole binding row (`RowId(10)` deleted -> reopened index stays
+///     bound to `id_v1` and rejects later `id_stale` writes!).
+#[test]
+fn generated_embedding_durable_manifest_identity_survives_update_same_stamp_and_delete_cold_reopen()
+{
+    let id_v1 = EmbeddingProviderRef {
+        provider_id: "local-onnx".into(),
+        provider_version: "1.0".into(),
+        model_id: "bge-small".into(),
+        model_version: "v1".into(),
+        model_artifact_sha256: [0x11; 32],
+        tokenizer_sha256: [0x22; 32],
+        preprocessing_sha256: [0x33; 32],
+        dimension: 2,
+        normalization: EmbeddingNormalization::None,
+    };
+    let id_stale = EmbeddingProviderRef {
+        provider_version: "0-stale".into(),
+        model_artifact_sha256: [0x99; 32],
+        ..id_v1.clone()
+    };
+    let schema = || Schema {
+        schema_id: 63,
+        columns: vec![
+            ColumnDef {
+                id: 1,
+                name: "id".into(),
+                ty: TypeId::Int64,
+                flags: pk_flags(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 2,
+                name: "body".into(),
+                ty: TypeId::Bytes,
+                flags: ColumnFlags::empty(),
+                default_value: None,
+                embedding_source: None,
+            },
+            ColumnDef {
+                id: 3,
+                name: "emb".into(),
+                ty: TypeId::Embedding { dim: 2 },
+                flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                default_value: None,
+                embedding_source: Some(EmbeddingSource::GeneratedColumnSpec {
+                    spec: GeneratedEmbeddingSpec {
+                        provider_id: id_v1.provider_id.clone(),
+                        model_id: id_v1.model_id.clone(),
+                        model_version: id_v1.model_version.clone(),
+                        source_columns: vec![2],
+                        input_template: "{body}".into(),
+                        dimension: 2,
+                        normalization: EmbeddingNormalization::None,
+                        failure_policy: EmbeddingFailurePolicy::AbortWrite,
+                    },
+                }),
+            },
+        ],
+        indexes: vec![IndexDef {
+            name: "ann_emb".into(),
+            column_id: 3,
+            kind: IndexKind::Ann,
+            predicate: None,
+            options: IndexOptions {
+                ann: Some(AnnOptions {
+                    quantization: AnnQuantization::Dense,
+                    ..AnnOptions::default()
+                }),
+                ..IndexOptions::default()
+            },
+        }],
+        colocation: Vec::new(),
+        constraints: Default::default(),
+        clustered: false,
+    };
+    let gen_val = |vec2: Vec<f32>, identity: &EmbeddingProviderRef| {
+        Value::GeneratedEmbedding(Box::new(GeneratedEmbeddingValue {
+            vector: vec2,
+            metadata: GeneratedEmbeddingMetadata {
+                provider_id: identity.provider_id.clone(),
+                model_id: identity.model_id.clone(),
+                model_version: identity.model_version.clone(),
+                preprocessing_version: "v1".into(),
+                source_fingerprint: [0x55; 32],
+                status: EmbeddingGenerationStatus::Ready,
+                last_error_category: None,
+                attempt_count: 1,
+                semantic_identity: identity.clone(),
+                provider_registry_generation: 1,
+            },
+        }))
+    };
+    let make_row = |rid: u64, id: i64, emb: Value| Row {
+        row_id: RowId(rid),
+        committed_epoch: Epoch(1),
+        columns: HashMap::from([
+            (1, Value::Int64(id)),
+            (2, Value::Bytes(format!("doc_{id}").into_bytes())),
+            (3, emb),
+        ]),
+        deleted: false,
+        commit_ts: None,
+    };
+    let delete_global_idx = |root: &std::path::Path, table_id: u64| {
+        let p = root
+            .join("tables")
+            .join(table_id.to_string())
+            .join("_idx")
+            .join("global.idx");
+        assert!(p.exists(), "expected checkpoint at {}", p.display());
+        std::fs::remove_file(&p).unwrap();
+    };
+
+    // (a) Update of binding row after a mismatched row commits:
+    //     t=1: RowId(10) id_v1 (binds id_v1)
+    //     t=2: RowId(1) id_stale (rejected)
+    //     t=3: RowId(10) updated (still id_v1, now newer than RowId(1)!)
+    {
+        let dir = tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("gen_upd", schema()).unwrap();
+        let tid = db.table("gen_upd").unwrap().lock().table_id();
+        for (tag, ts_us, rows) in [
+            (
+                1u64,
+                1_000_000u64,
+                vec![make_row(10, 10, gen_val(vec![1.0, 0.0], &id_v1))],
+            ),
+            (
+                2,
+                2_000_000,
+                vec![make_row(1, 1, gen_val(vec![1.0, 0.0], &id_stale))],
+            ),
+            (
+                3,
+                3_000_000,
+                vec![make_row(10, 10, gen_val(vec![0.8, 0.6], &id_v1))],
+            ),
+        ] {
+            let p = StagedTxnWrite::Put {
+                table_id: tid,
+                rows: bincode::serialize(&rows).unwrap(),
+            }
+            .encode()
+            .unwrap();
+            db.apply_staged_txn_writes(
+                tag,
+                &[p],
+                mongreldb_types::hlc::HlcTimestamp {
+                    physical_micros: ts_us,
+                    logical: 0,
+                    node_tiebreaker: 1,
+                },
+            )
+            .unwrap();
+        }
+        db.checkpoint().unwrap();
+        drop(db);
+        delete_global_idx(dir.path(), tid);
+
+        let cold = Database::open(dir.path()).unwrap();
+        let tbl = cold.table("gen_upd").unwrap();
+        let guard = tbl.lock();
+        let ann = guard.ann_index(3).unwrap();
+        assert_eq!(ann.semantic_identity(), Some(&id_v1), "(a) update case");
+        assert!(ann.contains_row(RowId(10)), "(a) RowId(10) must be indexed");
+        assert!(
+            !ann.contains_row(RowId(1)),
+            "(a) mismatched RowId(1) must stay excluded"
+        );
+    }
+
+    // (b) Same-stamp batch `[RowId(10) id_v1, RowId(1) id_stale]` in ONE commit:
+    //     live WAL order binds `id_v1` (RowId(10) first); cold reopen without
+    //     checkpoint MUST NOT flip to `id_stale` by lower RowId(1)!
+    {
+        let dir = tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("gen_batch", schema()).unwrap();
+        let tid = db.table("gen_batch").unwrap().lock().table_id();
+        let p = StagedTxnWrite::Put {
+            table_id: tid,
+            rows: bincode::serialize(&vec![
+                make_row(10, 10, gen_val(vec![1.0, 0.0], &id_v1)),
+                make_row(1, 1, gen_val(vec![1.0, 0.0], &id_stale)),
+            ])
+            .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            1,
+            &[p],
+            mongreldb_types::hlc::HlcTimestamp {
+                physical_micros: 1_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        drop(db);
+        delete_global_idx(dir.path(), tid);
+
+        let cold = Database::open(dir.path()).unwrap();
+        let tbl = cold.table("gen_batch").unwrap();
+        let guard = tbl.lock();
+        let ann = guard.ann_index(3).unwrap();
+        assert_eq!(ann.semantic_identity(), Some(&id_v1), "(b) same-stamp case");
+        assert!(ann.contains_row(RowId(10)));
+        assert!(!ann.contains_row(RowId(1)));
+    }
+
+    // (c) Delete of sole binding row (`RowId(10)`): cold reopen without
+    //     checkpoint MUST remain bound to `id_v1` and reject a subsequent
+    //     `id_stale` write!
+    {
+        let dir = tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("gen_del", schema()).unwrap();
+        let tid = db.table("gen_del").unwrap().lock().table_id();
+        let p1 = StagedTxnWrite::Put {
+            table_id: tid,
+            rows: bincode::serialize(&vec![make_row(10, 10, gen_val(vec![1.0, 0.0], &id_v1))])
+                .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            1,
+            &[p1],
+            mongreldb_types::hlc::HlcTimestamp {
+                physical_micros: 1_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        let d2 = StagedTxnWrite::Delete {
+            table_id: tid,
+            row_ids: vec![10],
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            2,
+            &[d2],
+            mongreldb_types::hlc::HlcTimestamp {
+                physical_micros: 2_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+        drop(db);
+        delete_global_idx(dir.path(), tid);
+
+        let cold = Database::open(dir.path()).unwrap();
+        {
+            let tbl = cold.table("gen_del").unwrap();
+            let guard = tbl.lock();
+            let ann = guard.ann_index(3).unwrap();
+            assert_eq!(
+                ann.semantic_identity(),
+                Some(&id_v1),
+                "(c) delete of sole binding row must keep durable manifest binding id_v1"
+            );
+        }
+        // Now write a mismatched `id_stale` row after cold reopen — MUST be rejected!
+        let p3 = StagedTxnWrite::Put {
+            table_id: tid,
+            rows: bincode::serialize(&vec![make_row(1, 1, gen_val(vec![1.0, 0.0], &id_stale))])
+                .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        cold.apply_staged_txn_writes(
+            3,
+            &[p3],
+            mongreldb_types::hlc::HlcTimestamp {
+                physical_micros: 3_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        let tbl = cold.table("gen_del").unwrap();
+        let guard = tbl.lock();
+        let ann = guard.ann_index(3).unwrap();
+        assert_eq!(ann.semantic_identity(), Some(&id_v1));
+        assert!(
+            !ann.contains_row(RowId(1)),
+            "(c) post-reopen id_stale write must be rejected under durable id_v1 binding"
+        );
+    }
 }

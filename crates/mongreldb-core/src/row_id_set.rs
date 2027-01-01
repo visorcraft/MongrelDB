@@ -159,6 +159,46 @@ impl RowIdSet {
         }
     }
 
+    /// Short-circuiting, allocation-free non-empty intersection check against
+    /// `allowed`, respecting cooperative cancellation and work budgets.
+    pub(crate) fn any_in_with_context(
+        &self,
+        allowed: &std::collections::HashSet<crate::rowid::RowId>,
+        context: Option<&crate::query::AiExecutionContext>,
+    ) -> crate::Result<bool> {
+        let check_one = |i: usize, id: u64| -> crate::Result<bool> {
+            if i & 255 == 0 {
+                if let Some(ctx) = context {
+                    ctx.checkpoint()?;
+                }
+            }
+            if let Some(ctx) = context {
+                ctx.consume(1)?;
+            }
+            Ok(allowed.contains(&crate::rowid::RowId(id)))
+        };
+        match self {
+            Self::Empty => Ok(false),
+            Self::One(id) => check_one(0, *id),
+            Self::Roaring(bitmap) => {
+                for (i, id) in bitmap.iter().enumerate() {
+                    if check_one(i, id as u64)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Self::Sorted(row_ids) => {
+                for (i, &id) in row_ids.iter().enumerate() {
+                    if check_one(i, id)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+        }
+    }
+
     pub(crate) fn into_sorted_vec(self) -> Vec<u64> {
         match self {
             Self::Empty => Vec::new(),

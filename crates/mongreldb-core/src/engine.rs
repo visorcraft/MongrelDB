@@ -660,7 +660,9 @@ impl<'a> StreamingVisibleRowIds<'a> {
             runs.push((cursor, head));
         }
         let mut mutable_iter = table.mutable_run.newest_visible_iter(&snapshot);
-        let mutable_head = mutable_iter.next().map(|(_, _, row)| row);
+        let mutable_head = mutable_iter
+            .next_controlled(control)?
+            .map(|(_, _, row)| row);
         let mut memtable_iter = table.memtable.newest_visible_iter(&snapshot);
         let memtable_head = memtable_iter
             .next_controlled(control)?
@@ -724,7 +726,10 @@ impl<'a> StreamingVisibleRowIds<'a> {
             if let Some(r) = self.mutable_head {
                 if r.row_id == rid {
                     consider(&mut best, r.committed_epoch, r.commit_ts, r.deleted);
-                    self.mutable_head = self.mutable_iter.next().map(|(_, _, row)| row);
+                    self.mutable_head = self
+                        .mutable_iter
+                        .next_controlled(control)?
+                        .map(|(_, _, row)| row);
                 }
             }
             if let Some(r) = self.memtable_head.as_ref() {
@@ -1931,6 +1936,13 @@ pub struct Table {
     /// flush in that state must NOT checkpoint; reopen rebuilds complete indexes
     /// from the runs and resets this to true.
     indexes_complete: bool,
+    /// Durable per-column semantic-identity bindings for ANN indexes over
+    /// generated-embedding columns, persisted in `_mf` (manifest v5) so cold
+    /// reopens without `_idx/global.idx` and online `REPLACE INDEX` preserve
+    /// the exact live binding across updates, same-stamp batches, and deletes
+    /// of the original binding row.
+    ann_semantic_identities:
+        std::collections::BTreeMap<u16, crate::embedding::EmbeddingProviderRef>,
     /// True when a non-clustered table has observed a same-`RowId` overwrite
     /// (for example via replicated / staged transaction apply with a
     /// caller-supplied `RowId`). Disables borrowed `DenseHnsw` exact reranking
@@ -3794,16 +3806,18 @@ impl Table {
         let mut hot = HotIndex::new();
         let mut accepted = Vec::with_capacity(rows.len());
 
-        // P1-06: preserve an already-bound ANN semantic identity (or bind
-        // deterministically to the earliest committed eligible `Ready`
-        // generated embedding) so online CREATE/REPLACE INDEX never mixes
-        // incompatible providers or indexes Pending/Failed vectors.
+        // P1-06: preserve an already-bound ANN semantic identity (live index or
+        // durable manifest binding, falling back to earliest committed eligible
+        // `Ready` generated embedding only for pre-v5 tables without a binding)
+        // so online CREATE/REPLACE INDEX never mixes incompatible providers or
+        // indexes Pending/Failed vectors.
         if definition.kind == IndexKind::Ann {
             if let Some(index) = ann.get_mut(&definition.column_id) {
                 if let Some(existing_id) = self
                     .ann
                     .get(&definition.column_id)
                     .and_then(|existing| existing.semantic_identity())
+                    .or_else(|| self.ann_semantic_identities.get(&definition.column_id))
                 {
                     let _ = index.bind_or_check_semantic_identity(existing_id);
                 } else if let Some(earliest_id) = Self::earliest_ready_semantic_identity(
@@ -4180,6 +4194,7 @@ impl Table {
             global_idx_epoch: 0,
             checkpoint_format_needs_upgrade: false,
             indexes_complete: true,
+            ann_semantic_identities: std::collections::BTreeMap::new(),
             reused_nonclustered_row_ids: false,
             index_build_policy: IndexBuildPolicy::default(),
             pk_by_row_complete: false,
@@ -4555,6 +4570,7 @@ impl Table {
             global_idx_epoch: manifest.global_idx_epoch,
             checkpoint_format_needs_upgrade: false,
             indexes_complete: true,
+            ann_semantic_identities: manifest.ann_semantic_identities.clone(),
             reused_nonclustered_row_ids: false,
             index_build_policy: IndexBuildPolicy::default(),
             pk_by_row_complete: false,
@@ -4671,6 +4687,15 @@ impl Table {
                 }
                 for (cid, idx) in ann0 {
                     db.ann.entry(cid).or_insert(idx);
+                }
+                for (&cid, ann) in &mut db.ann {
+                    if let Some(id) = ann.semantic_identity() {
+                        db.ann_semantic_identities
+                            .entry(cid)
+                            .or_insert_with(|| id.clone());
+                    } else if let Some(id) = db.ann_semantic_identities.get(&cid) {
+                        let _ = ann.bind_or_check_semantic_identity(id);
+                    }
                 }
                 for (cid, idx) in fm0 {
                     db.fm.entry(cid).or_insert(idx);
@@ -5309,11 +5334,14 @@ impl Table {
             mut next_minhash,
             _empty_bm25,
         ) = empty_indexes(&self.schema);
-        for (cid, existing_ann) in &self.ann {
-            if let Some(identity) = existing_ann.semantic_identity() {
-                if let Some(fresh_ann) = next_ann.get_mut(cid) {
-                    let _ = fresh_ann.bind_or_check_semantic_identity(identity);
-                }
+        for (cid, fresh_ann) in &mut next_ann {
+            if let Some(identity) = self
+                .ann
+                .get(cid)
+                .and_then(|existing| existing.semantic_identity())
+                .or_else(|| self.ann_semantic_identities.get(cid))
+            {
+                let _ = fresh_ann.bind_or_check_semantic_identity(identity);
             }
         }
         // REM-001: rebuild the current-state index from a *globally merged*
@@ -5650,6 +5678,13 @@ impl Table {
         self.pk_by_row.clear();
         self.bitmap = next_bitmap;
         self.ann = next_ann;
+        for (&cid, ann) in &self.ann {
+            if let Some(id) = ann.semantic_identity() {
+                self.ann_semantic_identities
+                    .entry(cid)
+                    .or_insert_with(|| id.clone());
+            }
+        }
         self.fm = next_fm;
         self.sparse = next_sparse;
         self.minhash = next_minhash;
@@ -7657,6 +7692,7 @@ impl Table {
         let (bitmap, ann, fm, sparse, minhash, bm25) = empty_indexes(&self.schema);
         self.bitmap = bitmap;
         self.ann = ann;
+        self.ann_semantic_identities.clear();
         self.fm = fm;
         self.sparse = sparse;
         self.minhash = minhash;
@@ -10097,6 +10133,21 @@ impl Table {
             _ => 0,
         };
         m.ttl = self.ttl;
+        let mut ann_identities = self.ann_semantic_identities.clone();
+        for (&cid, ann) in &self.ann {
+            if let Some(id) = ann.semantic_identity() {
+                ann_identities.entry(cid).or_insert_with(|| id.clone());
+            }
+        }
+        let keep_ann: std::collections::HashSet<u16> = self
+            .schema
+            .indexes
+            .iter()
+            .filter(|idx| idx.kind == IndexKind::Ann)
+            .map(|idx| idx.column_id)
+            .collect();
+        ann_identities.retain(|cid, _| keep_ann.contains(cid));
+        m.ann_semantic_identities = ann_identities;
         let meta_dek = self.manifest_meta_dek();
         match self._root_guard.as_deref() {
             Some(root) => manifest::write_durable(root, &mut m, meta_dek.as_ref())?,
@@ -12507,16 +12558,47 @@ impl Table {
                     let cap_base = index.len();
                     let cap = ann_candidate_cap(cap_base, context);
                     crate::trace::QueryTrace::record(|trace| trace.candidate_cap = cap);
+                    if (*k).min(approx_bound) == 0 {
+                        break 'ann Vec::new();
+                    }
                     if cap == 0 {
-                        if *k > 0 && approx_bound > 0 && cap_base > 0 {
+                        // Compute exact non-emptiness of `hard_filter ∩ allowed`
+                        // before reporting `candidate_cap_hit`, so disjoint
+                        // filters report `eligible_candidates_exhausted` while
+                        // non-disjoint filters short-circuit on the first match.
+                        let has_overlap = match (hard_filter, allowed) {
+                            (Some(filter), Some(allowed)) => {
+                                let mut found = false;
+                                if allowed.len() <= filter.len() {
+                                    for (i, row_id) in allowed.iter().enumerate() {
+                                        if i & 255 == 0 {
+                                            if let Some(context) = context {
+                                                context.checkpoint()?;
+                                            }
+                                        }
+                                        if let Some(context) = context {
+                                            context.consume(1)?;
+                                        }
+                                        if filter.contains(row_id.0) {
+                                            found = true;
+                                            break;
+                                        }
+                                    }
+                                } else {
+                                    found = filter.any_in_with_context(allowed, context)?;
+                                }
+                                found
+                            }
+                            (Some(filter), None) => !filter.is_empty(),
+                            (None, Some(allowed)) => !allowed.is_empty(),
+                            (None, None) => false,
+                        };
+                        if has_overlap && cap_base > 0 {
                             crate::trace::QueryTrace::record(|trace| {
                                 trace.candidate_cap_hit = true;
                                 trace.ann_candidate_cap_hit = true;
                             });
                         }
-                        break 'ann Vec::new();
-                    }
-                    if (*k).min(approx_bound) == 0 {
                         break 'ann Vec::new();
                     }
                     if let Some(context) = context {
@@ -12558,7 +12640,15 @@ impl Table {
                         let cap = ann_candidate_cap(cap_base, context);
                         crate::trace::QueryTrace::record(|trace| trace.candidate_cap = cap);
                         if cap == 0 {
-                            if *k > 0 && cap_base > 0 {
+                            let has_storage_rows = self.run_refs.iter().any(|r| r.row_count > 0)
+                                || !self.memtable.is_empty()
+                                || !self.mutable_run.is_empty();
+                            let may_have_visible_rows = if is_historical {
+                                snapshot.epoch.0 > 0 && has_storage_rows
+                            } else {
+                                self.live_count > 0 || self.has_pending_mutations()
+                            };
+                            if *k > 0 && may_have_visible_rows {
                                 crate::trace::QueryTrace::record(|trace| {
                                     trace.candidate_cap_hit = true;
                                     trace.ann_candidate_cap_hit = true;
@@ -20197,6 +20287,9 @@ impl Table {
                 self.fm.insert(column_id, *index);
             }
             SecondaryIndexArtifact::Ann(column_id, index) => {
+                if let Some(id) = index.semantic_identity() {
+                    self.ann_semantic_identities.insert(column_id, id.clone());
+                }
                 self.ann.insert(column_id, *index);
             }
             SecondaryIndexArtifact::Sparse(column_id, index) => {
@@ -20284,6 +20377,8 @@ impl Table {
         self.bitmap
             .retain(|column_id, _| keep_bitmap.contains(column_id));
         self.ann.retain(|column_id, _| keep_ann.contains(column_id));
+        self.ann_semantic_identities
+            .retain(|column_id, _| keep_ann.contains(column_id));
         self.fm.retain(|column_id, _| keep_fm.contains(column_id));
         self.sparse
             .retain(|column_id, _| keep_sparse.contains(column_id));

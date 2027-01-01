@@ -17,15 +17,16 @@ use std::io::Read;
 use std::path::Path;
 
 pub const MANIFEST_MAGIC: [u8; 8] = *b"MONGRMFT";
-/// Bumped to 4 when the per-table TTL policy was added. NOTE: the
-/// manifest is serialized with `bincode`, which is positional and not self-
-/// describing, so `#[serde(default)]` on new fields does NOT give cross-version
-/// read compatibility — a manifest written by an older binary cannot be decoded
+/// Bumped to 5 when durable per-column ANN generated-embedding semantic
+/// identity bindings were added. NOTE: the manifest is serialized with
+/// `bincode`, which is positional and not self-describing, so
+/// `#[serde(default)]` on new fields does NOT give cross-version read
+/// compatibility — a manifest written by an older binary cannot be decoded
 /// by a newer one (and vice-versa). The project carries no on-disk
 /// compatibility guarantee pre-1.0; instead, [`read`] peeks `format_version`
 /// and deserializes the matching legacy shape so existing database directories
 /// still open.
-pub const MANIFEST_VERSION: u16 = 4;
+pub const MANIFEST_VERSION: u16 = 5;
 pub const MANIFEST_FILENAME: &str = "_mf";
 /// 32-byte meta DEK length (matches [`crate::encryption::DEK_LEN`]).
 pub const META_DEK_LEN: usize = DEK_LEN;
@@ -96,6 +97,33 @@ pub struct Manifest {
     /// Optional timestamp-column retention policy. See [`TtlPolicy`].
     #[serde(default)]
     pub ttl: Option<TtlPolicy>,
+    /// Durable per-column semantic-identity bindings for ANN indexes over
+    /// generated-embedding columns so cold reopens without `_idx/global.idx`
+    /// and online `REPLACE INDEX` preserve the exact live binding across
+    /// updates, same-stamp batches, and deletes of the original binding row.
+    #[serde(default)]
+    pub ann_semantic_identities:
+        std::collections::BTreeMap<u16, crate::embedding::EmbeddingProviderRef>,
+    pub checksum: [u8; 32],
+}
+
+/// The on-disk manifest shape written by mongreldb `MANIFEST_VERSION == 4`
+/// (before durable `ann_semantic_identities` storage was added).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyManifestV4 {
+    pub magic: [u8; 8],
+    pub format_version: u16,
+    pub table_id: u64,
+    pub current_epoch: u64,
+    pub next_row_id: u64,
+    pub schema_id: u64,
+    pub runs: Vec<RunRef>,
+    pub global_idx_epoch: u64,
+    pub live_count: u64,
+    pub flushed_epoch: u64,
+    pub retiring: Vec<RetiredRun>,
+    pub auto_inc_next: i64,
+    pub ttl: Option<TtlPolicy>,
     pub checksum: [u8; 32],
 }
 
@@ -153,6 +181,7 @@ impl Manifest {
             retiring: Vec::new(),
             auto_inc_next: 0,
             ttl: None,
+            ann_semantic_identities: std::collections::BTreeMap::new(),
             checksum: [0u8; 32],
         }
     }
@@ -175,6 +204,7 @@ impl Manifest {
             retiring: legacy.retiring,
             auto_inc_next: 0,
             ttl: None,
+            ann_semantic_identities: std::collections::BTreeMap::new(),
             checksum: legacy.checksum,
         }
     }
@@ -194,6 +224,27 @@ impl Manifest {
             retiring: legacy.retiring,
             auto_inc_next: legacy.auto_inc_next,
             ttl: None,
+            ann_semantic_identities: std::collections::BTreeMap::new(),
+            checksum: legacy.checksum,
+        }
+    }
+
+    pub fn from_legacy_v4(legacy: LegacyManifestV4) -> Self {
+        Manifest {
+            magic: legacy.magic,
+            format_version: MANIFEST_VERSION,
+            table_id: legacy.table_id,
+            current_epoch: legacy.current_epoch,
+            next_row_id: legacy.next_row_id,
+            schema_id: legacy.schema_id,
+            runs: legacy.runs,
+            global_idx_epoch: legacy.global_idx_epoch,
+            live_count: legacy.live_count,
+            flushed_epoch: legacy.flushed_epoch,
+            retiring: legacy.retiring,
+            auto_inc_next: legacy.auto_inc_next,
+            ttl: legacy.ttl,
+            ann_semantic_identities: std::collections::BTreeMap::new(),
             checksum: legacy.checksum,
         }
     }
@@ -331,6 +382,10 @@ fn read_file(file: fs::File, meta_dek: Option<&[u8; META_DEK_LEN]>) -> Result<Ma
             let legacy: LegacyManifestV3 = bincode::deserialize(&plaintext)?;
             Manifest::from_legacy_v3(legacy)
         }
+        4 => {
+            let legacy: LegacyManifestV4 = bincode::deserialize(&plaintext)?;
+            Manifest::from_legacy_v4(legacy)
+        }
         MANIFEST_VERSION => bincode::deserialize::<Manifest>(&plaintext)?,
         version => {
             return Err(MongrelError::InvalidArgument(format!(
@@ -372,6 +427,20 @@ mod tests {
             column_id: 3,
             duration_nanos: 60_000_000_000,
         });
+        m.ann_semantic_identities.insert(
+            4,
+            crate::embedding::EmbeddingProviderRef {
+                provider_id: "local-onnx".into(),
+                provider_version: "1.0".into(),
+                model_id: "bge-small".into(),
+                model_version: "v1".into(),
+                model_artifact_sha256: [0x11; 32],
+                tokenizer_sha256: [0x22; 32],
+                preprocessing_sha256: [0x33; 32],
+                dimension: 384,
+                normalization: crate::embedding::EmbeddingNormalization::None,
+            },
+        );
         m.runs.push(RunRef {
             run_id: 0xDEAD,
             level: 0,
@@ -387,6 +456,7 @@ mod tests {
         assert_eq!(read_back.flushed_epoch, 7);
         assert_eq!(read_back.auto_inc_next, 42);
         assert_eq!(read_back.ttl, m.ttl);
+        assert_eq!(read_back.ann_semantic_identities, m.ann_semantic_identities);
         assert_eq!(read_back.format_version, MANIFEST_VERSION);
         assert_eq!(read_back.runs.len(), 1);
         assert_eq!(read_back.runs[0].run_id, 0xDEAD);
@@ -454,6 +524,45 @@ mod tests {
         assert_eq!(m.format_version, MANIFEST_VERSION);
         assert_eq!(m.auto_inc_next, 99);
         assert_eq!(m.ttl, None);
+        assert!(m.ann_semantic_identities.is_empty());
+    }
+
+    #[test]
+    fn reads_legacy_v4_manifest_migrating_ann_semantic_identities() {
+        let dir = tempdir().unwrap();
+        let ttl = Some(TtlPolicy {
+            column_id: 4,
+            duration_nanos: 120_000_000_000,
+        });
+        let mut legacy = LegacyManifestV4 {
+            magic: MANIFEST_MAGIC,
+            format_version: 4,
+            table_id: 9,
+            current_epoch: 6,
+            next_row_id: 25,
+            schema_id: 3,
+            runs: Vec::new(),
+            global_idx_epoch: 2,
+            live_count: 11,
+            flushed_epoch: 5,
+            retiring: Vec::new(),
+            auto_inc_next: 101,
+            ttl,
+            checksum: [0u8; 32],
+        };
+        let bytes = bincode::serialize(&legacy).unwrap();
+        legacy.checksum = Sha256::digest(&bytes).into();
+        fs::write(
+            dir.path().join(MANIFEST_FILENAME),
+            bincode::serialize(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let m = read(dir.path(), None).unwrap();
+        assert_eq!(m.format_version, MANIFEST_VERSION);
+        assert_eq!(m.auto_inc_next, 101);
+        assert_eq!(m.ttl, ttl);
+        assert!(m.ann_semantic_identities.is_empty());
     }
 
     #[test]
