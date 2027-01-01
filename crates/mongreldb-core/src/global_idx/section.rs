@@ -18,7 +18,14 @@ pub const V8_FLAG_BITMAP_CURRENT_ONLY: u16 = 1 << 1;
 /// Set on checkpoints written by engines that persist BM25 sections (`K_BM25`)
 /// so clean reopens can skip `rebuild_bm25` completely.
 pub const V8_FLAG_HAS_BM25: u16 = 1 << 2;
-pub const V8_KNOWN_FLAGS: u16 = V8_FLAG_ENCRYPTED | V8_FLAG_BITMAP_CURRENT_ONLY | V8_FLAG_HAS_BM25;
+/// Set on checkpoints written by engines that prove non-clustered secondary
+/// indexes hold no stale postings from reused `RowId`s (either never reused or
+/// cleanly rebuilt before checkpointing).
+pub const V8_FLAG_CLEAN_SECONDARY_INDEXES: u16 = 1 << 3;
+pub const V8_KNOWN_FLAGS: u16 = V8_FLAG_ENCRYPTED
+    | V8_FLAG_BITMAP_CURRENT_ONLY
+    | V8_FLAG_HAS_BM25
+    | V8_FLAG_CLEAN_SECONDARY_INDEXES;
 
 pub const CODEC_RAW: u8 = 0;
 pub const CODEC_ZSTD: u8 = 1;

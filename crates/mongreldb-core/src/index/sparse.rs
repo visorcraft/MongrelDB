@@ -494,11 +494,17 @@ const DELTA_TIER_MERGE_RATIO: usize = 2;
 /// Minimum owned deltas before foreground consolidation runs when persisted
 /// layers are present.
 const MIN_OWNED_DELTAS_WITH_PERSISTED: usize = 4;
-/// Hard safety bound on owned delta layers so query fan-out stays `O(1)`.
-const MAX_OWNED_DELTAS_HARD_CAP: usize = crate::MAX_READ_GENERATION_LAYERS * 2;
 /// Approximate bytes per `(RowId, f32)` posting entry.
 const SPARSE_POSTING_APPROX_BYTES: usize = std::mem::size_of::<(RowId, f32)>();
 
+/// Select a contiguous `[start, end)` range inside the owned-delta slice
+/// (`sizes = frozen[delta_start..]`) to merge in the foreground, or `None` if
+/// no bounded merge is eligible.
+///
+/// Foreground `seal()` NEVER merges beyond `MAX_FOREGROUND_DELTA_MERGE_BYTES`:
+/// small deltas geometrically tier in `O(N log N)` cumulative copies, while
+/// oversized (`> 1 MiB`) deltas remain independent immutable `Arc`-shared
+/// layers until off-hot-path consolidation (checkpoint / background compaction).
 fn select_owned_delta_merge_range(sizes: &[usize], delta_start: usize) -> Option<(usize, usize)> {
     let owned_count = sizes.len();
     let owned_budget = crate::MAX_READ_GENERATION_LAYERS
@@ -510,36 +516,22 @@ fn select_owned_delta_merge_range(sizes: &[usize], delta_start: usize) -> Option
     let end = owned_count;
     let mut start = end - 1;
     let mut suffix_bytes = sizes[start];
-    if suffix_bytes <= MAX_FOREGROUND_DELTA_MERGE_BYTES {
-        while start > 0 {
-            let prev = sizes[start - 1];
-            let next_total = suffix_bytes.saturating_add(prev);
-            if next_total > MAX_FOREGROUND_DELTA_MERGE_BYTES {
-                break;
-            }
-            if prev > suffix_bytes.max(1).saturating_mul(DELTA_TIER_MERGE_RATIO) {
-                break;
-            }
-            start -= 1;
-            suffix_bytes = next_total;
-        }
-    }
-    if end - start >= 2 {
-        return Some((start, end));
-    }
-    if owned_count <= MAX_OWNED_DELTAS_HARD_CAP {
+    if suffix_bytes > MAX_FOREGROUND_DELTA_MERGE_BYTES {
         return None;
     }
-    let mut best_idx = 0usize;
-    let mut best_bytes = usize::MAX;
-    for i in 0..(owned_count - 1) {
-        let pair_bytes = sizes[i].saturating_add(sizes[i + 1]);
-        if pair_bytes < best_bytes {
-            best_bytes = pair_bytes;
-            best_idx = i;
+    while start > 0 {
+        let prev = sizes[start - 1];
+        let next_total = suffix_bytes.saturating_add(prev);
+        if next_total > MAX_FOREGROUND_DELTA_MERGE_BYTES {
+            break;
         }
+        if prev > suffix_bytes.max(1).saturating_mul(DELTA_TIER_MERGE_RATIO) {
+            break;
+        }
+        start -= 1;
+        suffix_bytes = next_total;
     }
-    Some((best_idx, best_idx + 2))
+    (end - start >= 2).then_some((start, end))
 }
 
 #[derive(Clone)]
@@ -1621,8 +1613,8 @@ mod tests {
                 "delta-only consolidation must perform zero persisted sparse block reads (iter {i})"
             );
             assert!(
-                persisted_sp.frozen_layer_count() <= 1 + MAX_OWNED_DELTAS_HARD_CAP,
-                "frozen sparse layer count must stay bounded (iter {i})"
+                persisted_sp.frozen_layer_count() <= 1 + 2 * crate::MAX_READ_GENERATION_LAYERS,
+                "frozen sparse layer count must stay bounded during tiny-delta seals (iter {i})"
             );
         }
         // P1-03: 1,000 tiny seals (2 postings each = 2,000 total) must stay
@@ -1685,5 +1677,58 @@ mod tests {
         );
         let hit = sp.try_search(&[(9039, 1.0)], 1).unwrap();
         assert_eq!(hit, vec![(RowId(500_039), 2.0)]);
+    }
+
+    #[test]
+    fn sparse_sustained_oversized_deltas_never_exceed_foreground_byte_bound() {
+        // Pure selector simulation: 1,000 sustained 2 MiB deltas produce zero
+        // foreground merges (no quadratic O(N^2) forced pair merging).
+        let mut sizes = Vec::new();
+        let mut total_copied_bytes = 0usize;
+        for _ in 0..1_000 {
+            sizes.push(2 * 1024 * 1024);
+            if let Some((start, end)) = select_owned_delta_merge_range(&sizes, 0) {
+                let merged: usize = sizes[start..end].iter().sum();
+                total_copied_bytes += merged;
+                sizes.splice(start..end, std::iter::once(merged));
+            }
+        }
+        assert_eq!(
+            total_copied_bytes, 0,
+            "sustained >1 MiB sparse deltas must never trigger unbounded foreground copies"
+        );
+        assert_eq!(sizes.len(), 1_000);
+
+        // Live SparseIndex check: 20 sustained >1 MiB seals copy ZERO postings
+        // in foreground `seal()` while keeping every layer searchable.
+        let mut sp = SparseIndex::new();
+        let postings_per_seal =
+            (MAX_FOREGROUND_DELTA_MERGE_BYTES / SPARSE_POSTING_APPROX_BYTES) + 1024;
+        for seal_idx in 0..20u64 {
+            let unique_tok = 50_000 + seal_idx as u32;
+            sp.insert(&[(unique_tok, 3.0)], RowId(seal_idx * 200_000 + 1));
+            for i in 1..postings_per_seal as u64 {
+                sp.insert(
+                    &[(1 + (i % 64) as u32, 0.25)],
+                    RowId(seal_idx * 200_000 + 1 + i),
+                );
+            }
+            sp.seal();
+        }
+        assert_eq!(
+            sp.max_single_foreground_merge_bytes(),
+            0,
+            "oversized sparse deltas must not be foreground-merged"
+        );
+        assert_eq!(sp.foreground_delta_postings_copied(), 0);
+        assert_eq!(sp.frozen_layer_count(), 20);
+        assert_eq!(
+            sp.try_search(&[(50_000, 1.0)], 1).unwrap(),
+            vec![(RowId(1), 3.0)]
+        );
+        assert_eq!(
+            sp.try_search(&[(50_019, 1.0)], 1).unwrap(),
+            vec![(RowId(19 * 200_000 + 1), 3.0)]
+        );
     }
 }

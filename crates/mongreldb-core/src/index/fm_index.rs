@@ -936,13 +936,18 @@ const DELTA_TIER_MERGE_RATIO: usize = 2;
 /// Minimum owned deltas before foreground consolidation runs when persisted
 /// base segments already fill `MAX_READ_GENERATION_LAYERS`.
 const MIN_OWNED_DELTAS_WITH_PERSISTED: usize = 4;
-/// Hard safety bound on owned delta layers so read fan-out stays `O(1)` even
-/// when individual deltas exceed `MAX_FOREGROUND_DELTA_MERGE_BYTES`.
-const MAX_OWNED_DELTAS_HARD_CAP: usize = crate::MAX_READ_GENERATION_LAYERS * 2;
+/// Strict upper bound on combined FM segment text length matching
+/// `sais_bytes`'s `n < u32::MAX as usize` invariant.
+const FM_MAX_COMBINED_TEXT_LEN: usize = (u32::MAX as usize) - 1;
 
 /// Select a contiguous `[start, end)` range inside the owned-delta slice
 /// (`sizes = frozen[delta_start..]`) to merge in the foreground, or `None` if
-/// no merge is needed.
+/// no bounded merge is eligible.
+///
+/// Foreground `seal()` NEVER merges beyond `MAX_FOREGROUND_DELTA_MERGE_BYTES`:
+/// small deltas geometrically tier in `O(N log N)` cumulative copies, while
+/// oversized (`> 1 MiB`) deltas remain independent immutable `Arc`-shared
+/// layers until off-hot-path consolidation (checkpoint / background compaction).
 fn select_owned_delta_merge_range(sizes: &[usize], delta_start: usize) -> Option<(usize, usize)> {
     let owned_count = sizes.len();
     let owned_budget = crate::MAX_READ_GENERATION_LAYERS
@@ -954,52 +959,81 @@ fn select_owned_delta_merge_range(sizes: &[usize], delta_start: usize) -> Option
     let end = owned_count;
     let mut start = end - 1;
     let mut suffix_bytes = sizes[start];
-    if suffix_bytes <= MAX_FOREGROUND_DELTA_MERGE_BYTES {
-        while start > 0 {
-            let prev = sizes[start - 1];
-            let next_total = suffix_bytes.saturating_add(prev);
-            if next_total > MAX_FOREGROUND_DELTA_MERGE_BYTES {
-                break;
-            }
-            if prev > suffix_bytes.max(1).saturating_mul(DELTA_TIER_MERGE_RATIO) {
-                break;
-            }
-            start -= 1;
-            suffix_bytes = next_total;
-        }
-    }
-    if end - start >= 2 {
-        return Some((start, end));
-    }
-    if owned_count <= MAX_OWNED_DELTAS_HARD_CAP {
+    if suffix_bytes > MAX_FOREGROUND_DELTA_MERGE_BYTES {
         return None;
     }
-    let mut best_idx = 0usize;
-    let mut best_bytes = usize::MAX;
-    for i in 0..(owned_count - 1) {
-        let pair_bytes = sizes[i].saturating_add(sizes[i + 1]);
-        if pair_bytes < best_bytes {
-            best_bytes = pair_bytes;
-            best_idx = i;
+    while start > 0 {
+        let prev = sizes[start - 1];
+        let next_total = suffix_bytes.saturating_add(prev);
+        if next_total > MAX_FOREGROUND_DELTA_MERGE_BYTES {
+            break;
+        }
+        if prev > suffix_bytes.max(1).saturating_mul(DELTA_TIER_MERGE_RATIO) {
+            break;
+        }
+        start -= 1;
+        suffix_bytes = next_total;
+    }
+    (end - start >= 2).then_some((start, end))
+}
+
+/// Checked aggregate text length guard enforcing `sais_bytes`'s strict
+/// `n < u32::MAX` invariant from document lengths without requiring allocation.
+fn checked_fm_combined_text_len_for_doc_lens(
+    doc_lens: impl IntoIterator<Item = usize>,
+) -> crate::Result<usize> {
+    let mut total: usize = 1; // terminator byte
+    for doc_len in doc_lens {
+        let doc_bytes = doc_len.checked_add(1).ok_or_else(|| {
+            crate::MongrelError::Full("FM segment combined text length exceeds u32::MAX - 1".into())
+        })?;
+        total = total.checked_add(doc_bytes).ok_or_else(|| {
+            crate::MongrelError::Full("FM segment combined text length exceeds u32::MAX - 1".into())
+        })?;
+        if total > FM_MAX_COMBINED_TEXT_LEN {
+            return Err(crate::MongrelError::Full(
+                "FM segment combined text length exceeds u32::MAX - 1".into(),
+            ));
         }
     }
-    Some((best_idx, best_idx + 2))
+    Ok(total)
 }
 
 /// Checked aggregate text length guard before constructing a combined
-/// `FmSegment`, preventing `sais_bytes` from exceeding `u32` offsets.
+/// `FmSegment`, preventing `sais_bytes` from reaching `u32::MAX`.
 fn checked_fm_combined_text_len(docs: &[(Vec<u8>, RowId)]) -> crate::Result<usize> {
+    checked_fm_combined_text_len_for_doc_lens(docs.iter().map(|(text, _)| text.len()))
+}
+
+/// Pre-decode aggregate text-byte estimator for a persisted FM segment.
+///
+/// - For `Built` segments, `meta.n` is `1 + sum(doc.len() + 1)`, so `n - 1` is exact.
+/// - For `DocsOnly` segments, bincode serializes `DocsOnly { docs: Vec<(Vec<u8>, RowId)> }`
+///   as `4 (variant) + 8 (vec len) + sum(8 + doc.len() + 8)`, so
+///   `decoded_length - (12 + 15 * doc_count) == sum(doc.len() + 1)`.
+fn persisted_segment_estimated_text_bytes(meta: &FmSegmentMeta, decoded_length: u64) -> usize {
+    if meta.is_built {
+        meta.n.saturating_sub(1) as usize
+    } else {
+        let overhead = 12u64.saturating_add(15u64.saturating_mul(meta.doc_count));
+        decoded_length.saturating_sub(overhead).max(meta.doc_count) as usize
+    }
+}
+
+/// Checked aggregate text length guard over pre-computed segment byte
+/// contributions (`sum(doc.len() + 1)` per segment), rejecting `>= u32::MAX`
+/// before decoding persisted payloads.
+fn checked_fm_estimated_segments_len(
+    segment_text_bytes: impl IntoIterator<Item = usize>,
+) -> crate::Result<usize> {
     let mut total: usize = 1; // terminator byte
-    for (text, _) in docs {
-        let doc_bytes = text.len().checked_add(1).ok_or_else(|| {
-            crate::MongrelError::Full("FM segment combined text length exceeds u32::MAX".into())
+    for seg_bytes in segment_text_bytes {
+        total = total.checked_add(seg_bytes).ok_or_else(|| {
+            crate::MongrelError::Full("FM segment combined text length exceeds u32::MAX - 1".into())
         })?;
-        total = total.checked_add(doc_bytes).ok_or_else(|| {
-            crate::MongrelError::Full("FM segment combined text length exceeds u32::MAX".into())
-        })?;
-        if total > u32::MAX as usize {
+        if total > FM_MAX_COMBINED_TEXT_LEN {
             return Err(crate::MongrelError::Full(
-                "FM segment combined text length exceeds u32::MAX".into(),
+                "FM segment combined text length exceeds u32::MAX - 1".into(),
             ));
         }
     }
@@ -1028,11 +1062,7 @@ impl FrozenFmSegment {
         match self {
             Self::Owned(seg) => seg.approx_text_bytes(),
             Self::Persisted(p) => {
-                if p.meta.is_built {
-                    p.meta.n.saturating_sub(1) as usize
-                } else {
-                    p.section_desc.decoded_length as usize
-                }
+                persisted_segment_estimated_text_bytes(&p.meta, p.section_desc.decoded_length)
             }
         }
     }
@@ -1618,60 +1648,46 @@ impl FmIndex {
         }
 
         // Persisted base already occupies MAX_READ_GENERATION_LAYERS and extra
-        // deltas exist: pre-check combined byte size before decoding persisted
-        // bases (without warming `loaded`), then emit one consolidated segment
-        // so the checkpoint stays loadable.
-        let mut estimated_total: usize = 1;
-        for layer in self.frozen.iter() {
-            if let FrozenFmSegment::Persisted(p) = layer {
-                if p.meta.is_built {
-                    estimated_total = estimated_total
-                        .checked_add(p.meta.n.saturating_sub(1) as usize)
-                        .ok_or_else(|| {
-                            crate::MongrelError::Full(
-                                "FM segment combined text length exceeds u32::MAX".into(),
-                            )
-                        })?;
-                }
-            } else {
-                estimated_total = estimated_total
-                    .checked_add(layer.approx_text_bytes())
-                    .ok_or_else(|| {
-                        crate::MongrelError::Full(
-                            "FM segment combined text length exceeds u32::MAX".into(),
-                        )
-                    })?;
-            }
-            if estimated_total > u32::MAX as usize {
-                return Err(crate::MongrelError::Full(
-                    "FM segment combined text length exceeds u32::MAX".into(),
-                ));
-            }
-        }
-        estimated_total = estimated_total
-            .checked_add(self.active.approx_text_bytes())
-            .ok_or_else(|| {
-                crate::MongrelError::Full("FM segment combined text length exceeds u32::MAX".into())
-            })?;
-        if estimated_total > u32::MAX as usize {
-            return Err(crate::MongrelError::Full(
-                "FM segment combined text length exceeds u32::MAX".into(),
-            ));
-        }
+        // deltas exist: pre-check combined byte size (including `DocsOnly`
+        // persisted segments!) before decoding any persisted payload (without
+        // warming `loaded`), then emit one consolidated segment so the
+        // checkpoint stays loadable.
+        checked_fm_estimated_segments_len(
+            self.frozen
+                .iter()
+                .map(FrozenFmSegment::approx_text_bytes)
+                .chain(std::iter::once(self.active.approx_text_bytes())),
+        )?;
         let mut all_docs = Vec::new();
+        let mut running_total: usize = 1;
         for layer in self.frozen.iter() {
-            match layer {
-                FrozenFmSegment::Persisted(p) => {
-                    all_docs.extend(p.decode_segment()?.docs());
-                }
-                FrozenFmSegment::Owned(seg) => {
-                    all_docs.extend(seg.docs());
+            let layer_docs = match layer {
+                FrozenFmSegment::Persisted(p) => p.decode_segment()?.docs(),
+                FrozenFmSegment::Owned(seg) => seg.docs(),
+            };
+            for (text, _) in &layer_docs {
+                let doc_bytes = text.len().checked_add(1).ok_or_else(|| {
+                    crate::MongrelError::Full(
+                        "FM segment combined text length exceeds u32::MAX - 1".into(),
+                    )
+                })?;
+                running_total = running_total.checked_add(doc_bytes).ok_or_else(|| {
+                    crate::MongrelError::Full(
+                        "FM segment combined text length exceeds u32::MAX - 1".into(),
+                    )
+                })?;
+                if running_total > FM_MAX_COMBINED_TEXT_LEN {
+                    return Err(crate::MongrelError::Full(
+                        "FM segment combined text length exceeds u32::MAX - 1".into(),
+                    ));
                 }
             }
+            all_docs.extend(layer_docs);
         }
         if self.active.doc_count() > 0 {
             all_docs.extend(self.active.docs());
         }
+        crate::catalog::inject_hook("fm.checkpoint_collapse.after_decode")?;
         let mut segments = Vec::new();
         if !all_docs.is_empty() {
             checked_fm_combined_text_len(&all_docs)?;
@@ -1811,7 +1827,7 @@ impl FmIndex {
             let Some(next) = combined_bytes.checked_add(seg.approx_text_bytes()) else {
                 return;
             };
-            if next > u32::MAX as usize {
+            if next > FM_MAX_COMBINED_TEXT_LEN {
                 return;
             }
             combined_bytes = next;
@@ -1847,8 +1863,8 @@ impl FmIndex {
         self.frozen.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn persisted_layer_count(&self) -> usize {
+    #[doc(hidden)]
+    pub fn persisted_layer_count(&self) -> usize {
         self.frozen.iter().filter(|s| s.is_persisted()).count()
     }
 
@@ -2493,8 +2509,8 @@ mod tests {
                 "sealing/consolidating deltas must never decode persisted FM bases (iter {i})"
             );
             assert!(
-                persisted_fm.frozen_layer_count() <= 3 + MAX_OWNED_DELTAS_HARD_CAP,
-                "layer count must stay bounded (iter {i})"
+                persisted_fm.frozen_layer_count() <= 3 + 2 * crate::MAX_READ_GENERATION_LAYERS,
+                "layer count must stay bounded during tiny-delta seals (iter {i})"
             );
         }
         // Sub-quadratic O(N log N) copy bound across 1,000 tiny seals and
@@ -2655,7 +2671,7 @@ mod tests {
             assert_eq!(persisted_fm.persisted_init_invocations(), 0);
             assert!(
                 persisted_fm.frozen_layer_count()
-                    <= crate::MAX_READ_GENERATION_LAYERS + MAX_OWNED_DELTAS_HARD_CAP
+                    <= crate::MAX_READ_GENERATION_LAYERS + 2 * crate::MAX_READ_GENERATION_LAYERS
             );
         }
         // P1-03 regression: 200 tiny seals on top of 8 persisted FM bases must
@@ -2711,19 +2727,100 @@ mod tests {
     }
 
     #[test]
-    fn checked_fm_combined_text_len_rejects_u32_overflow() {
-        let err =
-            checked_fm_combined_text_len(&[(vec![b'x'; 10], RowId(1)), (vec![b'y'; 20], RowId(2))]);
-        assert_eq!(err.unwrap(), 1 + 11 + 21);
-
-        // Verify select_owned_delta_merge_range hard-cap fallback picks the
-        // smallest adjacent pair when all layers exceed the 1 MiB foreground cap.
-        let mut huge_layers = vec![2 * 1024 * 1024; MAX_OWNED_DELTAS_HARD_CAP + 1];
-        huge_layers[5] = 1_100_000;
-        huge_layers[6] = 1_100_000;
+    fn checked_fm_combined_text_len_enforces_strict_sais_boundary_and_docs_only_estimate() {
+        // Exact small length check.
         assert_eq!(
-            select_owned_delta_merge_range(&huge_layers, 0),
-            Some((5, 7))
+            checked_fm_combined_text_len(&[(vec![b'x'; 10], RowId(1)), (vec![b'y'; 20], RowId(2))])
+                .unwrap(),
+            1 + 11 + 21
         );
+
+        // Strict `n < u32::MAX` boundary: `u32::MAX - 1` succeeds, `u32::MAX`
+        // and `u32::MAX + 1` fail with `MongrelError::Full`.
+        let max_len = (u32::MAX as usize) - 1;
+        // total = 1 (terminator) + (doc0 + 1) + (doc1 + 1) = max_len
+        let doc0 = 1_000_000usize;
+        let doc1_exact = max_len - 1 - (doc0 + 1) - 1;
+        assert_eq!(
+            checked_fm_combined_text_len_for_doc_lens([doc0, doc1_exact]).unwrap(),
+            max_len
+        );
+        let at_u32_max = checked_fm_combined_text_len_for_doc_lens([doc0, doc1_exact + 1]);
+        assert!(
+            matches!(at_u32_max, Err(crate::MongrelError::Full(_))),
+            "total == u32::MAX must fail closed before sais_bytes panic, got {at_u32_max:?}"
+        );
+        let above_u32_max = checked_fm_combined_text_len_for_doc_lens([doc0, doc1_exact + 2]);
+        assert!(matches!(above_u32_max, Err(crate::MongrelError::Full(_))));
+
+        // DocsOnly persisted segment estimation matches exact bincode layout
+        // and rejects overflow pre-decode.
+        let docs_only = FmSegmentSnapshot::DocsOnly {
+            docs: vec![(vec![b'a'; 17], RowId(1)), (vec![b'b'; 29], RowId(2))],
+        };
+        let encoded = bincode::serialize(&docs_only).unwrap();
+        let meta = docs_only.meta(0);
+        assert!(!meta.is_built);
+        assert_eq!(meta.n, 0);
+        assert_eq!(
+            persisted_segment_estimated_text_bytes(&meta, encoded.len() as u64),
+            (17 + 1) + (29 + 1)
+        );
+        // Synthetic DocsOnly segment whose decoded_length alone hits u32::MAX:
+        let huge_meta = FmSegmentMeta {
+            segment_ordinal: 0,
+            is_built: false,
+            doc_count: 1,
+            n: 0,
+            primary_row: 0,
+            term: 0,
+            sep: 0,
+        };
+        let huge_bytes =
+            persisted_segment_estimated_text_bytes(&huge_meta, (u32::MAX as u64) + 12 + 15);
+        assert!(matches!(
+            checked_fm_estimated_segments_len([huge_bytes]),
+            Err(crate::MongrelError::Full(_))
+        ));
+    }
+
+    #[test]
+    fn fm_sustained_oversized_deltas_never_exceed_foreground_byte_bound() {
+        // Pure selector simulation: 1,000 sustained 2 MiB deltas MUST produce
+        // zero foreground merges (no quadratic O(N^2) forced pair merging).
+        let mut sizes = Vec::new();
+        let mut total_copied_bytes = 0usize;
+        for _ in 0..1_000 {
+            sizes.push(2 * 1024 * 1024);
+            if let Some((start, end)) = select_owned_delta_merge_range(&sizes, 0) {
+                let merged: usize = sizes[start..end].iter().sum();
+                total_copied_bytes += merged;
+                sizes.splice(start..end, std::iter::once(merged));
+            }
+        }
+        assert_eq!(
+            total_copied_bytes, 0,
+            "sustained >1 MiB deltas must never trigger unbounded foreground copies"
+        );
+        assert_eq!(sizes.len(), 1_000);
+
+        // Live FmIndex check: 20 sustained 1.1 MiB seals copy ZERO bytes in
+        // foreground `seal()` while keeping every doc searchable.
+        let mut fm = FmIndex::new();
+        for i in 0..20u64 {
+            let mut payload = vec![b'z'; 1_100_000];
+            let tag = format!("huge_fm_{i:02}");
+            payload[..tag.len()].copy_from_slice(tag.as_bytes());
+            fm.insert(payload, RowId(1000 + i));
+            fm.seal();
+        }
+        assert_eq!(
+            fm.max_single_foreground_merge_bytes(),
+            0,
+            "oversized FM deltas must not be foreground-merged"
+        );
+        assert_eq!(fm.foreground_delta_docs_copied(), 0);
+        assert_eq!(fm.locate(b"huge_fm_00"), vec![RowId(1000)]);
+        assert_eq!(fm.locate(b"huge_fm_19"), vec![RowId(1019)]);
     }
 }

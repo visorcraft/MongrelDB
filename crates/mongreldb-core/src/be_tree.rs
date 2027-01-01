@@ -560,6 +560,12 @@ impl BeTree {
         Self::visit_row_versions(&self.root, row_id, &mut visit);
     }
 
+    /// True if any version (live or tombstone) of `row_id` exists in the tree,
+    /// without cloning any `Row`.
+    pub(crate) fn contains_row_id(&self, row_id: RowId) -> bool {
+        Self::node_contains_row_id(&self.root, row_id)
+    }
+
     /// Lazy ascending stream over every version in the tree (REM-C). The
     /// cursor holds no tree-wide collection; see [`BeTreeVersionCursor`].
     #[doc(hidden)] // streaming-cursor plumbing; used by the memtable adapter and tests
@@ -763,6 +769,29 @@ impl BeTree {
                         visit(message.to_row().1);
                     }
                 }
+            }
+        }
+    }
+
+    fn node_contains_row_id(node: &Node, row_id: RowId) -> bool {
+        match node {
+            Node::Leaf { rows } => {
+                let start = rows.partition_point(|row| row.row_id < row_id);
+                rows.get(start).is_some_and(|row| row.row_id == row_id)
+            }
+            Node::Internal {
+                keys,
+                children,
+                buffer,
+            } => {
+                if buffer.iter().any(|message| message.key().0 == row_id) {
+                    return true;
+                }
+                let first = Self::child_index(keys, (row_id, Epoch::ZERO));
+                let last = Self::child_index(keys, (row_id, Epoch(u64::MAX)));
+                children[first..=last]
+                    .iter()
+                    .any(|child| Self::node_contains_row_id(child, row_id))
             }
         }
     }

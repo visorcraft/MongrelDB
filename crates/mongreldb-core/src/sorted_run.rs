@@ -3520,6 +3520,11 @@ impl RunReader {
                 };
             }
         }
+        crate::trace::QueryTrace::record(|trace| {
+            trace
+                .first_page_miss
+                .get_or_insert((self.header.run_id, column_id, page_seq));
+        });
         let _ = mongreldb_fault::inject("sorted_run.page_miss");
         if let Some(m) = &self.mmap {
             // Borrow directly from the immutable mapping: zero allocations and

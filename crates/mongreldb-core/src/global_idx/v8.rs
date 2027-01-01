@@ -5,8 +5,9 @@ use super::section::{
     section_nonce, try_alloc_zeroed, zstd_max_allowed, SectionDesc, SectionFile,
     V8CheckpointCrypto, CODEC_ZSTD, HARD_ZSTD_CAP_BYTES, MAX_SECTION_STORED_BYTES,
     ROLE_FM_MANIFEST, ROLE_FM_SEGMENT_DATA, ROLE_SPARSE_POSTINGS, ROLE_SPARSE_TOKEN_DIR,
-    ROLE_WHOLE_INDEX, V8_DIR_ENTRY_LEN, V8_FLAG_BITMAP_CURRENT_ONLY, V8_FLAG_ENCRYPTED,
-    V8_FLAG_HAS_BM25, V8_FOOTER_LEN, V8_HEADER_LEN, V8_KNOWN_FLAGS, V8_MAGIC,
+    ROLE_WHOLE_INDEX, V8_DIR_ENTRY_LEN, V8_FLAG_BITMAP_CURRENT_ONLY,
+    V8_FLAG_CLEAN_SECONDARY_INDEXES, V8_FLAG_ENCRYPTED, V8_FLAG_HAS_BM25, V8_FOOTER_LEN,
+    V8_HEADER_LEN, V8_KNOWN_FLAGS, V8_MAGIC,
 };
 use super::{
     decode_bounded, expected_bm25_options, expected_learned_range_epsilon,
@@ -101,6 +102,10 @@ impl V8Header {
 
     fn has_bm25(&self) -> bool {
         (self.flags & V8_FLAG_HAS_BM25) != 0
+    }
+
+    fn has_clean_secondary_indexes(&self) -> bool {
+        (self.flags & V8_FLAG_CLEAN_SECONDARY_INDEXES) != 0
     }
 }
 
@@ -211,7 +216,7 @@ pub(crate) fn write_atomic_root(
         snap,
         None,
         dek,
-        V8_FLAG_BITMAP_CURRENT_ONLY,
+        V8_FLAG_BITMAP_CURRENT_ONLY | V8_FLAG_CLEAN_SECONDARY_INDEXES,
     )
 }
 
@@ -232,7 +237,7 @@ pub(crate) fn write_atomic_root_with_bm25(
         snap,
         Some(bm25),
         dek,
-        V8_FLAG_BITMAP_CURRENT_ONLY | V8_FLAG_HAS_BM25,
+        V8_FLAG_BITMAP_CURRENT_ONLY | V8_FLAG_HAS_BM25 | V8_FLAG_CLEAN_SECONDARY_INDEXES,
     )
 }
 
@@ -495,6 +500,7 @@ fn write_atomic_root_inner(
                 &manifest,
                 fm.doc_count() as u64,
             )?;
+            crate::catalog::inject_hook("global_idx.v8.after_fm_segments")?;
         }
 
         // Finalize directory + header + footer.
@@ -1153,6 +1159,7 @@ pub(crate) fn read_file(
         format_version: IDX_VERSION,
         bitmap_current_only: header.is_bitmap_current_only(),
         bm25_loaded: header.has_bm25(),
+        clean_secondary_indexes: header.has_clean_secondary_indexes(),
         epoch_built: header.epoch_built,
         hot,
         bitmap,

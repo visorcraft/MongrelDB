@@ -458,44 +458,6 @@ impl AnnIndex {
         Ok(results)
     }
 
-    /// Candidate-nomination search for historical / visible-vector rescoring
-    /// paths (`needs_visible == true`): queries every layer including vectors
-    /// superseded or invalidated by newer versions so pinned historical
-    /// snapshots can still discover rows whose current version is NULL or
-    /// replaced. Callers MUST revalidate liveness and rescore from storage at
-    /// the requested snapshot.
-    pub(crate) fn search_including_invalidated_with_context(
-        &self,
-        query: &[f32],
-        k: usize,
-        context: Option<&crate::query::AiExecutionContext>,
-    ) -> Result<Vec<(RowId, AnnDistance)>> {
-        self.validate_query(query)?;
-        let mut best: HashMap<RowId, f64> = HashMap::new();
-        for graph in self
-            .frozen
-            .iter()
-            .map(|layer| layer.backend.as_ref())
-            .chain(std::iter::once(self.active.as_ref()))
-        {
-            if graph.is_empty() {
-                continue;
-            }
-            for (row_id, distance) in graph.search(query, k, self.ef_search, context)? {
-                best.entry(row_id)
-                    .and_modify(|current| *current = current.min(distance))
-                    .or_insert(distance);
-            }
-        }
-        let mut results: Vec<_> = best
-            .into_iter()
-            .map(|(row_id, d)| (row_id, self.distance_from_backend(d)))
-            .collect();
-        results.sort_by(|left, right| left.1.cmp_rank(&right.1).then_with(|| left.0.cmp(&right.0)));
-        results.truncate(k);
-        Ok(results)
-    }
-
     /// Exact scores for `row_ids` across active + frozen layers. A newer layer
     /// (or invalidation) supersedes an older vector for the same `RowId`.
     pub fn score_subset_with_context(

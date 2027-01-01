@@ -136,6 +136,24 @@ impl MutableRun {
         }
     }
 
+    /// True if any stored version (live or tombstone) of `row_id` exists in
+    /// the mutable-run tier, without cloning any `Row`.
+    pub(crate) fn contains_row_id(&self, row_id: RowId) -> bool {
+        for pma in self
+            .frozen
+            .iter()
+            .map(|segment| &segment.pma)
+            .chain(std::iter::once(&self.active.pma))
+        {
+            if let Some(((rid, _), _)) = pma.iter_from(&(row_id, Epoch::ZERO)).next() {
+                if *rid == row_id {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     pub fn get_version_at(&self, row_id: RowId, snapshot: Snapshot) -> Option<(Epoch, Row)> {
         let mut best: Option<Row> = None;
         for pma in self

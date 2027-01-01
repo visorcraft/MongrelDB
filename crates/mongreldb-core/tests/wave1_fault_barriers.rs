@@ -13,10 +13,13 @@
 //! `mongreldb_fault` is process-global, so every test serializes on
 //! `TEST_LOCK` and disarms via `ScopedGuard`.
 
+use mongreldb_core::database::StagedTxnWrite;
+use mongreldb_core::memtable::Row;
 use mongreldb_core::query::{
     AiExecutionContext, Condition, Fusion, NamedRetriever, Query, Rerank, Retriever, SearchRequest,
     VectorMetric,
 };
+use mongreldb_core::rowid::RowId;
 use mongreldb_core::schema::{
     AnnOptions, AnnQuantization, ColumnDef, ColumnFlags, IndexDef, IndexKind, IndexOptions, Schema,
     TypeId,
@@ -26,10 +29,11 @@ use mongreldb_core::security::{
 };
 use mongreldb_core::trace::QueryTrace;
 use mongreldb_core::{
-    Database, ExecutionControl, MongrelError, Permission, Principal, Table, Value,
+    Database, Epoch, ExecutionControl, MongrelError, Permission, Principal, Table, Value,
 };
 use mongreldb_fault::{Action, ScopedGuard};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 use tempfile::tempdir;
@@ -350,12 +354,19 @@ fn in_flight_security_version_revocation_and_rls_tightening_fail_closed() {
 fn interrupted_eight_base_fm_checkpoint_collapse_recovers_with_wal_parity() {
     let _permit = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let dir = tempdir().unwrap();
-    let db = Database::create(dir.path()).unwrap();
-    db.create_table("docs", hybrid_schema(2)).unwrap();
 
-    // Seed 8 sealed/active FM segments directly via 7 seals + 1 active row,
-    // then flush + checkpoint so `_idx/global.idx` persists 8 FM base segments.
+    // Seed 8 genuine persisted FM base segments via 8 consecutive
+    // write -> checkpoint -> reopen cycles (each checkpoint appends 1 new
+    // delta segment on top of the existing persisted segments until all 8
+    // `MAX_READ_GENERATION_LAYERS` persisted slots are occupied!).
     for seg in 1..=8i64 {
+        let db = if seg == 1 {
+            let db = Database::create(dir.path()).unwrap();
+            db.create_table("docs", hybrid_schema(2)).unwrap();
+            db
+        } else {
+            Database::open(dir.path()).unwrap()
+        };
         db.transaction(|tx| {
             tx.put(
                 "docs",
@@ -373,24 +384,18 @@ fn interrupted_eight_base_fm_checkpoint_collapse_recovers_with_wal_parity() {
             )
         })
         .unwrap();
-        if seg < 8 {
-            // Force FM seal via read generation so each row becomes a separate
-            // FM segment (7 frozen + 1 active = 8 segments at checkpoint!).
-            let _ = db
-                .table("docs")
-                .unwrap()
-                .lock()
-                .publish_read_generation()
-                .unwrap();
-        }
+        db.checkpoint().unwrap();
     }
-    db.checkpoint().unwrap();
-    drop(db);
 
     // Reopen lazily (8 persisted FM segments) and append 12 delta rows across
     // read-generation seals so the next checkpoint MUST execute the 8-base FM
     // collapse branch.
     let db = Database::open(dir.path()).unwrap();
+    assert_eq!(
+        db.table("docs").unwrap().lock().fm_persisted_layer_count(5),
+        8,
+        "reopened table must hold 8 lazy persisted FM segments before collapse"
+    );
     for i in 1..=12i64 {
         db.transaction(|tx| {
             tx.put(
@@ -417,12 +422,26 @@ fn interrupted_eight_base_fm_checkpoint_collapse_recovers_with_wal_parity() {
             .unwrap();
     }
 
-    // Interrupt checkpoint publication at `index.publish.before` (simulating a
-    // crash during 8-base FM collapse checkpointing).
+    // P2-04: Interrupt AFTER all 8 persisted FM bases actually enter the
+    // collapse branch, decode, build the collapsed segment, and serialize into
+    // the temporary v8 checkpoint file (BEFORE atomic rename!).
     {
-        let _guard = ScopedGuard::new("index.publish.before", Action::Fail);
+        let collapse_entered = Arc::new(AtomicUsize::new(0));
+        let ce = Arc::clone(&collapse_entered);
+        let _collapse_guard = ScopedGuard::new(
+            "fm.checkpoint_collapse.after_decode",
+            Action::Callback(Arc::new(move |_| {
+                ce.fetch_add(1, Ordering::SeqCst);
+            })),
+        );
+        let _write_fail_guard = ScopedGuard::new("global_idx.v8.after_fm_segments", Action::Fail);
         db.checkpoint().unwrap();
-        assert!(mongreldb_fault::hits("index.publish.before") >= 1);
+        assert_eq!(
+            collapse_entered.load(Ordering::SeqCst),
+            1,
+            "8-base FM collapse branch must actually execute during checkpoint"
+        );
+        assert_eq!(mongreldb_fault::hits("global_idx.v8.after_fm_segments"), 1);
     }
 
     // Append 5 more committed WAL mutations AFTER the interrupted checkpoint
@@ -468,9 +487,18 @@ fn interrupted_eight_base_fm_checkpoint_collapse_recovers_with_wal_parity() {
             None,
         )
         .unwrap();
-    assert_eq!(fm_rows.len(), 25);
+    let expected_ids: Vec<i64> = (1..=8).chain(101..=112).chain(201..=205).collect();
+    let mut recovered_ids: Vec<i64> = fm_rows
+        .iter()
+        .map(|row| match row.columns.get(&1) {
+            Some(Value::Int64(id)) => *id,
+            other => panic!("expected Int64 id, got {other:?}"),
+        })
+        .collect();
+    recovered_ids.sort_unstable();
+    assert_eq!(recovered_ids, expected_ids);
 
-    // Now run a clean un-faulted checkpoint, reopen, and re-verify.
+    // Now run a clean un-faulted checkpoint, reopen, and re-verify exact set.
     reopened.checkpoint().unwrap();
     drop(reopened);
     let reopened2 = Database::open(dir.path()).unwrap();
@@ -485,7 +513,15 @@ fn interrupted_eight_base_fm_checkpoint_collapse_recovers_with_wal_parity() {
             None,
         )
         .unwrap();
-    assert_eq!(fm_rows2.len(), 25);
+    let mut recovered_ids2: Vec<i64> = fm_rows2
+        .iter()
+        .map(|row| match row.columns.get(&1) {
+            Some(Value::Int64(id)) => *id,
+            other => panic!("expected Int64 id, got {other:?}"),
+        })
+        .collect();
+    recovered_ids2.sort_unstable();
+    assert_eq!(recovered_ids2, expected_ids);
 }
 
 /// P2-06: Genuine 24-thread simultaneous cold miss on the exact same `.sr`
@@ -566,16 +602,30 @@ fn twenty_four_threads_simultaneous_same_page_miss_barrier() {
         let db_r = Arc::clone(&db);
         let req_r = req.clone();
         handles.push(std::thread::spawn(move || {
-            let hits = db_r.search_for_current_principal("docs", &req_r).unwrap();
+            let (hits, trace) =
+                QueryTrace::capture(|| db_r.search_for_current_principal("docs", &req_r).unwrap());
             assert_eq!(hits.len(), 5);
-            hits.into_iter()
+            let rows = hits
+                .into_iter()
                 .map(|h| (h.cells[0].1.clone(), h.cells[2].1.clone()))
-                .collect::<Vec<_>>()
+                .collect::<Vec<_>>();
+            (rows, trace.first_page_miss)
         }));
     }
-    let first = handles.remove(0).join().unwrap();
+    let (first_rows, first_miss) = handles.remove(0).join().unwrap();
+    let expected_miss = first_miss.expect("each cold thread must observe a sorted-run page miss");
+    assert_eq!(
+        expected_miss.2, 0,
+        "cold 32-row run miss must hit page_seq 0"
+    );
     for handle in handles {
-        assert_eq!(handle.join().unwrap(), first);
+        let (rows, miss) = handle.join().unwrap();
+        assert_eq!(rows, first_rows);
+        assert_eq!(
+            miss,
+            Some(expected_miss),
+            "all 24 threads must collide on the exact same (run_id, column_id, page_seq)"
+        );
     }
     assert!(
         miss_count.load(Ordering::SeqCst) >= 24,
@@ -667,14 +717,23 @@ fn cancellation_inside_streaming_fallback_rls_ddl_and_vanishing_hydration() {
         assert_eq!(trace.ann_exact_fallback_invocations, 0);
     }
 
-    // 2. Deadline expiration *inside* `streaming_exact_ann_fallback`.
+    // 2. Deadline expiration *inside* `streaming_exact_ann_fallback` without a
+    //    short-timeout race: give 250ms to reach the hook deterministically,
+    //    then wait inside the callback until `control.checkpoint()` observes
+    //    the deadline has elapsed.
     {
-        let control = ExecutionControl::with_timeout(Duration::from_millis(30));
+        let control = ExecutionControl::with_timeout(Duration::from_millis(250));
+        let control_cb = control.clone();
+        let entered = Arc::new(AtomicBool::new(false));
+        let entered_cb = Arc::clone(&entered);
         let ctx = AiExecutionContext::with_control(control, usize::MAX, 1000);
         let _guard = ScopedGuard::new(
             "ann.streaming_fallback.pass",
             Action::Callback(Arc::new(move |_| {
-                std::thread::sleep(Duration::from_millis(50));
+                entered_cb.store(true, Ordering::SeqCst);
+                while control_cb.checkpoint().is_ok() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             })),
         );
         let res = table.search_at_with_candidate_authorization_and_context(
@@ -682,6 +741,10 @@ fn cancellation_inside_streaming_fallback_rls_ddl_and_vanishing_hydration() {
             snap,
             None,
             Some(&ctx),
+        );
+        assert!(
+            entered.load(Ordering::SeqCst),
+            "worker must enter streaming fallback before deadline expires"
         );
         assert!(
             matches!(res, Err(MongrelError::DeadlineExceeded)),
@@ -928,4 +991,179 @@ fn cancellation_inside_streaming_fallback_rls_ddl_and_vanishing_hydration() {
             .is_err(),
         "search after drop_table must fail closed"
     );
+}
+
+/// P1-01 regression: if a reuse-triggered `rebuild_indexes_from_runs()` fails
+/// midway inside `checkpoint_indexes()`, ALL live indexes (HOT, Bitmap, ANN,
+/// FM, Sparse) MUST remain completely intact instead of being wiped empty
+/// while `indexes_complete` stays `true`.
+#[test]
+fn failed_checkpoint_rebuild_preserves_live_indexes() {
+    let _permit = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = tempdir().unwrap();
+    let db = Database::create(dir.path()).unwrap();
+    db.create_table("docs", hybrid_schema(2)).unwrap();
+    let table_id = db.table("docs").unwrap().lock().table_id();
+
+    let make_row = |rid: u64, id: i64, cat: i64, vec2: Vec<f32>, tok: u32, body: &[u8]| Row {
+        row_id: RowId(rid),
+        committed_epoch: Epoch(1),
+        columns: HashMap::from([
+            (1, Value::Int64(id)),
+            (2, Value::Int64(cat)),
+            (3, Value::Embedding(vec2)),
+            (4, encode_sparse_pairs(&[(tok, 2.0)])),
+            (5, Value::Bytes(body.to_vec())),
+            (6, Value::Bytes(b"u".to_vec())),
+        ]),
+        deleted: false,
+        commit_ts: None,
+    };
+
+    // Stage 2 initial rows then overwrite RowId(1) in place so
+    // `reused_nonclustered_row_ids == true`, forcing `checkpoint_indexes()` to
+    // call `rebuild_indexes_from_runs()`.
+    let p1 = StagedTxnWrite::Put {
+        table_id,
+        rows: bincode::serialize(&vec![
+            make_row(1, 1, 10, vec![1.0, 0.0], 1, b"alpha_v1_tok"),
+            make_row(2, 2, 20, vec![0.0, 1.0], 2, b"beta_live_tok"),
+        ])
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+    db.apply_staged_txn_writes(
+        1,
+        &[p1],
+        mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 1_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        },
+    )
+    .unwrap();
+
+    let p2 = StagedTxnWrite::Put {
+        table_id,
+        rows: bincode::serialize(&vec![make_row(
+            1,
+            1,
+            30,
+            vec![0.8, 0.6],
+            3,
+            b"alpha_v2_live_tok",
+        )])
+        .unwrap(),
+    }
+    .encode()
+    .unwrap();
+    db.apply_staged_txn_writes(
+        2,
+        &[p2],
+        mongreldb_types::hlc::HlcTimestamp {
+            physical_micros: 2_000_000,
+            logical: 0,
+            node_tiebreaker: 1,
+        },
+    )
+    .unwrap();
+
+    // Inject failure right inside `rebuild_indexes_from_runs_inner()` during
+    // `db.checkpoint()`.
+    {
+        let _guard = ScopedGuard::new("index.rebuild.read", Action::Fail);
+        db.checkpoint().unwrap();
+        assert_eq!(
+            mongreldb_fault::hits("index.rebuild.read"),
+            1,
+            "checkpoint must invoke rebuild_indexes_from_runs on reused nonclustered RowId"
+        );
+    }
+
+    // Immediately verify EVERY live index (PK/HOT, Bitmap, FM, ANN, Sparse)
+    // survived the failed rebuild completely intact!
+    let pk_rows = db
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(Condition::Pk(Value::Int64(2).encode_key())),
+            None,
+        )
+        .unwrap();
+    assert_eq!(pk_rows.len(), 1);
+    assert_eq!(pk_rows[0].columns[&1], Value::Int64(2));
+
+    let bm_rows = db
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(Condition::BitmapEq {
+                column_id: 2,
+                value: Value::Int64(30).encode_key(),
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(bm_rows.len(), 1);
+    assert_eq!(bm_rows[0].columns[&1], Value::Int64(1));
+
+    let fm_rows = db
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(Condition::FmContains {
+                column_id: 5,
+                pattern: b"beta_live_tok".to_vec(),
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(fm_rows.len(), 1);
+    assert_eq!(fm_rows[0].columns[&1], Value::Int64(2));
+
+    let ann_hits = db
+        .search_for_current_principal(
+            "docs",
+            &SearchRequest {
+                must: Vec::new(),
+                retrievers: vec![NamedRetriever {
+                    name: "ann".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Ann {
+                        column_id: 3,
+                        query: vec![0.0, 1.0],
+                        k: 2,
+                    },
+                }],
+                fusion: Fusion::ReciprocalRank { constant: 60 },
+                rerank: None,
+                projection: Some(vec![1]),
+                limit: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(ann_hits.len(), 2);
+    assert_eq!(ann_hits[0].cells[0].1, Value::Int64(2));
+
+    let sparse_hits = db
+        .search_for_current_principal(
+            "docs",
+            &SearchRequest {
+                must: Vec::new(),
+                retrievers: vec![NamedRetriever {
+                    name: "sparse".into(),
+                    weight: 1.0,
+                    retriever: Retriever::Sparse {
+                        column_id: 4,
+                        query: vec![(3, 1.0)],
+                        k: 2,
+                    },
+                }],
+                fusion: Fusion::ReciprocalRank { constant: 60 },
+                rerank: None,
+                projection: Some(vec![1]),
+                limit: 2,
+            },
+        )
+        .unwrap();
+    assert_eq!(sparse_hits.len(), 1);
+    assert_eq!(sparse_hits[0].cells[0].1, Value::Int64(1));
 }

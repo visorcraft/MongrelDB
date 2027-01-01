@@ -558,6 +558,7 @@ pub(crate) fn read_file(
         format_version: IDX_VERSION_V7,
         bitmap_current_only: false,
         bm25_loaded: false,
+        clean_secondary_indexes: false,
         epoch_built: body.epoch_built,
         hot,
         bitmap,

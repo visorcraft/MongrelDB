@@ -355,6 +355,9 @@ pub struct QueryTrace {
     /// Cumulative raw candidates returned by streaming exact ANN fallback
     /// passes during this query.
     pub ann_streaming_raw_candidates: usize,
+    /// Identity `(run_id, column_id, page_seq)` of the first cold sorted-run
+    /// page cache miss observed during this query.
+    pub first_page_miss: Option<(u128, u16, usize)>,
 }
 
 /// Stage-by-stage timing and counter profile for [`crate::Database::open`] and

@@ -503,6 +503,16 @@ impl Memtable {
         }
     }
 
+    /// True if any stored version (live or tombstone) of `row_id` exists in
+    /// the memtable, without cloning any `Row`.
+    pub(crate) fn contains_row_id(&self, row_id: RowId) -> bool {
+        self.active.tree.contains_row_id(row_id)
+            || self
+                .frozen
+                .iter()
+                .any(|segment| segment.tree.contains_row_id(row_id))
+    }
+
     pub fn get_version_at(
         &self,
         row_id: RowId,

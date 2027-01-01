@@ -544,12 +544,13 @@ fn max_decompressed_bytes(ty: TypeId, n: usize, algo: u8) -> usize {
         return MAX_PAGE_DECOMPRESSED_BYTES;
     }
     let payload = match ty {
-        // The encoder permits variable values up to the global page cap. A
-        // smaller guessed per-row limit makes valid pages unreadable.
-        TypeId::Bytes | TypeId::Json | TypeId::Enum { .. } => {
+        // The encoder permits variable values up to the global page cap (and
+        // Embedding columns may append a variable-length generated-embedding
+        // metadata trailer). A smaller guessed per-row limit makes valid pages
+        // unreadable.
+        TypeId::Bytes | TypeId::Json | TypeId::Enum { .. } | TypeId::Embedding { .. } => {
             return MAX_PAGE_DECOMPRESSED_BYTES;
         }
-        TypeId::Embedding { dim } => (dim as usize).saturating_mul(8).saturating_mul(n),
         _ => n.saturating_mul(ty.fixed_size().unwrap_or(8)),
     };
     validity

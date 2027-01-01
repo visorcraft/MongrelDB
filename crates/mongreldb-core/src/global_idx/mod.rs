@@ -65,6 +65,7 @@ pub struct LoadedIndexes {
     pub(crate) format_version: u16,
     pub(crate) bitmap_current_only: bool,
     pub(crate) bm25_loaded: bool,
+    pub(crate) clean_secondary_indexes: bool,
     pub epoch_built: u64,
     pub hot: crate::index::HotIndex,
     pub bitmap: HashMap<u16, crate::index::BitmapIndex>,
