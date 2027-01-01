@@ -5785,12 +5785,16 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
         }
         {
             let mut ivf_tbl = Table::create(ivf_dir.path(), ivf_schema, 1).unwrap();
-            for i in 1..=100i64 {
-                let angle = (i as f32) * 0.05;
+            // Only row `i == 1` has `tag = 1` (hard-filter size = 1, consuming
+            // 1 work unit in `resolve_condition_at`), while 199 other rows live
+            // in the IVF index so `warm_lookups` exceeds `max_work_units = 10`.
+            for i in 1..=200i64 {
+                let angle = (i as f32) * 0.03;
+                let tag = if i == 1 { 1 } else { 2 };
                 ivf_tbl
                     .put(vec![
                         (1, Value::Int64(i)),
-                        (2, Value::Int64(1)),
+                        (2, Value::Int64(tag)),
                         (3, Value::Null),
                         (4, Value::Embedding(vec![angle.cos(), angle.sin()])),
                         (5, Value::Null),
@@ -5805,17 +5809,57 @@ fn ann_candidate_cap_zero_reports_candidate_cap_hit_and_underfill_reason() {
         let mut ivf_reopened = Table::open(ivf_dir.path()).unwrap();
         let ivf_snap = ivf_reopened.snapshot();
         let ivf_tight_cap0 =
-            AiExecutionContext::with_limits(std::time::Duration::from_secs(30), 5, 0);
-        let ivf_err = ivf_reopened.search_at_with_candidate_authorization_and_context(
-            &filtered_req,
-            ivf_snap,
-            None,
-            Some(&ivf_tight_cap0),
-        );
+            AiExecutionContext::with_limits(std::time::Duration::from_secs(30), 10, 0);
+        let (ivf_err, ivf_trace) = QueryTrace::capture(|| {
+            ivf_reopened.search_at_with_candidate_authorization_and_context(
+                &filtered_req,
+                ivf_snap,
+                None,
+                Some(&ivf_tight_cap0),
+            )
+        });
         assert!(
             matches!(ivf_err, Err(MongrelError::WorkBudgetExceeded)),
             "cold-reopened IVF ordinary filtered cap=0 must charge warm_lookups against work budget, got {ivf_err:?}"
         );
+        assert_eq!(
+            ivf_trace.candidate_cap, 0,
+            "query must have passed resolve_condition_at and reached retrieve_filtered_with_ctx's cap=0 branch before tripping in warm_lookups"
+        );
+        // Follow-up ample-budget query on the same reopened table succeeds and
+        // reports `candidate_cap_hit == true` + `underfill_reason == Some("candidate_cap")`.
+        let (ivf_ok_hits, ivf_ok_trace) = QueryTrace::capture(|| {
+            ivf_reopened
+                .search_at_with_candidate_authorization_and_context(
+                    &filtered_req,
+                    ivf_snap,
+                    None,
+                    Some(&cap0),
+                )
+                .unwrap()
+        });
+        assert!(ivf_ok_hits.is_empty());
+        assert!(ivf_ok_trace.candidate_cap_hit);
+        assert!(ivf_ok_trace.ann_candidate_cap_hit);
+        assert_eq!(ivf_ok_trace.underfill_reason, Some("candidate_cap"));
+        // Once IVF lookup maps are warmed, the IDENTICAL tight budget (10 units)
+        // SUCCEEDS — proving mathematically that the cold failure above tripped
+        // inside `index.warm_lookups(context)?`, NOT in hard-filter resolution!
+        let ivf_warm_tight_cap0 =
+            AiExecutionContext::with_limits(std::time::Duration::from_secs(30), 10, 0);
+        let (ivf_warm_hits, ivf_warm_trace) = QueryTrace::capture(|| {
+            ivf_reopened
+                .search_at_with_candidate_authorization_and_context(
+                    &filtered_req,
+                    ivf_snap,
+                    None,
+                    Some(&ivf_warm_tight_cap0),
+                )
+                .unwrap()
+        });
+        assert!(ivf_warm_hits.is_empty());
+        assert!(ivf_warm_trace.candidate_cap_hit);
+        assert_eq!(ivf_warm_trace.underfill_reason, Some("candidate_cap"));
     }
 
     // Empty table (both non-clustered ordinary AND clustered `needs_visible`)
