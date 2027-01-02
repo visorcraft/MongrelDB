@@ -729,15 +729,14 @@ impl Memtable {
         }
     }
 
-    /// Visit every stored version whose `committed_epoch >= min_epoch` in
-    /// physical write order (oldest first), optionally filtered to `only_rids`.
-    pub(crate) fn for_each_version_since_epoch(
+    /// Visit stored versions whose `(row_id, committed_epoch)` is in
+    /// `only_keys` in physical write order (oldest first).
+    pub(crate) fn for_each_version_matching_keys(
         &self,
-        min_epoch: Epoch,
-        only_rids: Option<&std::collections::HashSet<RowId>>,
+        only_keys: &std::collections::HashSet<(RowId, Epoch)>,
         mut visit: impl FnMut(Row),
     ) {
-        if only_rids.is_some_and(|set| set.is_empty()) {
+        if only_keys.is_empty() {
             return;
         }
         for segment in self
@@ -747,13 +746,9 @@ impl Memtable {
             .chain(std::iter::once(&self.active.tree))
         {
             for row in segment.leaf_versions_iter() {
-                if row.committed_epoch < min_epoch {
-                    continue;
+                if only_keys.contains(&(row.row_id, row.committed_epoch)) {
+                    visit(row.into_owned());
                 }
-                if only_rids.is_some_and(|set| !set.contains(&row.row_id)) {
-                    continue;
-                }
-                visit(row.into_owned());
             }
         }
     }

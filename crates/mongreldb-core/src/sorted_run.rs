@@ -3229,6 +3229,21 @@ impl RunReader {
                 && representation.is_none()
                 && !nulls_need_live_check
             {
+                if self.header.is_encrypted() {
+                    // Encrypted runs skip whole-file SHA-256 and rely on
+                    // per-page AES-256-GCM AEAD authentication. Stream-verify
+                    // every page (AEAD tag, decompression, and uncompressed
+                    // length) in bounded per-page memory without materializing
+                    // full rows.
+                    for (page, stat) in column.page_stats.iter().enumerate() {
+                        let bytes = self.read_page(column.column_id, page)?;
+                        if bytes.len() != stat.uncompressed_len as usize {
+                            return Err(MongrelError::InvalidArgument(
+                                "sorted run page length differs from its metadata".into(),
+                            ));
+                        }
+                    }
+                }
                 continue;
             }
             for (page, stat) in column.page_stats.iter().enumerate() {
@@ -4604,6 +4619,75 @@ impl RunReader {
         Ok(())
     }
 
+    /// Stream every stored version's system metadata (`global_row_idx`, `row_id`,
+    /// `epoch`, `commit_ts`, `deleted`) page-by-page without populating or
+    /// cloning full-column `Vec<Value>` caches. Returning `Ok(false)` from
+    /// `visit` stops early immediately.
+    pub(crate) fn for_each_system_streaming<F>(&mut self, mut visit: F) -> Result<()>
+    where
+        F: FnMut(usize, RowId, Epoch, Option<HlcTimestamp>, bool) -> Result<bool>,
+    {
+        let page_row_counts = self.page_row_counts(SYS_ROW_ID)?;
+        let has_commit_ts = self.has_column(SYS_COMMIT_TS);
+        let mut global_idx = 0usize;
+        for (page_seq, rows) in page_row_counts.into_iter().enumerate() {
+            if rows == 0 {
+                continue;
+            }
+            let row_ids = match columnar::decode_page_native(
+                TypeId::Int64,
+                &self.read_page(SYS_ROW_ID, page_seq)?,
+                rows,
+            )? {
+                columnar::NativeColumn::Int64 { data, .. } => data,
+                _ => return Err(MongrelError::InvalidArgument("sys row_id not int64".into())),
+            };
+            let epochs = if let Some(ov) = self.epoch_override {
+                vec![ov.0 as i64; rows]
+            } else {
+                match columnar::decode_page_native(
+                    TypeId::Int64,
+                    &self.read_page(SYS_EPOCH, page_seq)?,
+                    rows,
+                )? {
+                    columnar::NativeColumn::Int64 { data, .. } => data,
+                    _ => return Err(MongrelError::InvalidArgument("sys epoch not int64".into())),
+                }
+            };
+            let deleted = match columnar::decode_page_native(
+                TypeId::Bool,
+                &self.read_page(SYS_DELETED, page_seq)?,
+                rows,
+            )? {
+                columnar::NativeColumn::Bool { data, .. } => data,
+                _ => return Err(MongrelError::InvalidArgument("sys deleted not bool".into())),
+            };
+            let commit_ts_col = if has_commit_ts {
+                Some(columnar::decode_page_native(
+                    TypeId::Bytes,
+                    &self.read_page(SYS_COMMIT_TS, page_seq)?,
+                    rows,
+                )?)
+            } else {
+                None
+            };
+            for local in 0..rows {
+                let rid = RowId(row_ids[local] as u64);
+                let epoch = Epoch(epochs[local] as u64);
+                let del = deleted[local] != 0;
+                let ts = commit_ts_col
+                    .as_ref()
+                    .and_then(|col| decode_commit_ts_value(col.value_at(local).as_ref()));
+                let keep_going = visit(global_idx, rid, epoch, ts, del)?;
+                global_idx += 1;
+                if !keep_going {
+                    return Ok(());
+                }
+            }
+        }
+        Ok(())
+    }
+
     /// Every version with cooperative cancellation and a hard row bound.
     pub fn all_rows_controlled(
         &mut self,
@@ -5781,49 +5865,6 @@ impl RunReader {
         let mut picks: Vec<usize> = best.into_values().map(|(_, _, i)| i).collect();
         picks.sort_unstable();
         self.materialize_batch_columns(&picks, selected_columns)
-    }
-
-    /// All stored row versions (including tombstones and non-winning earlier
-    /// versions) whose effective `committed_epoch >= min_epoch`, optionally
-    /// restricted to `only_rids`, in physical run order.
-    pub(crate) fn versions_since_epoch(
-        &mut self,
-        min_epoch: Epoch,
-        only_rids: Option<&std::collections::HashSet<RowId>>,
-    ) -> Result<Vec<Row>> {
-        let n = self.row_count();
-        if n == 0 || only_rids.is_some_and(|set| set.is_empty()) {
-            return Ok(Vec::new());
-        }
-        if let Some(ov) = self.epoch_override {
-            if ov < min_epoch {
-                return Ok(Vec::new());
-            }
-        } else if self.header.epoch_created < min_epoch.0 {
-            return Ok(Vec::new());
-        }
-        let epochs = self.column(SYS_EPOCH)?.to_vec();
-        let row_ids = if only_rids.is_some() {
-            Some(self.column(SYS_ROW_ID)?.to_vec())
-        } else {
-            None
-        };
-        let mut picks = Vec::new();
-        for i in 0..n {
-            if int_at(&epochs, i) < min_epoch.0 {
-                continue;
-            }
-            if let (Some(filter), Some(rids)) = (only_rids, row_ids.as_ref()) {
-                if !filter.contains(&RowId(int_at(rids, i))) {
-                    continue;
-                }
-            }
-            picks.push(i);
-        }
-        if picks.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.materialize_batch_columns(&picks, None)
     }
 
     /// All non-deleted rows visible at `snapshot`. Ascending `RowId`.

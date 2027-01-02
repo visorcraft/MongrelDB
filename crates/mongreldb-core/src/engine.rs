@@ -5767,16 +5767,19 @@ impl Table {
         let mut winners: HashMap<RowId, (VersionStamp, Row)> = HashMap::new();
         // Track actual same-RowId reuse across EVERY raw stored version
         // (including multi-version runs compacted under retention pins,
-        // mutable_run, and memtable) for non-clustered tables. A clean
-        // non-clustered table allocates each RowId once and optionally
-        // tombstones it once; actual reuse occurs iff any RowId has >= 2
-        // live versions or a tombstone superseded by a live version.
+        // mutable_run, and memtable) for non-clustered tables ONLY when
+        // external pins / history retention are active. A clean non-clustered
+        // table allocates each RowId once and optionally tombstones it once;
+        // actual reuse occurs iff any RowId has >= 2 live versions or a
+        // tombstone superseded by a live version. Short-circuit and free the
+        // map immediately once reuse is observed.
         struct NonClusteredReuseState {
             live_count: u8,
             saw_tombstone: bool,
             best_stamp: VersionStamp,
             best_deleted: bool,
         }
+        let track_nonclustered_reuse = !self.schema.clustered && !pin_epochs.is_empty();
         let mut reuse_states: HashMap<RowId, NonClusteredReuseState> = HashMap::new();
         let mut observed_actual_nonclustered_reuse = false;
         let record_raw_version = |rid: RowId,
@@ -5785,6 +5788,9 @@ impl Table {
                                   deleted: bool,
                                   reuse_states: &mut HashMap<RowId, NonClusteredReuseState>,
                                   observed_reuse: &mut bool| {
+            if *observed_reuse {
+                return;
+            }
             let stamp = VersionStamp { epoch, commit_ts };
             reuse_states
                 .entry(rid)
@@ -5813,6 +5819,10 @@ impl Table {
                     best_stamp: stamp,
                     best_deleted: deleted,
                 });
+            if *observed_reuse {
+                reuse_states.clear();
+                reuse_states.shrink_to_fit();
+            }
         };
         let fold =
             |row: Row, winners: &mut HashMap<RowId, (VersionStamp, Row)>, scanned: &mut usize| {
@@ -5842,9 +5852,9 @@ impl Table {
                 control.checkpoint()?;
             }
             let mut reader = self.open_reader(rr.run_id)?;
-            if !self.schema.clustered {
+            if track_nonclustered_reuse && !observed_actual_nonclustered_reuse {
                 let mut meta_scanned = 0_usize;
-                reader.for_each_system(|rid, epoch, commit_ts, deleted| {
+                reader.for_each_system_streaming(|_, rid, epoch, commit_ts, deleted| {
                     if meta_scanned.is_multiple_of(256) {
                         if let Some(control) = control {
                             control.checkpoint()?;
@@ -5859,7 +5869,7 @@ impl Table {
                         &mut reuse_states,
                         &mut observed_actual_nonclustered_reuse,
                     );
-                    Ok(())
+                    Ok(!observed_actual_nonclustered_reuse)
                 })?;
             }
             for row in reader.visible_versions_at(snapshot)? {
@@ -5874,7 +5884,7 @@ impl Table {
                 fold(row, &mut winners, &mut scanned);
             }
         }
-        if !self.schema.clustered {
+        if track_nonclustered_reuse && !observed_actual_nonclustered_reuse {
             self.mutable_run
                 .for_each_version_meta(|rid, epoch, commit_ts, deleted| {
                     record_raw_version(
@@ -5900,18 +5910,20 @@ impl Table {
             }
             fold(row, &mut winners, &mut scanned);
         }
-        if !self.schema.clustered {
-            self.memtable
-                .for_each_version_meta(|rid, epoch, commit_ts, deleted| {
-                    record_raw_version(
-                        rid,
-                        epoch,
-                        commit_ts,
-                        deleted,
-                        &mut reuse_states,
-                        &mut observed_actual_nonclustered_reuse,
-                    );
-                });
+        if track_nonclustered_reuse {
+            if !observed_actual_nonclustered_reuse {
+                self.memtable
+                    .for_each_version_meta(|rid, epoch, commit_ts, deleted| {
+                        record_raw_version(
+                            rid,
+                            epoch,
+                            commit_ts,
+                            deleted,
+                            &mut reuse_states,
+                            &mut observed_actual_nonclustered_reuse,
+                        );
+                    });
+            }
             if !observed_actual_nonclustered_reuse
                 && reuse_states
                     .values()
@@ -6068,10 +6080,13 @@ impl Table {
             // readers may time-travel to ANY epoch in `[floor ..= current_epoch]`,
             // not only the boundary `floor`. A row born at `e1 > floor` and
             // tombstoned/superseded at `e2 <= current_epoch` is invisible at both
-            // `floor` and `current_epoch`, yet visible at `e1`. Restore every
-            // epoch-winning live version with `committed_epoch >= floor` in one
-            // bounded pass (filtering to `dropped_at_current_rids` when the
-            // non-clustered table has proven zero same-RowId reuse).
+            // `floor` and `current_epoch`, yet visible at `e1`.
+            //
+            // Phase 1 streams ONLY `SYS_*` metadata page-by-page (skipping any
+            // version whose `(rid, epoch)` matches the current live winner's
+            // epoch, since unchanged live rows never yield a distinct historical
+            // version at that epoch). Phase 2 materializes ONLY surviving
+            // non-deleted historical winners in bounded 1,024-row batches.
             if let Some(floor) = self.snapshots.history_floor(self.current_epoch()) {
                 let only_rids = if !self.schema.clustered && !observed_actual_nonclustered_reuse {
                     Some(&dropped_at_current_rids)
@@ -6079,15 +6094,180 @@ impl Table {
                     None
                 };
                 if only_rids.is_none_or(|set| !set.is_empty()) {
-                    let mut by_rid_epoch: HashMap<(RowId, Epoch), (VersionStamp, Row)> =
+                    #[derive(Clone, Copy)]
+                    enum HistSource {
+                        Run { run_idx: usize, row_index: usize },
+                        MutableRun,
+                        Memtable,
+                    }
+                    struct HistMetaWinner {
+                        stamp: VersionStamp,
+                        deleted: bool,
+                        source: HistSource,
+                    }
+                    let mut meta_by_rid_epoch: HashMap<(RowId, Epoch), HistMetaWinner> =
                         HashMap::new();
-                    let fold_epoch =
-                        |row: Row, map: &mut HashMap<(RowId, Epoch), (VersionStamp, Row)>| {
+                    let fold_meta = |rid: RowId,
+                                     epoch: Epoch,
+                                     commit_ts: Option<HlcTimestamp>,
+                                     deleted: bool,
+                                     source: HistSource,
+                                     map: &mut HashMap<(RowId, Epoch), HistMetaWinner>| {
+                        if epoch < floor {
+                            return;
+                        }
+                        if only_rids.is_some_and(|set| !set.contains(&rid)) {
+                            return;
+                        }
+                        // Unchanged current live winner at its own winning
+                        // epoch can never produce a distinct historical winner
+                        // at `Snapshot::at(epoch)` - skip in O(1) without
+                        // allocating a map entry or materializing user pages.
+                        if current_winner_stamps
+                            .get(&rid)
+                            .is_some_and(|&(cur_e, _)| cur_e == epoch)
+                        {
+                            return;
+                        }
+                        let stamp = VersionStamp { epoch, commit_ts };
+                        map.entry((rid, epoch))
+                            .and_modify(|entry| {
+                                if crate::epoch::version_supersedes(
+                                    stamp.epoch,
+                                    stamp.commit_ts,
+                                    entry.stamp.epoch,
+                                    entry.stamp.commit_ts,
+                                ) {
+                                    *entry = HistMetaWinner {
+                                        stamp,
+                                        deleted,
+                                        source,
+                                    };
+                                }
+                            })
+                            .or_insert(HistMetaWinner {
+                                stamp,
+                                deleted,
+                                source,
+                            });
+                    };
+                    let run_refs = self.run_refs.clone();
+                    let mut hist_scanned = 0_usize;
+                    for (run_idx, rr) in run_refs.iter().enumerate() {
+                        if let Some(control) = control {
+                            control.checkpoint()?;
+                        }
+                        if rr.epoch_created < floor.0 {
+                            continue;
+                        }
+                        let mut reader = self.open_reader(rr.run_id)?;
+                        reader.for_each_system_streaming(
+                            |row_index, rid, epoch, commit_ts, deleted| {
+                                if hist_scanned.is_multiple_of(256) {
+                                    if let Some(control) = control {
+                                        control.checkpoint()?;
+                                    }
+                                }
+                                hist_scanned += 1;
+                                fold_meta(
+                                    rid,
+                                    epoch,
+                                    commit_ts,
+                                    deleted,
+                                    HistSource::Run { run_idx, row_index },
+                                    &mut meta_by_rid_epoch,
+                                );
+                                Ok(true)
+                            },
+                        )?;
+                    }
+                    self.mutable_run
+                        .for_each_version_meta(|rid, epoch, commit_ts, deleted| {
+                            fold_meta(
+                                rid,
+                                epoch,
+                                commit_ts,
+                                deleted,
+                                HistSource::MutableRun,
+                                &mut meta_by_rid_epoch,
+                            );
+                        });
+                    self.memtable
+                        .for_each_version_meta(|rid, epoch, commit_ts, deleted| {
+                            fold_meta(
+                                rid,
+                                epoch,
+                                commit_ts,
+                                deleted,
+                                HistSource::Memtable,
+                                &mut meta_by_rid_epoch,
+                            );
+                        });
+
+                    let mut run_picks: HashMap<usize, Vec<usize>> = HashMap::new();
+                    let mut mutable_keys: HashSet<(RowId, Epoch)> = HashSet::new();
+                    let mut memtable_keys: HashSet<(RowId, Epoch)> = HashSet::new();
+                    for ((rid, epoch), winner) in meta_by_rid_epoch {
+                        if winner.deleted {
+                            continue;
+                        }
+                        if current_winner_stamps.get(&rid)
+                            == Some(&(winner.stamp.epoch, winner.stamp.commit_ts))
+                        {
+                            continue;
+                        }
+                        match winner.source {
+                            HistSource::Run { run_idx, row_index } => {
+                                run_picks.entry(run_idx).or_default().push(row_index);
+                            }
+                            HistSource::MutableRun => {
+                                mutable_keys.insert((rid, epoch));
+                            }
+                            HistSource::Memtable => {
+                                memtable_keys.insert((rid, epoch));
+                            }
+                        }
+                    }
+
+                    const HIST_MATERIALIZE_BATCH: usize = 1_024;
+                    let mut run_indices: Vec<usize> = run_picks.keys().copied().collect();
+                    run_indices.sort_unstable();
+                    for run_idx in run_indices {
+                        let Some(mut picks) = run_picks.remove(&run_idx) else {
+                            continue;
+                        };
+                        picks.sort_unstable();
+                        let mut reader = self.open_reader(run_refs[run_idx].run_id)?;
+                        for chunk in picks.chunks(HIST_MATERIALIZE_BATCH) {
+                            if let Some(control) = control {
+                                control.checkpoint()?;
+                            }
+                            for row in reader.materialize_batch_columns(chunk, None)? {
+                                if row.deleted || self.row_expired_at(&row, ttl_now) {
+                                    continue;
+                                }
+                                let rid = row.row_id;
+                                let stamp = (row.committed_epoch, row.commit_ts);
+                                if current_winner_stamps.get(&rid) == Some(&stamp) {
+                                    continue;
+                                }
+                                if current_winner_stamps.contains_key(&rid) {
+                                    historical_overlapped_live_row = true;
+                                }
+                                historical.entry((rid, stamp.0, stamp.1)).or_insert(row);
+                            }
+                        }
+                    }
+                    if !mutable_keys.is_empty() || !memtable_keys.is_empty() {
+                        let mut overlay_winners: HashMap<(RowId, Epoch), (VersionStamp, Row)> =
+                            HashMap::new();
+                        let mut fold_overlay = |row: Row| {
                             let stamp = VersionStamp {
                                 epoch: row.committed_epoch,
                                 commit_ts: row.commit_ts,
                             };
-                            map.entry((row.row_id, row.committed_epoch))
+                            overlay_winners
+                                .entry((row.row_id, row.committed_epoch))
                                 .and_modify(|entry| {
                                     if crate::epoch::version_supersedes(
                                         stamp.epoch,
@@ -6100,44 +6280,30 @@ impl Table {
                                 })
                                 .or_insert((stamp, row));
                         };
-                    let mut hist_scanned = 0_usize;
-                    for rr in self.run_refs.clone() {
-                        if let Some(control) = control {
-                            control.checkpoint()?;
+                        if !mutable_keys.is_empty() {
+                            self.mutable_run
+                                .for_each_version_matching_keys(&mutable_keys, &mut fold_overlay);
                         }
-                        let mut reader = self.open_reader(rr.run_id)?;
-                        for row in reader.versions_since_epoch(floor, only_rids)? {
-                            if hist_scanned.is_multiple_of(256) {
-                                if let Some(control) = control {
-                                    control.checkpoint()?;
-                                }
+                        if !memtable_keys.is_empty() {
+                            self.memtable
+                                .for_each_version_matching_keys(&memtable_keys, &mut fold_overlay);
+                        }
+                        for ((rid, _), (stamp, row)) in overlay_winners {
+                            if row.deleted || self.row_expired_at(&row, ttl_now) {
+                                continue;
                             }
-                            hist_scanned += 1;
-                            fold_epoch(row, &mut by_rid_epoch);
+                            if current_winner_stamps.get(&rid)
+                                == Some(&(stamp.epoch, stamp.commit_ts))
+                            {
+                                continue;
+                            }
+                            if current_winner_stamps.contains_key(&rid) {
+                                historical_overlapped_live_row = true;
+                            }
+                            historical
+                                .entry((rid, stamp.epoch, stamp.commit_ts))
+                                .or_insert(row);
                         }
-                    }
-                    self.mutable_run
-                        .for_each_version_since_epoch(floor, only_rids, |row| {
-                            fold_epoch(row, &mut by_rid_epoch);
-                        });
-                    self.memtable
-                        .for_each_version_since_epoch(floor, only_rids, |row| {
-                            fold_epoch(row, &mut by_rid_epoch);
-                        });
-                    for ((rid, _), (stamp, row)) in by_rid_epoch {
-                        if row.deleted || self.row_expired_at(&row, ttl_now) {
-                            continue;
-                        }
-                        if current_winner_stamps.get(&rid) == Some(&(stamp.epoch, stamp.commit_ts))
-                        {
-                            continue;
-                        }
-                        if current_winner_stamps.contains_key(&rid) {
-                            historical_overlapped_live_row = true;
-                        }
-                        historical
-                            .entry((rid, stamp.epoch, stamp.commit_ts))
-                            .or_insert(row);
                     }
                 }
             }

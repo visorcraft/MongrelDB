@@ -3054,15 +3054,17 @@ fn wave35_uncheckpointed_wal_recovery_streams_without_row_materialization() {
         }
     }
 
-    // Part 1: Shared-WAL recovery over a checkpointed run with un-checkpointed
+    // Part 1: Shared-WAL recovery over a checkpointed >1,024-row run (exercising
+    // multiple 1,024-row `StreamingVisibleRowIds` batches) with un-checkpointed
     // puts, PK updates (tombstone + fresh RowId), and deletes.
     {
         let dir = tempdir().unwrap();
         let db = Database::create(dir.path()).unwrap();
         db.create_table("docs", schema.clone()).unwrap();
-        let mut init_rows = Vec::with_capacity(200);
-        for i in 1..=200i64 {
-            let body = format!("payload_{i}_").repeat(32);
+        let tid = db.table("docs").unwrap().lock().table_id();
+        let mut init_rows = Vec::with_capacity(1_200);
+        for i in 1..=1_200i64 {
+            let body = format!("payload_{i}_").repeat(16);
             init_rows.push(make_row(
                 i,
                 b"active",
@@ -3076,9 +3078,10 @@ fn wave35_uncheckpointed_wal_recovery_streams_without_row_materialization() {
         db.bulk_load("docs", init_rows).unwrap();
         db.checkpoint().unwrap();
 
-        // Append un-checkpointed WAL mutations: update 10 PKs, delete 15 rows,
-        // insert 25 brand-new rows -> expected logical live_count = 200 - 15 + 25 = 210.
-        let delete_rids: Vec<RowId> = (11..=25i64)
+        // Append un-checkpointed WAL mutations: update 50 PKs, delete 80 rows,
+        // insert 70 brand-new rows -> expected logical live_count = 1200 - 80 + 70 = 1190
+        // (1,320 total versions spanning multiple 1,024-row streaming batches).
+        let delete_rids: Vec<RowId> = (51..=130i64)
             .map(|pk| {
                 db.query_for_current_principal(
                     "docs",
@@ -3090,7 +3093,7 @@ fn wave35_uncheckpointed_wal_recovery_streams_without_row_materialization() {
             })
             .collect();
         db.transaction(|txn| {
-            for pk in 1..=10i64 {
+            for pk in 1..=50i64 {
                 txn.put(
                     "docs",
                     make_row(
@@ -3107,7 +3110,7 @@ fn wave35_uncheckpointed_wal_recovery_streams_without_row_materialization() {
             for rid in &delete_rids {
                 txn.delete("docs", *rid)?;
             }
-            for pk in 201..=225i64 {
+            for pk in 1_201..=1_270i64 {
                 txn.put(
                     "docs",
                     make_row(
@@ -3138,8 +3141,14 @@ fn wave35_uncheckpointed_wal_recovery_streams_without_row_materialization() {
             .visible_rows_at_time(Snapshot::unbounded(), i64::MIN)
             .unwrap()
             .len() as u64;
-        assert_eq!(expected, 210);
-        assert_eq!(handle.lock().count(), 210);
+        assert_eq!(expected, 1_190);
+        assert_eq!(handle.lock().count(), 1_190);
+        let table_dir = dir.path().join("tables").join(tid.to_string());
+        let persisted = mongreldb_core::manifest::read(&table_dir, None).unwrap();
+        assert_eq!(
+            persisted.live_count, 1_190,
+            "recovered persisted manifest live_count must match exact multi-batch count"
+        );
         assert!(reopened.check().is_empty());
 
         // Verify updated, deleted, and newly inserted WAL rows are exact.
@@ -3152,23 +3161,23 @@ fn wave35_uncheckpointed_wal_recovery_streams_without_row_materialization() {
             .unwrap();
         assert_eq!(pk5.len(), 1);
         assert_eq!(pk5[0].columns[&2], Value::Bytes(b"updated".to_vec()));
-        let pk15 = reopened
+        let pk75 = reopened
             .query_for_current_principal(
                 "docs",
-                &Query::new().and(Condition::Pk(Value::Int64(15).encode_key())),
+                &Query::new().and(Condition::Pk(Value::Int64(75).encode_key())),
                 None,
             )
             .unwrap();
-        assert!(pk15.is_empty());
-        let pk220 = reopened
+        assert!(pk75.is_empty());
+        let pk1250 = reopened
             .query_for_current_principal(
                 "docs",
-                &Query::new().and(Condition::Pk(Value::Int64(220).encode_key())),
+                &Query::new().and(Condition::Pk(Value::Int64(1_250).encode_key())),
                 None,
             )
             .unwrap();
-        assert_eq!(pk220.len(), 1);
-        assert_eq!(pk220[0].columns[&2], Value::Bytes(b"new".to_vec()));
+        assert_eq!(pk1250.len(), 1);
+        assert_eq!(pk1250[0].columns[&2], Value::Bytes(b"new".to_vec()));
     }
 
     // Part 2: TTL-enabled table with expired rows + un-checkpointed WAL delta:
@@ -3279,6 +3288,13 @@ fn wave35_uncheckpointed_wal_recovery_streams_without_row_materialization() {
             "TTL table un-checkpointed WAL recovery must not materialize full rows (trace={trace})"
         );
         let handle = reopened.table("ttl_docs").unwrap();
+        let ttl_tid = handle.lock().table_id();
+        let ttl_dir = dir.path().join("tables").join(ttl_tid.to_string());
+        let persisted = mongreldb_core::manifest::read(&ttl_dir, None).unwrap();
+        assert_eq!(
+            persisted.live_count, 13,
+            "recovered TTL manifest live_count must directly record logical non-tombstoned rows (13)"
+        );
         // Query-time count excludes wall-clock TTL-expired rows (5 + 2 = 7).
         assert_eq!(handle.lock().count(), 7);
         // Logical non-tombstoned row count includes expired rows (10 + 3 = 13).
@@ -3513,4 +3529,277 @@ fn wave35_uncheckpointed_wal_recovery_streams_without_row_materialization() {
             "corrupted run recovery failure must leave manifest completely unmodified"
         );
     }
+
+    // Part 6 (P1-01 / P2-01): Encrypted database with a plain unindexed
+    // nullable `Bytes` column (encrypted runs omit whole-file SHA-256 and rely
+    // on per-page AES-256-GCM AEAD authentication):
+    // - Valid un-checkpointed WAL recovery MUST succeed without materializing
+    //   full rows (`!trace.row_materialized`).
+    // - Flipping a ciphertext byte inside the unindexed `Bytes` column page
+    //   MUST fail closed during recovery (`MongrelError::Encryption`) and leave
+    //   the table manifest completely unmodified.
+    #[cfg(feature = "encryption")]
+    {
+        let dir = tempdir().unwrap();
+        let pass = "Wave35EncryptPass!123";
+        let enc_schema = Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: pk_flags(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "payload".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty().with(ColumnFlags::NULLABLE),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: Vec::new(),
+            clustered: false,
+            colocation: vec![],
+            constraints: Default::default(),
+        };
+        let make_pseudo_random = |seed: u64, len: usize| -> Vec<u8> {
+            let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15).wrapping_add(1);
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                out.push((x >> 24) as u8);
+            }
+            out
+        };
+
+        let db = Database::create_encrypted(dir.path(), pass).unwrap();
+        db.create_table("blobs", enc_schema).unwrap();
+        let tid = db.table("blobs").unwrap().lock().table_id();
+        db.transaction(|txn| {
+            for i in 1..=20i64 {
+                txn.put(
+                    "blobs",
+                    vec![
+                        (1, Value::Int64(i)),
+                        (2, Value::Bytes(make_pseudo_random(i as u64, 4_096))),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.checkpoint().unwrap();
+
+        // Append un-checkpointed WAL rows and verify valid streaming reopen first.
+        db.transaction(|txn| {
+            for i in 21..=22i64 {
+                txn.put(
+                    "blobs",
+                    vec![
+                        (1, Value::Int64(i)),
+                        (2, Value::Bytes(make_pseudo_random(i as u64, 1_024))),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+
+        let (reopened_ok, enc_trace) =
+            QueryTrace::capture(|| Database::open_encrypted(dir.path(), pass).unwrap());
+        assert!(
+            !enc_trace.row_materialized,
+            "encrypted un-checkpointed WAL recovery must not materialize full rows (trace={enc_trace})"
+        );
+        assert_eq!(reopened_ok.table("blobs").unwrap().lock().count(), 22);
+
+        // Append one more un-checkpointed WAL row so recovery stage is non-empty,
+        // then corrupt a ciphertext byte squarely inside the encrypted `payload`
+        // `Bytes` column page (~80 KiB incompressible ciphertext vs <2 KiB headers/sys).
+        reopened_ok
+            .transaction(|txn| {
+                txn.put(
+                    "blobs",
+                    vec![
+                        (1, Value::Int64(23)),
+                        (2, Value::Bytes(make_pseudo_random(23, 512))),
+                    ],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(reopened_ok);
+
+        let table_dir = dir.path().join("tables").join(tid.to_string());
+        let manifest_path = table_dir.join(mongreldb_core::manifest::MANIFEST_FILENAME);
+        let manifest_before = std::fs::read(&manifest_path).unwrap();
+        let runs_dir = table_dir.join("_runs");
+        let run_path = std::fs::read_dir(&runs_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "sr"))
+            .expect("expected flushed encrypted .sr run");
+        let mut bytes = std::fs::read(&run_path).unwrap();
+        assert!(
+            bytes.len() > 64_000,
+            "encrypted Bytes payload should dominate the run file (len={})",
+            bytes.len()
+        );
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&run_path, &bytes).unwrap();
+
+        let err = Database::open_encrypted(dir.path(), pass)
+            .expect_err("corrupted encrypted Bytes page ciphertext must fail closed");
+        assert!(
+            matches!(err, MongrelError::Decryption(_)),
+            "expected AES-256-GCM Decryption AEAD failure on corrupted Bytes page, got {err:?}"
+        );
+        let manifest_after = std::fs::read(&manifest_path).unwrap();
+        assert_eq!(
+            manifest_before, manifest_after,
+            "corrupted encrypted run recovery failure must leave manifest completely unmodified"
+        );
+    }
+}
+
+/// Wave 3.5 P1-02: clustered table with `history_retention_epochs > 0`
+/// rebuilds intermediate-epoch historical postings via the metadata-first
+/// `only_rids = None` path without losing historical FM visibility or
+/// breaking unchanged live rows.
+#[test]
+fn wave35_clustered_history_retention_metadata_first_rebuild_preserves_intermediate_epochs() {
+    let dir = tempdir().unwrap();
+    let mut schema = wave3_hybrid_schema(4, None, None);
+    schema.clustered = true;
+    for idx in &mut schema.indexes {
+        if idx.kind == IndexKind::Ann {
+            idx.options.ann = Some(AnnOptions {
+                m: 8,
+                ef_construction: 16,
+                ef_search: 16,
+                quantization: AnnQuantization::Dense,
+                ..AnnOptions::default()
+            });
+        }
+    }
+
+    let db = Database::create(dir.path()).unwrap();
+    db.create_table("cdocs", schema).unwrap();
+    db.set_history_retention_epochs(256).unwrap();
+
+    // Commit 1 (epoch 1 > history_floor = 0): insert 50 rows.
+    db.transaction(|txn| {
+        for i in 1..=50i64 {
+            let body = if i == 7 {
+                b"clustered_hist_v1_unique_tok".to_vec()
+            } else {
+                format!("clustered_unchanged_{i}").into_bytes()
+            };
+            txn.put(
+                "cdocs",
+                make_row(
+                    i,
+                    b"active",
+                    b"alice",
+                    unit_vec(4, i as usize),
+                    &[(1, 1.0)],
+                    &body,
+                    1,
+                ),
+            )?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    let (snap_v1, _g1) = db.snapshot();
+    db.checkpoint().unwrap();
+
+    // Commit 2 (epoch 2): overwrite PK=7 in place on the clustered table.
+    db.transaction(|txn| {
+        txn.put(
+            "cdocs",
+            make_row(
+                7,
+                b"active",
+                b"alice",
+                unit_vec(4, 3),
+                &[(1, 2.0)],
+                b"clustered_hist_v2_current_tok",
+                1,
+            ),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+
+    // Force a full cold rebuild from runs under history_retention = 256 (no
+    // explicit pin at epoch 1, only history_floor = 0) by removing global.idx
+    // and reopening.
+    let tid = db.table("cdocs").unwrap().lock().table_id();
+    drop(_g1);
+    drop(db);
+    let idx_path = dir
+        .path()
+        .join("tables")
+        .join(tid.to_string())
+        .join("_idx")
+        .join("global.idx");
+    if idx_path.exists() {
+        std::fs::remove_file(&idx_path).unwrap();
+    }
+    let (db, profile) = OpenProfile::capture(|| Database::open(dir.path()).unwrap());
+    assert!(
+        profile.index_rebuild_from_runs_ns > 0,
+        "reopen without global.idx must trigger rebuild_indexes_from_runs"
+    );
+
+    let hist_v1 = db
+        .query_for_current_principal_at_snapshot(
+            "cdocs",
+            &Query::new().and(Condition::FmContains {
+                column_id: 6,
+                pattern: b"clustered_hist_v1_unique_tok".to_vec(),
+            }),
+            None,
+            snap_v1,
+        )
+        .unwrap();
+    assert_eq!(hist_v1.len(), 1);
+    assert_eq!(hist_v1[0].columns[&1], Value::Int64(7));
+
+    let cur_v1_leak = db
+        .query_for_current_principal(
+            "cdocs",
+            &Query::new().and(Condition::FmContains {
+                column_id: 6,
+                pattern: b"clustered_hist_v1_unique_tok".to_vec(),
+            }),
+            None,
+        )
+        .unwrap();
+    assert!(cur_v1_leak.is_empty());
+
+    let cur_v2 = db
+        .query_for_current_principal(
+            "cdocs",
+            &Query::new().and(Condition::FmContains {
+                column_id: 6,
+                pattern: b"clustered_hist_v2_current_tok".to_vec(),
+            }),
+            None,
+        )
+        .unwrap();
+    assert_eq!(cur_v2.len(), 1);
+    assert_eq!(cur_v2[0].columns[&1], Value::Int64(7));
 }
