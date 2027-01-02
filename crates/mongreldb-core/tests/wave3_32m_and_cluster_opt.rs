@@ -30,10 +30,10 @@ use mongreldb_core::schema::{
 };
 use mongreldb_core::security::{PolicyCommand, RowPolicy, SecurityCatalog, SecurityExpr};
 use mongreldb_core::storage_mode::StorageMode;
-use mongreldb_core::trace::QueryTrace;
+use mongreldb_core::trace::{OpenProfile, QueryTrace};
 use mongreldb_core::{
     CheckpointOptions, Database, Epoch, MongrelError, OpenOptions, Permission, RowId, Snapshot,
-    Value,
+    Table, Value,
 };
 use mongreldb_types::hlc::HlcTimestamp;
 use mongreldb_types::ids::{ClusterId, DatabaseId, NodeId};
@@ -2456,5 +2456,1061 @@ fn p2_2_ann_compaction_deduplicates_intra_layer_base_updates_hnsw_and_diskann() 
             mongreldb_core::index::AnnDistance::Cosine(d) => assert!(d < 1e-4),
             other => panic!("expected Cosine distance, got {other:?}"),
         }
+    }
+}
+
+/// Wave 3.5 Fix A: upgrading a pre-Wave-1 `0.71.1` legacy checkpoint (lacking
+/// `V8_FLAG_CLEAN_SECONDARY_INDEXES`) while `history_retention_epochs > 0` and
+/// an active snapshot pin exist MUST succeed on `db.checkpoint()` when the
+/// non-clustered table has zero actual same-`RowId` reuse (even with normal
+/// PK updates and deletes creating tombstones), restoring fast `DenseHnsw`
+/// exact-vector reuse on reopen while preserving historical snapshot reads.
+#[test]
+fn wave35_legacy_checkpoint_upgrades_under_history_retention_and_pins_when_no_reuse() {
+    let dir = tempdir().unwrap();
+    let mut schema = wave3_hybrid_schema(4, None, None);
+    for idx in &mut schema.indexes {
+        if idx.kind == IndexKind::Ann {
+            idx.options.ann = Some(AnnOptions {
+                m: 8,
+                ef_construction: 16,
+                ef_search: 16,
+                quantization: AnnQuantization::Dense,
+                ..AnnOptions::default()
+            });
+        }
+    }
+
+    let db = Database::create(dir.path()).unwrap();
+    db.create_table("docs", schema.clone()).unwrap();
+    db.set_history_retention_epochs(256).unwrap();
+
+    // Commit 1: insert 3 rows.
+    db.transaction(|txn| {
+        txn.put(
+            "docs",
+            make_row(
+                1,
+                b"active",
+                b"alice",
+                Value::Embedding(vec![1.0, 0.0, 0.0, 0.0]),
+                &[(1, 5.0)],
+                b"alpha_original_tok",
+                1,
+            ),
+        )?;
+        txn.put(
+            "docs",
+            make_row(
+                2,
+                b"active",
+                b"alice",
+                Value::Embedding(vec![0.0, 1.0, 0.0, 0.0]),
+                &[(1, 3.0)],
+                b"beta_deleted_tok",
+                1,
+            ),
+        )?;
+        txn.put(
+            "docs",
+            make_row(
+                3,
+                b"active",
+                b"alice",
+                Value::Embedding(vec![0.0, 0.0, 1.0, 0.0]),
+                &[(1, 2.0)],
+                b"gamma_stable_tok",
+                1,
+            ),
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let (hist_snap, hist_guard) = db.snapshot();
+    db.checkpoint().unwrap();
+
+    // Commit 2: normal PK update on id=1 (allocates a fresh RowId and
+    // tombstones the old RowId) + delete id=2 (zero same-RowId reuse).
+    let rid2 = db
+        .query_for_current_principal(
+            "docs",
+            &Query::new().and(Condition::Pk(Value::Int64(2).encode_key())),
+            None,
+        )
+        .unwrap()[0]
+        .row_id;
+    db.transaction(|txn| {
+        txn.put(
+            "docs",
+            make_row(
+                1,
+                b"active",
+                b"alice",
+                Value::Embedding(vec![0.8, 0.6, 0.0, 0.0]),
+                &[(1, 6.0)],
+                b"alpha_updated_tok",
+                1,
+            ),
+        )?;
+        txn.delete("docs", rid2)?;
+        Ok(())
+    })
+    .unwrap();
+    db.checkpoint().unwrap();
+    drop(hist_guard);
+
+    let (table_id, table_schema) = {
+        let h = db.table("docs").unwrap();
+        let g = h.lock();
+        (g.table_id(), g.schema().clone())
+    };
+    let table_dir = dir.path().join("tables").join(table_id.to_string());
+    let cur_ckpt = mongreldb_core::global_idx::read(&table_dir, table_id, &table_schema, None)
+        .unwrap()
+        .expect("checkpoint must exist");
+    drop(db);
+
+    // Rewrite `global.idx` without `V8_FLAG_CLEAN_SECONDARY_INDEXES` to
+    // simulate a pre-Wave-1 `0.71.1` database with `history_retention = 256`.
+    mongreldb_core::global_idx::write_atomic_v8_legacy_for_test(
+        &table_dir,
+        table_id,
+        table_schema.schema_id,
+        cur_ckpt.epoch_built,
+        mongreldb_core::global_idx::IndexSnapshot {
+            hot: &cur_ckpt.hot,
+            bitmap: &cur_ckpt.bitmap,
+            ann: &cur_ckpt.ann,
+            fm: &cur_ckpt.fm,
+            sparse: &cur_ckpt.sparse,
+            minhash: &cur_ckpt.minhash,
+            learned_range: &cur_ckpt.learned_range,
+        },
+        None,
+    )
+    .unwrap();
+
+    let rerank_req = SearchRequest {
+        must: Vec::new(),
+        retrievers: vec![NamedRetriever {
+            name: "sparse".into(),
+            weight: 1.0,
+            retriever: Retriever::Sparse {
+                column_id: 5,
+                query: vec![(1, 1.0)],
+                k: 5,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: Some(Rerank::ExactVector {
+            embedding_column: 4,
+            query: vec![0.8, 0.6, 0.0, 0.0],
+            metric: VectorMetric::Cosine,
+            candidate_limit: 5,
+            weight: 1.0,
+        }),
+        projection: Some(vec![1]),
+        limit: 5,
+    };
+
+    // Reopen legacy checkpoint: must fail closed before checkpoint upgrade.
+    let reopened = Database::open(dir.path()).unwrap();
+    assert_eq!(reopened.history_retention_epochs(), 256);
+    let (_hits_before, trace_before) = QueryTrace::capture(|| {
+        reopened
+            .search_for_current_principal("docs", &rerank_req)
+            .unwrap()
+    });
+    assert_eq!(
+        trace_before.exact_vector_ann_reused, 0,
+        "legacy unflagged checkpoint must still fail closed on open before upgrade"
+    );
+
+    // Hold an active snapshot pin IN ADDITION to `history_retention = 256` and
+    // run `checkpoint()` - must detect zero actual same-RowId reuse, clear
+    // `reused_nonclustered_row_ids`, and stamp `V8_FLAG_CLEAN_SECONDARY_INDEXES`.
+    let (_pin_snap, pin_guard) = reopened.snapshot();
+    reopened.checkpoint().unwrap();
+    drop(pin_guard);
+    drop(reopened);
+
+    let _upgraded_ckpt =
+        mongreldb_core::global_idx::read(&table_dir, table_id, &table_schema, None)
+            .unwrap()
+            .expect("upgraded checkpoint must exist");
+
+    // Reopen upgraded DB: zero rebuild, fast DenseHnsw exact-vector reuse active
+    // (which requires `V8_FLAG_CLEAN_SECONDARY_INDEXES` on disk), and historical
+    // snapshot still sees pre-update/pre-delete rows!
+    let (upgraded, profile) = OpenProfile::capture(|| Database::open(dir.path()).unwrap());
+    assert_eq!(profile.checkpoint_rejection_reason, None);
+    assert_eq!(profile.index_rebuild_from_runs_ns, 0);
+    assert!(upgraded.check().is_empty());
+
+    let (hits_after, trace_after) = QueryTrace::capture(|| {
+        upgraded
+            .search_for_current_principal("docs", &rerank_req)
+            .unwrap()
+    });
+    assert_eq!(hits_after.len(), 2);
+    assert_eq!(hits_after[0].cells[0].1, Value::Int64(1));
+    assert!(
+        trace_after.exact_vector_ann_reused >= 2,
+        "upgraded checkpoint must restore DenseHnsw exact-vector reuse, trace={trace_after}"
+    );
+
+    let hist_fm = upgraded
+        .query_for_current_principal_at_snapshot(
+            "docs",
+            &Query::new().and(Condition::FmContains {
+                column_id: 6,
+                pattern: b"beta_deleted_tok".to_vec(),
+            }),
+            None,
+            hist_snap,
+        )
+        .unwrap();
+    assert_eq!(
+        hist_fm.len(),
+        1,
+        "historical FM read must still find the row tombstoned after hist_snap"
+    );
+    assert_eq!(hist_fm[0].columns[&1], Value::Int64(2));
+}
+
+/// Wave 3.5 Fix A negative security control: when a non-clustered table has
+/// ACTUAL same-`RowId` reuse (both cross-run and intra-run compacted under
+/// retention pins, as well as tombstone-then-resurrect at the same `RowId`)
+/// while an active pin or `history_retention_epochs > 0` retains the old
+/// version, `checkpoint()` MUST keep `reused_nonclustered_row_ids = true`,
+/// MUST NOT stamp `V8_FLAG_CLEAN_SECONDARY_INDEXES`, and MUST block stale
+/// cross-tenant DenseHnsw/FM/Sparse leakage.
+#[test]
+fn wave35_actual_nonclustered_reuse_under_active_pin_still_fails_closed() {
+    let make_staged_row =
+        |rid: u64, id: i64, emb: Value, sparse: &[(u32, f32)], body: &[u8], owner: &[u8]| Row {
+            row_id: RowId(rid),
+            committed_epoch: Epoch(1),
+            columns: std::collections::HashMap::from([
+                (1, Value::Int64(id)),
+                (2, Value::Bytes(b"active".to_vec())),
+                (3, Value::Bytes(owner.to_vec())),
+                (4, emb),
+                (5, encode_sparse(sparse)),
+                (6, Value::Bytes(body.to_vec())),
+                (7, Value::Int64(1)),
+            ]),
+            deleted: false,
+            commit_ts: None,
+        };
+
+    let rerank_req = SearchRequest {
+        must: Vec::new(),
+        retrievers: vec![NamedRetriever {
+            name: "sparse".into(),
+            weight: 1.0,
+            retriever: Retriever::Sparse {
+                column_id: 5,
+                query: vec![(1, 1.0)],
+                k: 5,
+            },
+        }],
+        fusion: Fusion::ReciprocalRank { constant: 60 },
+        rerank: Some(Rerank::ExactVector {
+            embedding_column: 4,
+            query: vec![1.0, 0.0, 0.0, 0.0],
+            metric: VectorMetric::Cosine,
+            candidate_limit: 5,
+            weight: 1.0,
+        }),
+        projection: Some(vec![1]),
+        limit: 5,
+    };
+
+    // Part 1: live overwrite (Alice@1 -> Bob@2 at RowId(42)) retained across
+    // compaction into a SINGLE multi-version `.sr` run under history_retention + pin.
+    {
+        let dir = tempdir().unwrap();
+        let mut schema = wave3_hybrid_schema(4, None, None);
+        for idx in &mut schema.indexes {
+            if idx.kind == IndexKind::Ann {
+                idx.options.ann = Some(AnnOptions {
+                    m: 8,
+                    ef_construction: 16,
+                    ef_search: 16,
+                    quantization: AnnQuantization::Dense,
+                    ..AnnOptions::default()
+                });
+            }
+        }
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", schema.clone()).unwrap();
+        db.set_history_retention_epochs(256).unwrap();
+        let table_id = db.table("docs").unwrap().lock().table_id();
+
+        let p1 = StagedTxnWrite::Put {
+            table_id,
+            rows: bincode::serialize(&vec![make_staged_row(
+                42,
+                100,
+                Value::Embedding(vec![1.0, 0.0, 0.0, 0.0]),
+                &[(1, 1.0), (77, 9.0)],
+                b"secret_alice_retained_needle",
+                b"alice",
+            )])
+            .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            1,
+            &[p1],
+            HlcTimestamp {
+                physical_micros: 1_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        let (alice_snap, alice_guard) = db.snapshot();
+        db.checkpoint().unwrap();
+
+        let p2 = StagedTxnWrite::Put {
+            table_id,
+            rows: bincode::serialize(&vec![make_staged_row(
+                42,
+                100,
+                Value::Null,
+                &[(1, 1.0)],
+                b"public_bob_overwrite_text",
+                b"bob",
+            )])
+            .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            2,
+            &[p2],
+            HlcTimestamp {
+                physical_micros: 2_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+
+        // Checkpoint compacts r-1.sr + r-2.sr while retaining BOTH Alice@1 and
+        // Bob@2 inside the single compacted run because `alice_guard` +
+        // `history_retention = 256` protect epoch 1!
+        db.checkpoint().unwrap();
+        // Second checkpoint tests intra-run detection when only 1 run exists.
+        db.checkpoint().unwrap();
+
+        let table_dir = dir.path().join("tables").join(table_id.to_string());
+        let on_disk =
+            mongreldb_core::global_idx::read(&table_dir, table_id, &schema, None).unwrap();
+        let cur_epoch = db.visible_epoch().0;
+        assert!(
+            on_disk.as_ref().is_none_or(|c| c.epoch_built < cur_epoch),
+            "checkpoint MUST NOT endorse global.idx at cur_epoch={cur_epoch} while intra-run same-RowId reuse is pinned (built={:?})",
+            on_disk.as_ref().map(|c| c.epoch_built)
+        );
+
+        let (hits, trace) = QueryTrace::capture(|| {
+            db.search_for_current_principal("docs", &rerank_req)
+                .unwrap()
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].exact_rerank_score, None);
+        assert_eq!(
+            trace.exact_vector_ann_reused, 0,
+            "actual intra-run same-RowId reuse must keep DenseHnsw reuse disabled"
+        );
+        let fm_leak = db
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::FmContains {
+                    column_id: 6,
+                    pattern: b"secret_alice_retained_needle".to_vec(),
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(
+            fm_leak.is_empty(),
+            "current query must not leak Alice's retained FM text"
+        );
+
+        // Historical query at Alice's pinned snapshot must still find Alice!
+        let alice_hist = db
+            .query_for_current_principal_at_snapshot(
+                "docs",
+                &Query::new().and(Condition::FmContains {
+                    column_id: 6,
+                    pattern: b"secret_alice_retained_needle".to_vec(),
+                }),
+                None,
+                alice_snap,
+            )
+            .unwrap();
+        assert_eq!(alice_hist.len(), 1);
+        drop(alice_guard);
+        drop(db);
+
+        // Reopen with retention still active: stale global.idx is rejected and
+        // cold rebuild MUST set `reused_nonclustered_row_ids = true` so neither
+        // DenseHnsw nor FM/Sparse leak Alice's retained epoch-1 postings!
+        let reopened = Database::open(dir.path()).unwrap();
+        let (re_hits, re_trace) = QueryTrace::capture(|| {
+            reopened
+                .search_for_current_principal("docs", &rerank_req)
+                .unwrap()
+        });
+        assert_eq!(re_hits.len(), 1);
+        assert_eq!(re_hits[0].exact_rerank_score, None);
+        assert_eq!(re_trace.exact_vector_ann_reused, 0);
+        let re_fm_leak = reopened
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::FmContains {
+                    column_id: 6,
+                    pattern: b"secret_alice_retained_needle".to_vec(),
+                }),
+                None,
+            )
+            .unwrap();
+        assert!(
+            re_fm_leak.is_empty(),
+            "reopened cold rebuild under retention must not leak Alice's retained FM text"
+        );
+        let re_sp_leak = reopened
+            .search_for_current_principal(
+                "docs",
+                &SearchRequest {
+                    must: Vec::new(),
+                    retrievers: vec![NamedRetriever {
+                        name: "sparse".into(),
+                        weight: 1.0,
+                        retriever: Retriever::Sparse {
+                            column_id: 5,
+                            query: vec![(77, 1.0)],
+                            k: 5,
+                        },
+                    }],
+                    fusion: Fusion::ReciprocalRank { constant: 60 },
+                    rerank: None,
+                    projection: Some(vec![1]),
+                    limit: 5,
+                },
+            )
+            .unwrap();
+        assert!(
+            re_sp_leak.is_empty(),
+            "reopened cold rebuild under retention must not leak Alice's retained Sparse term 77"
+        );
+        // Historical query at Alice's snapshot after reopen must STILL see Alice!
+        let re_alice_hist = reopened
+            .query_for_current_principal_at_snapshot(
+                "docs",
+                &Query::new().and(Condition::FmContains {
+                    column_id: 6,
+                    pattern: b"secret_alice_retained_needle".to_vec(),
+                }),
+                None,
+                alice_snap,
+            )
+            .unwrap();
+        assert_eq!(re_alice_hist.len(), 1);
+    }
+
+    // Part 2: delete + resurrect at same RowId(42) (tombstone superseded by
+    // live row) with retention active MUST also be detected as actual reuse!
+    {
+        let dir = tempdir().unwrap();
+        let mut schema = wave3_hybrid_schema(4, None, None);
+        for idx in &mut schema.indexes {
+            if idx.kind == IndexKind::Ann {
+                idx.options.ann = Some(AnnOptions {
+                    m: 8,
+                    ef_construction: 16,
+                    ef_search: 16,
+                    quantization: AnnQuantization::Dense,
+                    ..AnnOptions::default()
+                });
+            }
+        }
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", schema.clone()).unwrap();
+        let table_id = db.table("docs").unwrap().lock().table_id();
+
+        let p1 = StagedTxnWrite::Put {
+            table_id,
+            rows: bincode::serialize(&vec![make_staged_row(
+                42,
+                100,
+                Value::Embedding(vec![1.0, 0.0, 0.0, 0.0]),
+                &[(1, 1.0)],
+                b"alice_pre_delete",
+                b"alice",
+            )])
+            .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            1,
+            &[p1],
+            HlcTimestamp {
+                physical_micros: 1_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+
+        // Delete RowId(42) at epoch 2; turn on history retention BEFORE
+        // resurrection so the tombstone stays retained across compaction.
+        let del = StagedTxnWrite::Delete {
+            table_id,
+            row_ids: vec![42],
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            2,
+            &[del],
+            HlcTimestamp {
+                physical_micros: 2_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        db.set_history_retention_epochs(256).unwrap();
+        let (_del_snap, del_guard) = db.snapshot();
+        db.checkpoint().unwrap();
+
+        // Resurrect RowId(42) as Bob with NULL embedding.
+        let p3 = StagedTxnWrite::Put {
+            table_id,
+            rows: bincode::serialize(&vec![make_staged_row(
+                42,
+                200,
+                Value::Null,
+                &[(1, 1.0)],
+                b"bob_resurrected",
+                b"bob",
+            )])
+            .unwrap(),
+        }
+        .encode()
+        .unwrap();
+        db.apply_staged_txn_writes(
+            3,
+            &[p3],
+            HlcTimestamp {
+                physical_micros: 3_000_000,
+                logical: 0,
+                node_tiebreaker: 1,
+            },
+        )
+        .unwrap();
+        db.checkpoint().unwrap();
+
+        let (hits, trace) = QueryTrace::capture(|| {
+            db.search_for_current_principal("docs", &rerank_req)
+                .unwrap()
+        });
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].cells[0].1, Value::Int64(200));
+        assert_eq!(hits[0].exact_rerank_score, None);
+        assert_eq!(
+            trace.exact_vector_ann_reused, 0,
+            "tombstone + same-RowId resurrection under active pin must fail closed"
+        );
+        drop(del_guard);
+    }
+}
+
+/// Wave 3.5 Fix B: un-checkpointed WAL recovery (shared WAL on `Database::open`,
+/// TTL-enabled tables, standalone `Table::open` private WAL, and
+/// `ClusterReplica`) MUST validate existing runs page-by-page and compute
+/// exact `live_count` via streaming `SYS_*` metadata without materializing
+/// full rows into RAM, while still failing closed on any corrupted `.sr` run.
+#[test]
+fn wave35_uncheckpointed_wal_recovery_streams_without_row_materialization() {
+    let mut schema = wave3_hybrid_schema(16, None, None);
+    for idx in &mut schema.indexes {
+        if idx.kind == IndexKind::Ann {
+            idx.options.ann = Some(AnnOptions {
+                m: 8,
+                ef_construction: 16,
+                ef_search: 16,
+                quantization: AnnQuantization::Dense,
+                ..AnnOptions::default()
+            });
+        }
+    }
+
+    // Part 1: Shared-WAL recovery over a checkpointed run with un-checkpointed
+    // puts, PK updates (tombstone + fresh RowId), and deletes.
+    {
+        let dir = tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", schema.clone()).unwrap();
+        let mut init_rows = Vec::with_capacity(200);
+        for i in 1..=200i64 {
+            let body = format!("payload_{i}_").repeat(32);
+            init_rows.push(make_row(
+                i,
+                b"active",
+                b"alice",
+                unit_vec(16, i as usize),
+                &[(1, 1.0), ((i % 32 + 2) as u32, 2.0)],
+                body.as_bytes(),
+                1,
+            ));
+        }
+        db.bulk_load("docs", init_rows).unwrap();
+        db.checkpoint().unwrap();
+
+        // Append un-checkpointed WAL mutations: update 10 PKs, delete 15 rows,
+        // insert 25 brand-new rows -> expected logical live_count = 200 - 15 + 25 = 210.
+        let delete_rids: Vec<RowId> = (11..=25i64)
+            .map(|pk| {
+                db.query_for_current_principal(
+                    "docs",
+                    &Query::new().and(Condition::Pk(Value::Int64(pk).encode_key())),
+                    None,
+                )
+                .unwrap()[0]
+                    .row_id
+            })
+            .collect();
+        db.transaction(|txn| {
+            for pk in 1..=10i64 {
+                txn.put(
+                    "docs",
+                    make_row(
+                        pk,
+                        b"updated",
+                        b"alice",
+                        unit_vec(16, (pk + 3) as usize),
+                        &[(1, 3.0)],
+                        b"updated_wal_row",
+                        1,
+                    ),
+                )?;
+            }
+            for rid in &delete_rids {
+                txn.delete("docs", *rid)?;
+            }
+            for pk in 201..=225i64 {
+                txn.put(
+                    "docs",
+                    make_row(
+                        pk,
+                        b"new",
+                        b"alice",
+                        unit_vec(16, pk as usize),
+                        &[(1, 4.0)],
+                        b"fresh_wal_row",
+                        1,
+                    ),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Close WITHOUT checkpointing so reopen replays shared WAL!
+        drop(db);
+
+        let (reopened, trace) = QueryTrace::capture(|| Database::open(dir.path()).unwrap());
+        assert!(
+            !trace.row_materialized,
+            "Wave 3.5 Fix B: un-checkpointed shared-WAL recovery must not materialize full rows (trace={trace})"
+        );
+        let handle = reopened.table("docs").unwrap();
+        let expected = handle
+            .lock()
+            .visible_rows_at_time(Snapshot::unbounded(), i64::MIN)
+            .unwrap()
+            .len() as u64;
+        assert_eq!(expected, 210);
+        assert_eq!(handle.lock().count(), 210);
+        assert!(reopened.check().is_empty());
+
+        // Verify updated, deleted, and newly inserted WAL rows are exact.
+        let pk5 = reopened
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::Pk(Value::Int64(5).encode_key())),
+                None,
+            )
+            .unwrap();
+        assert_eq!(pk5.len(), 1);
+        assert_eq!(pk5[0].columns[&2], Value::Bytes(b"updated".to_vec()));
+        let pk15 = reopened
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::Pk(Value::Int64(15).encode_key())),
+                None,
+            )
+            .unwrap();
+        assert!(pk15.is_empty());
+        let pk220 = reopened
+            .query_for_current_principal(
+                "docs",
+                &Query::new().and(Condition::Pk(Value::Int64(220).encode_key())),
+                None,
+            )
+            .unwrap();
+        assert_eq!(pk220.len(), 1);
+        assert_eq!(pk220[0].columns[&2], Value::Bytes(b"new".to_vec()));
+    }
+
+    // Part 2: TTL-enabled table with expired rows + un-checkpointed WAL delta:
+    // recovery must not materialize full rows AND `live_count` / `count()`
+    // semantics stay exact (logical count in manifest, wall-clock expiry at query time).
+    {
+        let dir = tempdir().unwrap();
+        let ttl_schema = Schema {
+            schema_id: 1,
+            columns: vec![
+                ColumnDef {
+                    id: 1,
+                    name: "id".into(),
+                    ty: TypeId::Int64,
+                    flags: pk_flags(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 2,
+                    name: "ts".into(),
+                    ty: TypeId::TimestampNanos,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+                ColumnDef {
+                    id: 3,
+                    name: "body".into(),
+                    ty: TypeId::Bytes,
+                    flags: ColumnFlags::empty(),
+                    default_value: None,
+                    embedding_source: None,
+                },
+            ],
+            indexes: Vec::new(),
+            clustered: false,
+            colocation: vec![],
+            constraints: Default::default(),
+        };
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("ttl_docs", ttl_schema).unwrap();
+        // Insert 5 rows with old timestamps (ts = 1) + 5 far-future rows (ts = i64::MAX / 2),
+        // checkpoint them into `r-1.sr`, then enable TTL so 5 rows inside `r-1.sr` are
+        // wall-clock expired while remaining physically present in the run.
+        let far_future = i64::MAX / 2;
+        db.transaction(|txn| {
+            for i in 1..=5i64 {
+                txn.put(
+                    "ttl_docs",
+                    vec![
+                        (1, Value::Int64(i)),
+                        (2, Value::Int64(1)),
+                        (3, Value::Bytes(vec![b'x'; 256])),
+                    ],
+                )?;
+            }
+            for i in 6..=10i64 {
+                txn.put(
+                    "ttl_docs",
+                    vec![
+                        (1, Value::Int64(i)),
+                        (2, Value::Int64(far_future)),
+                        (3, Value::Bytes(vec![b'y'; 256])),
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.checkpoint().unwrap();
+        db.set_table_ttl("ttl_docs", "ts", 1_000).unwrap();
+
+        // Un-checkpointed WAL delta: insert 2 fresh far-future rows + 1 expired row.
+        db.transaction(|txn| {
+            txn.put(
+                "ttl_docs",
+                vec![
+                    (1, Value::Int64(11)),
+                    (2, Value::Int64(far_future)),
+                    (3, Value::Bytes(b"fresh_live".to_vec())),
+                ],
+            )?;
+            txn.put(
+                "ttl_docs",
+                vec![
+                    (1, Value::Int64(12)),
+                    (2, Value::Int64(far_future)),
+                    (3, Value::Bytes(b"fresh_live_2".to_vec())),
+                ],
+            )?;
+            txn.put(
+                "ttl_docs",
+                vec![
+                    (1, Value::Int64(13)),
+                    (2, Value::Int64(1)),
+                    (3, Value::Bytes(b"fresh_expired".to_vec())),
+                ],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+
+        let (reopened, trace) = QueryTrace::capture(|| Database::open(dir.path()).unwrap());
+        assert!(
+            !trace.row_materialized,
+            "TTL table un-checkpointed WAL recovery must not materialize full rows (trace={trace})"
+        );
+        let handle = reopened.table("ttl_docs").unwrap();
+        // Query-time count excludes wall-clock TTL-expired rows (5 + 2 = 7).
+        assert_eq!(handle.lock().count(), 7);
+        // Logical non-tombstoned row count includes expired rows (10 + 3 = 13).
+        let logical = handle
+            .lock()
+            .visible_rows_at_time(Snapshot::unbounded(), i64::MIN)
+            .unwrap()
+            .len();
+        assert_eq!(logical, 13);
+    }
+
+    // Part 3: Standalone `Table::open` private-WAL recovery (`recovered_manifest_dirty`).
+    {
+        let dir = tempdir().unwrap();
+        let mut table = Table::create(dir.path(), schema.clone(), 1).unwrap();
+        for i in 1..=20i64 {
+            table
+                .put(make_row(
+                    i,
+                    b"base",
+                    b"alice",
+                    unit_vec(16, i as usize),
+                    &[(1, 1.0)],
+                    b"standalone_base",
+                    1,
+                ))
+                .unwrap();
+        }
+        table.commit().unwrap();
+        table.force_flush().unwrap();
+        for i in 21..=25i64 {
+            table
+                .put(make_row(
+                    i,
+                    b"wal",
+                    b"alice",
+                    unit_vec(16, i as usize),
+                    &[(1, 2.0)],
+                    b"standalone_wal",
+                    1,
+                ))
+                .unwrap();
+        }
+        table.commit().unwrap();
+        drop(table);
+
+        let (reopened, trace) = QueryTrace::capture(|| Table::open(dir.path()).unwrap());
+        assert!(
+            !trace.row_materialized,
+            "standalone Table::open WAL recovery must not materialize full rows (trace={trace})"
+        );
+        assert_eq!(reopened.count(), 25);
+    }
+
+    // Part 4: ClusterReplica un-checkpointed WAL recovery streams cleanly.
+    {
+        let dir = tempdir().unwrap();
+        let cluster_id = ClusterId::from_bytes([0x35; 16]);
+        let node_id = NodeId::from_bytes([0x36; 16]);
+        let database_id = DatabaseId::from_bytes([0x37; 16]);
+        let mode = StorageMode::ClusterReplica {
+            cluster_id,
+            node_id,
+            database_id,
+        };
+        let replica =
+            Database::create_cluster_replica(dir.path(), cluster_id, node_id, database_id).unwrap();
+        let cat = replica.catalog_snapshot();
+        let create = CatalogCommandRecord::next(
+            &cat,
+            CatalogCommand::CreateTable {
+                name: "docs".into(),
+                schema: schema.clone(),
+                created_epoch: 1,
+            },
+        );
+        replica.apply_replicated_catalog_command(&create).unwrap();
+        let tid = replica.table("docs").unwrap().lock().table_id();
+        let mut base_rows = Vec::new();
+        for i in 1..=20u64 {
+            base_rows.push(Row {
+                row_id: RowId(i),
+                committed_epoch: Epoch(2),
+                columns: std::collections::HashMap::from([
+                    (1, Value::Int64(i as i64)),
+                    (2, Value::Bytes(b"rep".to_vec())),
+                    (3, Value::Bytes(b"alice".to_vec())),
+                    (4, unit_vec(16, i as usize)),
+                    (5, encode_sparse(&[(1, 1.0)])),
+                    (6, Value::Bytes(b"replica_base".to_vec())),
+                    (7, Value::Int64(1)),
+                ]),
+                deleted: false,
+                commit_ts: None,
+            });
+        }
+        let put_base = StagedTxnWrite::Put {
+            table_id: tid,
+            rows: bincode::serialize(&base_rows).unwrap(),
+        }
+        .encode()
+        .unwrap();
+        replica
+            .apply_staged_txn_writes(
+                2,
+                &[put_base],
+                HlcTimestamp {
+                    physical_micros: 2_000_000,
+                    logical: 0,
+                    node_tiebreaker: 1,
+                },
+            )
+            .unwrap();
+        // Clean close flushes committed ClusterReplica rows into a durable `.sr` run.
+        replica.close().unwrap();
+        drop(replica);
+        let replica = Database::open_cluster_replica(dir.path(), &mode).unwrap();
+
+        // Un-checkpointed replicated WAL put (5 new rows) + drop without close().
+        let mut wal_rows = Vec::new();
+        for i in 21..=25u64 {
+            wal_rows.push(Row {
+                row_id: RowId(i),
+                committed_epoch: Epoch(3),
+                columns: std::collections::HashMap::from([
+                    (1, Value::Int64(i as i64)),
+                    (2, Value::Bytes(b"rep_wal".to_vec())),
+                    (3, Value::Bytes(b"alice".to_vec())),
+                    (4, unit_vec(16, i as usize)),
+                    (5, encode_sparse(&[(1, 2.0)])),
+                    (6, Value::Bytes(b"replica_wal".to_vec())),
+                    (7, Value::Int64(1)),
+                ]),
+                deleted: false,
+                commit_ts: None,
+            });
+        }
+        let put_wal = StagedTxnWrite::Put {
+            table_id: tid,
+            rows: bincode::serialize(&wal_rows).unwrap(),
+        }
+        .encode()
+        .unwrap();
+        replica
+            .apply_staged_txn_writes(
+                3,
+                &[put_wal],
+                HlcTimestamp {
+                    physical_micros: 3_000_000,
+                    logical: 0,
+                    node_tiebreaker: 1,
+                },
+            )
+            .unwrap();
+        drop(replica);
+
+        let (reopened, trace) =
+            QueryTrace::capture(|| Database::open_cluster_replica(dir.path(), &mode).unwrap());
+        assert!(
+            !trace.row_materialized,
+            "ClusterReplica un-checkpointed WAL recovery must not materialize full rows (trace={trace})"
+        );
+        assert_eq!(reopened.table("docs").unwrap().lock().count(), 25);
+        assert!(reopened.check().is_empty());
+    }
+
+    // Part 5: Negative corruption control: a corrupted `.sr` run combined with
+    // un-checkpointed WAL records MUST fail closed and leave manifest untouched.
+    {
+        let dir = tempdir().unwrap();
+        let db = Database::create(dir.path()).unwrap();
+        db.create_table("docs", schema).unwrap();
+        let tid = db.table("docs").unwrap().lock().table_id();
+        db.transaction(|txn| {
+            for i in 1..=10i64 {
+                txn.put(
+                    "docs",
+                    make_row(
+                        i,
+                        b"ok",
+                        b"alice",
+                        unit_vec(16, i as usize),
+                        &[(1, 1.0)],
+                        b"corrupt_test_base",
+                        1,
+                    ),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.checkpoint().unwrap();
+
+        db.transaction(|txn| {
+            txn.put(
+                "docs",
+                make_row(
+                    11,
+                    b"wal",
+                    b"alice",
+                    unit_vec(16, 11),
+                    &[(1, 2.0)],
+                    b"corrupt_test_wal",
+                    1,
+                ),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        drop(db);
+
+        let table_dir = dir.path().join("tables").join(tid.to_string());
+        let manifest_path = table_dir.join(mongreldb_core::manifest::MANIFEST_FILENAME);
+        let manifest_before = std::fs::read(&manifest_path).unwrap();
+        let runs_dir = table_dir.join("_runs");
+        let run_path = std::fs::read_dir(&runs_dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|ext| ext == "sr"))
+            .expect("expected flushed .sr run");
+        let mut bytes = std::fs::read(&run_path).unwrap();
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&run_path, &bytes).unwrap();
+
+        let err = Database::open(dir.path()).expect_err("corrupted .sr run must fail closed");
+        let _ = err;
+        let manifest_after = std::fs::read(&manifest_path).unwrap();
+        assert_eq!(
+            manifest_before, manifest_after,
+            "corrupted run recovery failure must leave manifest completely unmodified"
+        );
     }
 }

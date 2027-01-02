@@ -19391,9 +19391,9 @@ fn recover_shared_wal(
         t.recover_apply(ops)?;
         // The WAL can be newer than the copied/persisted manifest after a
         // crash or replication apply. Rebuild O(1) count metadata from the
-        // recovered state before endorsing the commit epoch in the manifest.
-        let rows = t.visible_rows(Snapshot::unbounded())?;
-        t.live_count = rows.len() as u64;
+        // recovered state via streaming `SYS_*` metadata without materializing
+        // user-column payloads before endorsing the commit epoch in the manifest.
+        t.live_count = t.count_logical_live_rows_streaming(Snapshot::unbounded())?;
         // Recovery can replay older row commits while a newer spilled run is
         // already linked by the copied manifest. Never move that manifest's
         // epoch behind its existing run references.
@@ -19499,9 +19499,10 @@ fn validate_recovery_table_stages(
                 reason: format!("recovery stage references unmounted table {table_id}"),
             })?;
         let table = handle.lock();
-        // Force all existing immutable runs through their integrity/decode path
-        // before any other table manifest can be changed.
-        table.visible_rows(Snapshot::unbounded())?;
+        // Force all existing immutable runs through their streaming page
+        // integrity/decode path before any other table manifest can be changed,
+        // without materializing full rows into RAM.
+        table.validate_existing_runs_for_recovery()?;
         for op in ops {
             if let RecoveryOp::Put(rows) = op {
                 for row in rows {

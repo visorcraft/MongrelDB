@@ -285,6 +285,53 @@ impl MutableRun {
         by_row
     }
 
+    /// Visit every stored version's metadata across frozen + active PMAs in
+    /// physical write order (oldest first) without cloning full `Row` payloads.
+    pub(crate) fn for_each_version_meta(
+        &self,
+        mut visit: impl FnMut(RowId, Epoch, Option<mongreldb_types::hlc::HlcTimestamp>, bool),
+    ) {
+        for pma in self
+            .frozen
+            .iter()
+            .map(|segment| &segment.pma)
+            .chain(std::iter::once(&self.active.pma))
+        {
+            for ((_rid, _epoch), row) in pma.iter() {
+                visit(row.row_id, row.committed_epoch, row.commit_ts, row.deleted);
+            }
+        }
+    }
+
+    /// Visit every stored version whose `committed_epoch >= min_epoch` in
+    /// physical write order (oldest first), optionally filtered to `only_rids`.
+    pub(crate) fn for_each_version_since_epoch(
+        &self,
+        min_epoch: Epoch,
+        only_rids: Option<&std::collections::HashSet<RowId>>,
+        mut visit: impl FnMut(Row),
+    ) {
+        if only_rids.is_some_and(|set| set.is_empty()) {
+            return;
+        }
+        for pma in self
+            .frozen
+            .iter()
+            .map(|segment| &segment.pma)
+            .chain(std::iter::once(&self.active.pma))
+        {
+            for ((_rid, _epoch), row) in pma.iter() {
+                if row.committed_epoch < min_epoch {
+                    continue;
+                }
+                if only_rids.is_some_and(|set| !set.contains(&row.row_id)) {
+                    continue;
+                }
+                visit(row.clone());
+            }
+        }
+    }
+
     /// Borrowing ordered iterator over the newest visible version of each
     /// `RowId` under `snapshot` (including tombstones). Mirrors
     /// [`Self::newest_visible_map`] but never clones the row bytes — the

@@ -711,6 +711,53 @@ impl Memtable {
         by_row
     }
 
+    /// Visit every stored version's metadata across frozen + active segments in
+    /// physical write order (oldest first) without cloning full `Row` payloads.
+    pub(crate) fn for_each_version_meta(
+        &self,
+        mut visit: impl FnMut(RowId, Epoch, Option<mongreldb_types::hlc::HlcTimestamp>, bool),
+    ) {
+        for segment in self
+            .frozen
+            .iter()
+            .map(|segment| &segment.tree)
+            .chain(std::iter::once(&self.active.tree))
+        {
+            for row in segment.leaf_versions_iter() {
+                visit(row.row_id, row.committed_epoch, row.commit_ts, row.deleted);
+            }
+        }
+    }
+
+    /// Visit every stored version whose `committed_epoch >= min_epoch` in
+    /// physical write order (oldest first), optionally filtered to `only_rids`.
+    pub(crate) fn for_each_version_since_epoch(
+        &self,
+        min_epoch: Epoch,
+        only_rids: Option<&std::collections::HashSet<RowId>>,
+        mut visit: impl FnMut(Row),
+    ) {
+        if only_rids.is_some_and(|set| set.is_empty()) {
+            return;
+        }
+        for segment in self
+            .frozen
+            .iter()
+            .map(|segment| &segment.tree)
+            .chain(std::iter::once(&self.active.tree))
+        {
+            for row in segment.leaf_versions_iter() {
+                if row.committed_epoch < min_epoch {
+                    continue;
+                }
+                if only_rids.is_some_and(|set| !set.contains(&row.row_id)) {
+                    continue;
+                }
+                visit(row.into_owned());
+            }
+        }
+    }
+
     pub fn newest_visible_iter<'a>(
         &'a self,
         snapshot: &Snapshot,

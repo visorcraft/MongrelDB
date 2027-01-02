@@ -5203,8 +5203,7 @@ impl Table {
             }
         }
         if recovered_manifest_dirty {
-            let rows = db.visible_rows(Snapshot::unbounded())?;
-            db.live_count = rows.len() as u64;
+            db.live_count = db.count_logical_live_rows_streaming(Snapshot::unbounded())?;
             db.persist_manifest(Epoch(recovered_epoch))?;
         }
 
@@ -5766,6 +5765,55 @@ impl Table {
         let ttl_now = unix_nanos_now();
         let mut scanned = 0_usize;
         let mut winners: HashMap<RowId, (VersionStamp, Row)> = HashMap::new();
+        // Track actual same-RowId reuse across EVERY raw stored version
+        // (including multi-version runs compacted under retention pins,
+        // mutable_run, and memtable) for non-clustered tables. A clean
+        // non-clustered table allocates each RowId once and optionally
+        // tombstones it once; actual reuse occurs iff any RowId has >= 2
+        // live versions or a tombstone superseded by a live version.
+        struct NonClusteredReuseState {
+            live_count: u8,
+            saw_tombstone: bool,
+            best_stamp: VersionStamp,
+            best_deleted: bool,
+        }
+        let mut reuse_states: HashMap<RowId, NonClusteredReuseState> = HashMap::new();
+        let mut observed_actual_nonclustered_reuse = false;
+        let record_raw_version = |rid: RowId,
+                                  epoch: Epoch,
+                                  commit_ts: Option<HlcTimestamp>,
+                                  deleted: bool,
+                                  reuse_states: &mut HashMap<RowId, NonClusteredReuseState>,
+                                  observed_reuse: &mut bool| {
+            let stamp = VersionStamp { epoch, commit_ts };
+            reuse_states
+                .entry(rid)
+                .and_modify(|state| {
+                    if deleted {
+                        state.saw_tombstone = true;
+                    } else {
+                        state.live_count = state.live_count.saturating_add(1);
+                    }
+                    if crate::epoch::version_supersedes(
+                        stamp.epoch,
+                        stamp.commit_ts,
+                        state.best_stamp.epoch,
+                        state.best_stamp.commit_ts,
+                    ) {
+                        state.best_stamp = stamp;
+                        state.best_deleted = deleted;
+                    }
+                    if state.live_count >= 2 {
+                        *observed_reuse = true;
+                    }
+                })
+                .or_insert(NonClusteredReuseState {
+                    live_count: u8::from(!deleted),
+                    saw_tombstone: deleted,
+                    best_stamp: stamp,
+                    best_deleted: deleted,
+                });
+        };
         let fold =
             |row: Row, winners: &mut HashMap<RowId, (VersionStamp, Row)>, scanned: &mut usize| {
                 *scanned += 1;
@@ -5794,6 +5842,26 @@ impl Table {
                 control.checkpoint()?;
             }
             let mut reader = self.open_reader(rr.run_id)?;
+            if !self.schema.clustered {
+                let mut meta_scanned = 0_usize;
+                reader.for_each_system(|rid, epoch, commit_ts, deleted| {
+                    if meta_scanned.is_multiple_of(256) {
+                        if let Some(control) = control {
+                            control.checkpoint()?;
+                        }
+                    }
+                    meta_scanned += 1;
+                    record_raw_version(
+                        rid,
+                        epoch,
+                        commit_ts,
+                        deleted,
+                        &mut reuse_states,
+                        &mut observed_actual_nonclustered_reuse,
+                    );
+                    Ok(())
+                })?;
+            }
             for row in reader.visible_versions_at(snapshot)? {
                 if scanned.is_multiple_of(256) {
                     if let Some(control) = control {
@@ -5805,6 +5873,19 @@ impl Table {
                 // lets the merge decide the final state per RowId.
                 fold(row, &mut winners, &mut scanned);
             }
+        }
+        if !self.schema.clustered {
+            self.mutable_run
+                .for_each_version_meta(|rid, epoch, commit_ts, deleted| {
+                    record_raw_version(
+                        rid,
+                        epoch,
+                        commit_ts,
+                        deleted,
+                        &mut reuse_states,
+                        &mut observed_actual_nonclustered_reuse,
+                    );
+                });
         }
         for (index, row) in self
             .mutable_run
@@ -5818,6 +5899,27 @@ impl Table {
                 }
             }
             fold(row, &mut winners, &mut scanned);
+        }
+        if !self.schema.clustered {
+            self.memtable
+                .for_each_version_meta(|rid, epoch, commit_ts, deleted| {
+                    record_raw_version(
+                        rid,
+                        epoch,
+                        commit_ts,
+                        deleted,
+                        &mut reuse_states,
+                        &mut observed_actual_nonclustered_reuse,
+                    );
+                });
+            if !observed_actual_nonclustered_reuse
+                && reuse_states
+                    .values()
+                    .any(|state| state.saw_tombstone && !state.best_deleted)
+            {
+                observed_actual_nonclustered_reuse = true;
+            }
+            drop(reuse_states);
         }
         for (index, row) in self
             .memtable
@@ -5866,6 +5968,7 @@ impl Table {
         let mut pending_rids: Vec<RowId> = Vec::new();
         let visible_epoch = self.epoch.visible();
         let mut any_dropped_at_current = false;
+        let mut dropped_at_current_rids: HashSet<RowId> = HashSet::new();
         for (rid, (stamp, row)) in &winners {
             if self.pending_private_mutations && stamp.epoch > visible_epoch {
                 pending_rids.push(*rid);
@@ -5874,11 +5977,17 @@ impl Table {
                 // Tombstone: nothing to index. Anything that was about to be
                 // promoted under this rid is suppressed by the merge above.
                 any_dropped_at_current = true;
+                if track_current_stamps {
+                    dropped_at_current_rids.insert(*rid);
+                }
                 continue;
             }
             if !pin_epochs.is_empty() {
                 if self.row_expired_at(row, ttl_now) {
                     any_dropped_at_current = true;
+                    if track_current_stamps {
+                        dropped_at_current_rids.insert(*rid);
+                    }
                 }
                 if track_current_stamps {
                     current_winner_stamps.insert(*rid, (stamp.epoch, stamp.commit_ts));
@@ -5902,9 +6011,12 @@ impl Table {
         // winners so every ANN backend (HNSW/DiskANN/PQ/IVF) keeps each live
         // row's CURRENT vector as its latest representative, while deleted
         // rows still retain their newest historical vector for pinned readers.
+        let mut historical_overlapped_live_row = false;
         if has_non_bitmap_secondary
             && !pin_epochs.is_empty()
-            && (any_dropped_at_current || self.schema.clustered || self.reused_nonclustered_row_ids)
+            && (any_dropped_at_current
+                || self.schema.clustered
+                || observed_actual_nonclustered_reuse)
         {
             type HistoricalKey = (RowId, Epoch, Option<HlcTimestamp>);
             let mut historical: HashMap<HistoricalKey, Row> = HashMap::new();
@@ -5944,9 +6056,89 @@ impl Table {
                     if current_winner_stamps.get(&rid) == Some(&(stamp.epoch, stamp.commit_ts)) {
                         continue;
                     }
+                    if current_winner_stamps.contains_key(&rid) {
+                        historical_overlapped_live_row = true;
+                    }
                     historical
                         .entry((rid, stamp.epoch, stamp.commit_ts))
                         .or_insert(row);
+                }
+            }
+            // When history retention is enabled (`history_floor = Some(floor)`),
+            // readers may time-travel to ANY epoch in `[floor ..= current_epoch]`,
+            // not only the boundary `floor`. A row born at `e1 > floor` and
+            // tombstoned/superseded at `e2 <= current_epoch` is invisible at both
+            // `floor` and `current_epoch`, yet visible at `e1`. Restore every
+            // epoch-winning live version with `committed_epoch >= floor` in one
+            // bounded pass (filtering to `dropped_at_current_rids` when the
+            // non-clustered table has proven zero same-RowId reuse).
+            if let Some(floor) = self.snapshots.history_floor(self.current_epoch()) {
+                let only_rids = if !self.schema.clustered && !observed_actual_nonclustered_reuse {
+                    Some(&dropped_at_current_rids)
+                } else {
+                    None
+                };
+                if only_rids.is_none_or(|set| !set.is_empty()) {
+                    let mut by_rid_epoch: HashMap<(RowId, Epoch), (VersionStamp, Row)> =
+                        HashMap::new();
+                    let fold_epoch =
+                        |row: Row, map: &mut HashMap<(RowId, Epoch), (VersionStamp, Row)>| {
+                            let stamp = VersionStamp {
+                                epoch: row.committed_epoch,
+                                commit_ts: row.commit_ts,
+                            };
+                            map.entry((row.row_id, row.committed_epoch))
+                                .and_modify(|entry| {
+                                    if crate::epoch::version_supersedes(
+                                        stamp.epoch,
+                                        stamp.commit_ts,
+                                        entry.0.epoch,
+                                        entry.0.commit_ts,
+                                    ) {
+                                        *entry = (stamp, row.clone());
+                                    }
+                                })
+                                .or_insert((stamp, row));
+                        };
+                    let mut hist_scanned = 0_usize;
+                    for rr in self.run_refs.clone() {
+                        if let Some(control) = control {
+                            control.checkpoint()?;
+                        }
+                        let mut reader = self.open_reader(rr.run_id)?;
+                        for row in reader.versions_since_epoch(floor, only_rids)? {
+                            if hist_scanned.is_multiple_of(256) {
+                                if let Some(control) = control {
+                                    control.checkpoint()?;
+                                }
+                            }
+                            hist_scanned += 1;
+                            fold_epoch(row, &mut by_rid_epoch);
+                        }
+                    }
+                    self.mutable_run
+                        .for_each_version_since_epoch(floor, only_rids, |row| {
+                            fold_epoch(row, &mut by_rid_epoch);
+                        });
+                    self.memtable
+                        .for_each_version_since_epoch(floor, only_rids, |row| {
+                            fold_epoch(row, &mut by_rid_epoch);
+                        });
+                    for ((rid, _), (stamp, row)) in by_rid_epoch {
+                        if row.deleted || self.row_expired_at(&row, ttl_now) {
+                            continue;
+                        }
+                        if current_winner_stamps.get(&rid) == Some(&(stamp.epoch, stamp.commit_ts))
+                        {
+                            continue;
+                        }
+                        if current_winner_stamps.contains_key(&rid) {
+                            historical_overlapped_live_row = true;
+                        }
+                        historical
+                            .entry((rid, stamp.epoch, stamp.commit_ts))
+                            .or_insert(row);
+                    }
                 }
             }
             // Same canonical order as the winner loop below so order-sensitive
@@ -6086,6 +6278,9 @@ impl Table {
         crate::catalog::inject_hook("index.rebuild.read")?;
         let next_bm25 = self.build_all_bm25_indexes(control)?;
 
+        let next_reused_nonclustered_row_ids = !self.schema.clustered
+            && !pin_epochs.is_empty()
+            && (observed_actual_nonclustered_reuse || historical_overlapped_live_row);
         Ok(StagedIndexRebuild {
             hot: next_hot,
             bitmap: next_bitmap,
@@ -6095,7 +6290,7 @@ impl Table {
             minhash: next_minhash,
             bm25: next_bm25,
             pending_bitmap_preimages: next_pending_bitmap_preimages,
-            clear_reused_nonclustered_row_ids: pin_epochs.is_empty(),
+            next_reused_nonclustered_row_ids,
         })
     }
 
@@ -6118,9 +6313,7 @@ impl Table {
         self.pending_bitmap_preimages = staged.pending_bitmap_preimages;
         self.recent_delete_preimages.clear();
         self.refresh_pk_by_row_from_hot();
-        if staged.clear_reused_nonclustered_row_ids {
-            self.reused_nonclustered_row_ids = false;
-        }
+        self.reused_nonclustered_row_ids = staged.next_reused_nonclustered_row_ids;
         self.bump_index_structure_epoch();
         self.retire_unreferenced_gen_idx_files();
     }
@@ -11146,9 +11339,7 @@ impl Table {
         {
             hot_count
         } else {
-            let rows = self.visible_rows_at_time(Snapshot::unbounded(), i64::MIN)?;
-            u64::try_from(rows.len())
-                .map_err(|_| MongrelError::Full("table live-row count exceeds u64".into()))?
+            self.count_logical_live_rows_streaming(Snapshot::unbounded())?
         };
         let auto_inc = match self.auto_inc {
             Some(mut state) => {
@@ -11201,15 +11392,19 @@ impl Table {
             return;
         }
         if self.reused_nonclustered_row_ids {
-            // A non-clustered table with reused RowIds can hold stale postings
-            // in append-only secondary indexes (FM, Sparse, MinHash). Rebuild
-            // cleanly to single-winner-per-RowId before checkpointing when no
-            // external pin requires historical postings; otherwise skip the
-            // checkpoint so reopen rebuilds cleanly.
-            if !self.active_pin_epochs_for_rebuild().is_empty() {
+            // A non-clustered table with reused RowIds (or a legacy checkpoint
+            // lacking `V8_FLAG_CLEAN_SECONDARY_INDEXES`) can hold stale
+            // postings in append-only secondary indexes (FM, Sparse, MinHash,
+            // ANN). Rebuild cleanly from durable runs; `stage_indexes_from_runs`
+            // clears `reused_nonclustered_row_ids` when either no external pins
+            // are active or the table has zero actual same-RowId reuse across
+            // all retained versions. If actual reuse persists under active
+            // pins, skip persisting `global.idx` so reopen continues to fail
+            // closed.
+            if self.rebuild_indexes_from_runs().is_err() {
                 return;
             }
-            if self.rebuild_indexes_from_runs().is_err() {
+            if self.reused_nonclustered_row_ids {
                 return;
             }
         }
@@ -11699,7 +11894,44 @@ impl Table {
         Ok(out)
     }
 
+    /// Validate all mounted immutable runs for recovery preflight without
+    /// materializing full rows into RAM.
+    ///
+    /// Each run is opened through [`Self::open_reader`] (re-checking file
+    /// identity against `verified_runs` or verifying full SHA-256 content
+    /// hashes on any mismatch) and scanned page-by-page through
+    /// [`RunReader::validate_all_pages`] in bounded per-page memory.
+    pub(crate) fn validate_existing_runs_for_recovery(&self) -> Result<()> {
+        for rr in &self.run_refs {
+            let mut reader = self.open_reader(rr.run_id)?;
+            reader.validate_all_pages()?;
+        }
+        Ok(())
+    }
+
+    /// Count logical live (non-tombstoned) rows visible at `snapshot` using a
+    /// bounded-memory k-way merge over run `SYS_*` metadata pages and overlay
+    /// cursors without materializing any user-column payloads.
+    ///
+    /// Mirrors `live_count` semantics (`visible_rows_at_time(snapshot, i64::MIN)`):
+    /// tracks logical tombstones rather than wall-clock TTL expiry so recovery
+    /// and metadata reconciliation stay consistent with `hot.len()`, `put`,
+    /// `delete`, and compaction.
+    pub(crate) fn count_logical_live_rows_streaming(&self, snapshot: Snapshot) -> Result<u64> {
+        let control = crate::ExecutionControl::new(None);
+        let mut stream = StreamingVisibleRowIds::new(self, snapshot, &control, None)?;
+        let mut batch = Vec::with_capacity(1024);
+        let mut total = 0_u64;
+        while stream.next_batch(&mut batch, 1024, &control, None)? {
+            total = total
+                .checked_add(batch.len() as u64)
+                .ok_or_else(|| MongrelError::Full("table live-row count exceeds u64".into()))?;
+        }
+        Ok(total)
+    }
+
     pub fn visible_rows_at_time(&self, snapshot: Snapshot, now_nanos: i64) -> Result<Vec<Row>> {
+        crate::trace::QueryTrace::record(|t| t.row_materialized = true);
         let mut best: HashMap<u64, Row> = HashMap::new();
         let mut fold = |row: Row| {
             if !snapshot.observes_row(row.committed_epoch, row.commit_ts) {
@@ -24020,7 +24252,7 @@ struct StagedIndexRebuild {
     minhash: HashMap<u16, MinHashIndex>,
     bm25: HashMap<u16, Bm25Index>,
     pending_bitmap_preimages: HashMap<u16, BitmapIndex>,
-    clear_reused_nonclustered_row_ids: bool,
+    next_reused_nonclustered_row_ids: bool,
 }
 
 #[allow(clippy::too_many_arguments)]

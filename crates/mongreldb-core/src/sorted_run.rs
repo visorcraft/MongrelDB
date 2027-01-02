@@ -5783,6 +5783,49 @@ impl RunReader {
         self.materialize_batch_columns(&picks, selected_columns)
     }
 
+    /// All stored row versions (including tombstones and non-winning earlier
+    /// versions) whose effective `committed_epoch >= min_epoch`, optionally
+    /// restricted to `only_rids`, in physical run order.
+    pub(crate) fn versions_since_epoch(
+        &mut self,
+        min_epoch: Epoch,
+        only_rids: Option<&std::collections::HashSet<RowId>>,
+    ) -> Result<Vec<Row>> {
+        let n = self.row_count();
+        if n == 0 || only_rids.is_some_and(|set| set.is_empty()) {
+            return Ok(Vec::new());
+        }
+        if let Some(ov) = self.epoch_override {
+            if ov < min_epoch {
+                return Ok(Vec::new());
+            }
+        } else if self.header.epoch_created < min_epoch.0 {
+            return Ok(Vec::new());
+        }
+        let epochs = self.column(SYS_EPOCH)?.to_vec();
+        let row_ids = if only_rids.is_some() {
+            Some(self.column(SYS_ROW_ID)?.to_vec())
+        } else {
+            None
+        };
+        let mut picks = Vec::new();
+        for i in 0..n {
+            if int_at(&epochs, i) < min_epoch.0 {
+                continue;
+            }
+            if let (Some(filter), Some(rids)) = (only_rids, row_ids.as_ref()) {
+                if !filter.contains(&RowId(int_at(rids, i))) {
+                    continue;
+                }
+            }
+            picks.push(i);
+        }
+        if picks.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.materialize_batch_columns(&picks, None)
+    }
+
     /// All non-deleted rows visible at `snapshot`. Ascending `RowId`.
     pub fn visible_rows(&mut self, snapshot: Epoch) -> Result<Vec<Row>> {
         Ok(self
